@@ -60,14 +60,15 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
                                          TOM, MatchesJson
                                   FROM BibDedupe.GetDecisionQueue(@UserEmail)";
 
-        var rows = (await db.QueryAsync<DecisionRow>(
+        var rows = await db.QueryAsync<DecisionRow>(
             query,
             new
             {
                 UserEmail = userId
-            })).ToList();
+            });
 
-        var decisions = new List<PairDecision>(rows.Count);
+        int capacity = rows.TryGetNonEnumeratedCount(out var count) ? count : 0;
+        var decisions = new List<PairDecision>(capacity);
 
         foreach (var row in rows)
         {
