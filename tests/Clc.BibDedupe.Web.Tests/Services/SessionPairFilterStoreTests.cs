@@ -58,6 +58,18 @@ public class SessionPairFilterStoreTests
     }
 
     [TestMethod]
+    public async Task Getting_Filters_With_Invalid_Json_Returns_Null_Without_Throwing()
+    {
+        var session = new TestSession();
+        session.SetString(SessionKey, "{ invalid");
+        var store = new SessionPairFilterStore(TestHttpContextAccessor.WithSession(session));
+
+        var result = await store.GetAsync(UserId);
+
+        result.Should().BeNull();
+    }
+
+    [TestMethod]
     public async Task Setting_Empty_Filters_Removes_The_Session_Entry()
     {
         var session = new TestSession();
