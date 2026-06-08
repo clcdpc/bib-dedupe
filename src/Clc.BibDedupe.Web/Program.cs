@@ -142,10 +142,12 @@ namespace Clc.BibDedupe.Web
                         await previousRedirect(context);
                     }
 
-                    if (context.Properties?.Items.TryGetValue("prompt", out var prompt) == true)
+                    if (context.Properties?.Items.TryGetValue("prompt", out var prompt) != true)
                     {
-                        context.ProtocolMessage.Prompt = prompt;
+                        return;
                     }
+
+                    context.ProtocolMessage.Prompt = prompt;
                 };
 
             });
@@ -154,24 +156,27 @@ namespace Clc.BibDedupe.Web
             {
                 options.Events.OnRedirectToAccessDenied = context =>
                 {
-                    string? userName = null;
-                    var principal = context.HttpContext.User;
-
-                    if (principal?.Identity?.IsAuthenticated == true)
+                    string? GetUserName(ClaimsPrincipal? principal)
                     {
-                        userName = principal.GetEmail();
-
-                        if (string.IsNullOrEmpty(userName))
+                        if (principal?.Identity?.IsAuthenticated != true)
                         {
-                            userName = principal.FindFirst(ClaimTypes.Upn)?.Value ??
-                                       principal.FindFirst(ClaimTypes.Name)?.Value ??
-                                       principal.Identity?.Name;
+                            return null;
                         }
+
+                        var userName = principal.GetEmail();
+                        if (!string.IsNullOrEmpty(userName))
+                        {
+                            return userName;
+                        }
+
+                        return principal.FindFirst(ClaimTypes.Upn)?.Value ??
+                               principal.FindFirst(ClaimTypes.Name)?.Value ??
+                               principal.Identity?.Name;
                     }
 
                     context.HttpContext.Session.SetAuthMessage(
                         "You are not authorized to access this application.",
-                        userName);
+                        GetUserName(context.HttpContext.User));
                     context.Response.Redirect("/");
                     return Task.CompletedTask;
                 };
