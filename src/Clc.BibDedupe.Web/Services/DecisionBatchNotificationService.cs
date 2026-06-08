@@ -15,7 +15,7 @@ public class DecisionBatchNotificationService(
             return;
         }
 
-        var body = BuildSummaryBody("completed", completedAt, summary, includeError: false, errorMessage: null);
+        var body = BuildSummaryBody(new BuildSummaryBodyContext("completed", completedAt, summary, false, null));
         await emailSender.SendAsync(userEmail, "Decision batch completed", body);
     }
 
@@ -30,23 +30,25 @@ public class DecisionBatchNotificationService(
         await emailSender.SendAsync(userEmail, "Decision batch failed", body);
     }
 
-    private static string BuildSummaryBody(string status, DateTimeOffset timestamp, DecisionProcessingSummary summary, bool includeError, string? errorMessage)
+    private record BuildSummaryBodyContext(string Status, DateTimeOffset Timestamp, DecisionProcessingSummary Summary, bool IncludeError, string? ErrorMessage);
+
+    private static string BuildSummaryBody(BuildSummaryBodyContext context)
     {
         var body = $"""
-Decision batch processing {status} at {timestamp:O}.
+Decision batch processing {context.Status} at {context.Timestamp:O}.
 
 Summary:
-- Total decisions: {summary.TotalDecisions}
-- Succeeded: {summary.SucceededCount}
-- Failed: {summary.FailedCount}
+- Total decisions: {context.Summary.TotalDecisions}
+- Succeeded: {context.Summary.SucceededCount}
+- Failed: {context.Summary.FailedCount}
 """;
 
-        if (includeError)
+        if (context.IncludeError)
         {
             body += $"""
 
 Error:
-{errorMessage}
+{context.ErrorMessage}
 """;
         }
 
