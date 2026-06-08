@@ -10,15 +10,18 @@ namespace Clc.BibDedupe.Web.Services;
 
 public class SqlDecisionBatchHistoryService(IDbConnection db) : IDecisionBatchHistoryService
 {
+    private const string GetHistoryQuery =
+        @"SELECT b.BatchId, b.StartedAt, b.CompletedAt, b.FailedAt, b.FailureMessage,
+                 r.ResultId, r.LeftBibId, r.RightBibId, r.ActionId, r.Succeeded, r.ErrorMessage, r.ProcessedAt
+          FROM BibDedupe.DecisionBatches b
+          LEFT JOIN BibDedupe.DecisionBatchResults r ON b.BatchId = r.BatchId
+          WHERE b.UserEmail = @UserEmail
+          ORDER BY b.StartedAt DESC, r.ProcessedAt, r.ResultId";
+
     public async Task<IReadOnlyList<DecisionBatchHistory>> GetHistoryAsync(string userEmail)
     {
         var rows = (await db.QueryAsync<BatchResultRow>(
-            @"SELECT b.BatchId, b.StartedAt, b.CompletedAt, b.FailedAt, b.FailureMessage,
-                     r.ResultId, r.LeftBibId, r.RightBibId, r.ActionId, r.Succeeded, r.ErrorMessage, r.ProcessedAt
-              FROM BibDedupe.DecisionBatches b
-              LEFT JOIN BibDedupe.DecisionBatchResults r ON b.BatchId = r.BatchId
-              WHERE b.UserEmail = @UserEmail
-              ORDER BY b.StartedAt DESC, r.ProcessedAt, r.ResultId",
+            GetHistoryQuery,
             new { UserEmail = userEmail })).ToList();
 
         if (rows.Count == 0)
