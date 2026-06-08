@@ -154,20 +154,7 @@ namespace Clc.BibDedupe.Web
             {
                 options.Events.OnRedirectToAccessDenied = context =>
                 {
-                    string? userName = null;
-                    var principal = context.HttpContext.User;
-
-                    if (principal?.Identity?.IsAuthenticated == true)
-                    {
-                        userName = principal.GetEmail();
-
-                        if (string.IsNullOrEmpty(userName))
-                        {
-                            userName = principal.FindFirst(ClaimTypes.Upn)?.Value ??
-                                       principal.FindFirst(ClaimTypes.Name)?.Value ??
-                                       principal.Identity?.Name;
-                        }
-                    }
+                    var userName = context.HttpContext.User.GetUsername();
 
                     context.HttpContext.Session.SetAuthMessage(
                         "You are not authorized to access this application.",
