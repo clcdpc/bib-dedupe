@@ -51,6 +51,19 @@ public class SessionCurrentPairStoreTests
     }
 
     [TestMethod]
+    public async Task Getting_A_Current_Pair_With_Malformed_Json_Removes_The_Entry()
+    {
+        var session = new TestSession();
+        session.SetString(SessionKey, "{ malformed json ]");
+        var store = new SessionCurrentPairStore(TestHttpContextAccessor.WithSession(session));
+
+        var result = await store.GetAsync(UserId);
+
+        result.Should().BeNull();
+        session.GetString(SessionKey).Should().BeNull();
+    }
+
+    [TestMethod]
     public async Task Setting_A_Current_Pair_Persists_It_In_The_Session()
     {
         var session = new TestSession();
