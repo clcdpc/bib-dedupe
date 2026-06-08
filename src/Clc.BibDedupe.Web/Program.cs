@@ -142,10 +142,12 @@ namespace Clc.BibDedupe.Web
                         await previousRedirect(context);
                     }
 
-                    if (context.Properties?.Items.TryGetValue("prompt", out var prompt) == true)
+                    if (context.Properties?.Items.TryGetValue("prompt", out var prompt) != true)
                     {
-                        context.ProtocolMessage.Prompt = prompt;
+                        return;
                     }
+
+                    context.ProtocolMessage.Prompt = prompt;
                 };
 
             });
