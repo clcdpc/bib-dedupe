@@ -1,8 +1,3 @@
-﻿// Please see documentation at https://learn.microsoft.com/aspnet/core/client-side/bundling-and-minification
-// for details on configuring this project to bundle and minify static web assets.
-
-// Write your JavaScript code.
-
 const ACTION_TOAST_STORAGE_KEY = 'bibDedupe:lastAction';
 const ACTION_TOAST_MAX_AGE = 5 * 60 * 1000;
 
