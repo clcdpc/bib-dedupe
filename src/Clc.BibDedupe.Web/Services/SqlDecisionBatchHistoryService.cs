@@ -12,16 +12,16 @@ public class SqlDecisionBatchHistoryService(IDbConnection db) : IDecisionBatchHi
 {
     public async Task<IReadOnlyList<DecisionBatchHistory>> GetHistoryAsync(string userEmail)
     {
-        var rows = (await db.QueryAsync<BatchResultRow>(
+        var rows = await db.QueryAsync<BatchResultRow>(
             @"SELECT b.BatchId, b.StartedAt, b.CompletedAt, b.FailedAt, b.FailureMessage,
                      r.ResultId, r.LeftBibId, r.RightBibId, r.ActionId, r.Succeeded, r.ErrorMessage, r.ProcessedAt
               FROM BibDedupe.DecisionBatches b
               LEFT JOIN BibDedupe.DecisionBatchResults r ON b.BatchId = r.BatchId
               WHERE b.UserEmail = @UserEmail
               ORDER BY b.StartedAt DESC, r.ProcessedAt, r.ResultId",
-            new { UserEmail = userEmail })).ToList();
+            new { UserEmail = userEmail });
 
-        if (rows.Count == 0)
+        if (!rows.Any())
         {
             return Array.Empty<DecisionBatchHistory>();
         }
