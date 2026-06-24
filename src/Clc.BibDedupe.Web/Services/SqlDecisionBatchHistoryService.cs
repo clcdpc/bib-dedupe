@@ -21,7 +21,7 @@ public class SqlDecisionBatchHistoryService(IDbConnection db) : IDecisionBatchHi
               ORDER BY b.StartedAt DESC, r.ProcessedAt, r.ResultId",
             new { UserEmail = userEmail })).ToList();
 
-        if (rows.Count == 0)
+        if (!rows.Any())
         {
             return Array.Empty<DecisionBatchHistory>();
         }

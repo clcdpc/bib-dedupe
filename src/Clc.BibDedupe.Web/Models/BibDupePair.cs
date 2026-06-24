@@ -19,7 +19,7 @@ namespace Clc.BibDedupe.Web.Models
         public int TotalHoldCount { get; set; }
         public List<PairMatch> Matches { get; set; } = new();
 
-        public string MatchSummary => Matches.Count == 0
+        public string MatchSummary => !Matches.Any()
             ? string.Empty
             : string.Join(", ", Matches.Select(m => $"{m.MatchType}: {m.MatchValue}"));
 
