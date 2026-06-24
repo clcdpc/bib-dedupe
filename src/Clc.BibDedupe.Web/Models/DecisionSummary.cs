@@ -15,7 +15,7 @@ public record DecisionSummary
     {
         var items = decisions?.ToList() ?? new List<PairDecision>();
 
-        if (items.Count == 0)
+        if (!items.Any())
         {
             return new DecisionSummary();
         }
