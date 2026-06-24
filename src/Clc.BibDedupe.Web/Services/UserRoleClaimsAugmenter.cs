@@ -48,7 +48,7 @@ public class UserRoleClaimsAugmenter(IUserAuthorizationService authorizationServ
             }
 
             var role = claim.Trim();
-            if (role.Length == 0)
+            if (string.IsNullOrEmpty(role))
             {
                 continue;
             }
