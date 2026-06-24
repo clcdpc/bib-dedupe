@@ -1,5 +1,6 @@
 using Clc.BibDedupe.Web.Options;
 using Clc.BibDedupe.Web.Services;
+using Options = Microsoft.Extensions.Options.Options;
 using Microsoft.Extensions.Options;
 using Moq;
 
@@ -11,8 +12,8 @@ public class PostmarkEmailSenderTests
     [TestMethod]
     public async Task SendAsync_Throws_InvalidOperationException_When_ServerToken_Is_Missing()
     {
-        var postmarkOptions = Options.Create(new PostmarkOptions { ServerToken = "" });
-        var notificationOptions = Options.Create(new DecisionBatchNotificationOptions { SenderEmail = "sender@example.com" });
+        var postmarkOptions = Microsoft.Extensions.Options.Options.Create(new PostmarkOptions { ServerToken = "" });
+        var notificationOptions = Microsoft.Extensions.Options.Options.Create(new DecisionBatchNotificationOptions { SenderEmail = "sender@example.com" });
         var clientFactoryMock = new Mock<IPostmarkClientFactory>();
 
         var sender = new PostmarkEmailSender(postmarkOptions, notificationOptions, clientFactoryMock.Object);
@@ -26,8 +27,8 @@ public class PostmarkEmailSenderTests
     [TestMethod]
     public async Task SendAsync_Throws_InvalidOperationException_When_SenderEmail_Is_Missing()
     {
-        var postmarkOptions = Options.Create(new PostmarkOptions { ServerToken = "token" });
-        var notificationOptions = Options.Create(new DecisionBatchNotificationOptions { SenderEmail = "" });
+        var postmarkOptions = Microsoft.Extensions.Options.Options.Create(new PostmarkOptions { ServerToken = "token" });
+        var notificationOptions = Microsoft.Extensions.Options.Options.Create(new DecisionBatchNotificationOptions { SenderEmail = "" });
         var clientFactoryMock = new Mock<IPostmarkClientFactory>();
 
         var sender = new PostmarkEmailSender(postmarkOptions, notificationOptions, clientFactoryMock.Object);
@@ -41,8 +42,8 @@ public class PostmarkEmailSenderTests
     [TestMethod]
     public async Task SendAsync_Calls_PostmarkClient_With_Correct_Parameters()
     {
-        var postmarkOptions = Options.Create(new PostmarkOptions { ServerToken = "test-token" });
-        var notificationOptions = Options.Create(new DecisionBatchNotificationOptions { SenderEmail = "sender@example.com" });
+        var postmarkOptions = Microsoft.Extensions.Options.Options.Create(new PostmarkOptions { ServerToken = "test-token" });
+        var notificationOptions = Microsoft.Extensions.Options.Options.Create(new DecisionBatchNotificationOptions { SenderEmail = "sender@example.com" });
         var clientMock = new Mock<IPostmarkClient>();
         var clientFactoryMock = new Mock<IPostmarkClientFactory>();
 
