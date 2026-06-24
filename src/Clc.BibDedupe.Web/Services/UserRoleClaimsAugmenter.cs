@@ -23,7 +23,7 @@ public class UserRoleClaimsAugmenter(IUserAuthorizationService authorizationServ
 
         var claims = await authorizationService.GetClaimsAsync(email);
 
-        if (claims.Count == 0)
+        if (!claims.Any())
         {
             return;
         }
