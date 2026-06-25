@@ -1,24 +1,30 @@
 using Clc.BibDedupe.Web.Models;
 using Microsoft.AspNetCore.Hosting;
+using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Threading.Tasks;
 
 namespace Clc.BibDedupe.Web.Services;
 
 public class TestFileRecordLoader : IRecordLoader
 {
-    private readonly string leftXml;
-    private readonly string rightXml;
+    private readonly Lazy<Task<string>> leftXmlTask;
+    private readonly Lazy<Task<string>> rightXmlTask;
     private readonly Random rng = new();
 
     public TestFileRecordLoader(IWebHostEnvironment env)
     {
         var basePath = env.ContentRootPath;
-        leftXml = File.ReadAllText(Path.Combine(basePath, "TestData", "left.xml"));
-        rightXml = File.ReadAllText(Path.Combine(basePath, "TestData", "right.xml"));
+        leftXmlTask = new Lazy<Task<string>>(() => File.ReadAllTextAsync(Path.Combine(basePath, "TestData", "left.xml")));
+        rightXmlTask = new Lazy<Task<string>>(() => File.ReadAllTextAsync(Path.Combine(basePath, "TestData", "right.xml")));
     }
 
-    public Task<(RecordData Left, RecordData Right)> LoadAsync(int leftBibId, int rightBibId)
+    public async Task<(RecordData Left, RecordData Right)> LoadAsync(int leftBibId, int rightBibId)
     {
+        var leftXml = await leftXmlTask.Value;
+        var rightXml = await rightXmlTask.Value;
+
         RecordData Make(string xml)
         {
             var count = rng.Next(1, 6);
@@ -39,6 +45,6 @@ public class TestFileRecordLoader : IRecordLoader
             return new RecordData { BibXml = xml, Items = items };
         }
 
-        return Task.FromResult((Make(leftXml), Make(rightXml)));
+        return (Make(leftXml), Make(rightXml));
     }
 }
