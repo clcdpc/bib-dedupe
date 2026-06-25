@@ -3,11 +3,12 @@ using System.Collections.Generic;
 using Clc.BibDedupe.Web.Authorization;
 using Dapper;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 
 namespace Clc.BibDedupe.Web.Services;
 
-public class SqlUserAuthorizationService(IConfiguration config) : IUserAuthorizationService
+public class SqlUserAuthorizationService(IConfiguration config, IMemoryCache cache) : IUserAuthorizationService
 {
     private readonly string? _connectionString = config.GetConnectionString("BibDedupeDb");
 
@@ -26,9 +27,16 @@ public class SqlUserAuthorizationService(IConfiguration config) : IUserAuthoriza
             return Array.Empty<string>();
         }
 
-        await using var conn = new SqlConnection(_connectionString);
-        var claims = await conn.QueryAsync<string>(Query, new { Email = email });
-        return claims.AsList();
+        var cachedClaims = await cache.GetOrCreateAsync($"UserClaims_{email.ToLowerInvariant()}", async entry =>
+        {
+            entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(15);
+
+            await using var conn = new SqlConnection(_connectionString);
+            var claims = await conn.QueryAsync<string>(Query, new { Email = email });
+            return (IReadOnlyCollection<string>)claims.AsList();
+        });
+
+        return cachedClaims ?? Array.Empty<string>();
     }
 
 }
