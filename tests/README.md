@@ -26,24 +26,40 @@ An unfiltered run reports the SQL tests as skipped when the SQL test environment
 
 The `SqlIntegration` tests exercise the decision queue writes and conflict queries through Dapper and SQL Server. Each case creates and drops its own database with a synthetic `DecisionQueue` table. Use a fresh SQL Server 2022 container bound to loopback.
 
-```powershell
-$container = 'bib-dedupe-tests-' + [guid]::NewGuid().ToString('N')
-$env:MSSQL_SA_PASSWORD = 'Aa1!' + [guid]::NewGuid().ToString('N')
-docker run --rm --detach --name $container --publish '127.0.0.1::1433' `
-    --env ACCEPT_EULA=Y --env MSSQL_SA_PASSWORD mcr.microsoft.com/mssql/server:2022-latest
-docker logs --follow $container
-```
-
-After SQL Server reports it is ready for client connections, press Ctrl+C to exit the log view. Run the tests and stop the container when finished.
+Run this block in PowerShell 7. It gives SQL Server two minutes to accept an authenticated `SELECT 1` against `master` using the container's bundled `sqlcmd`.
 
 ```powershell
-try {
-    $env:BIB_DEDUPE_TEST_SQL_PORT = ((docker port $container 1433/tcp) -split ':')[-1]
-    $env:BIB_DEDUPE_TEST_SQL_PASSWORD = $env:MSSQL_SA_PASSWORD
-    dotnet test src/Clc.BibDedupe.sln --filter 'TestCategory=SqlIntegration'
-} finally {
-    docker stop $container
-    Remove-Item Env:MSSQL_SA_PASSWORD, Env:BIB_DEDUPE_TEST_SQL_PORT, Env:BIB_DEDUPE_TEST_SQL_PASSWORD
+& {
+    # Check native exit codes explicitly so startup failures can be retried.
+    $PSNativeCommandUseErrorActionPreference = $false
+    $container = 'bib-dedupe-tests-' + [guid]::NewGuid().ToString('N')
+    $containerId = $null
+    $env:MSSQL_SA_PASSWORD = 'Aa1!' + [guid]::NewGuid().ToString('N')
+
+    try {
+        $containerId = docker run --rm --detach --name $container --publish '127.0.0.1::1433' `
+            --env ACCEPT_EULA=Y --env MSSQL_SA_PASSWORD mcr.microsoft.com/mssql/server:2022-latest
+        if ($LASTEXITCODE -ne 0) { throw 'Could not start the SQL Server test container.' }
+
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            docker exec $container sh -c 'SQLCMDPASSWORD=$MSSQL_SA_PASSWORD exec /opt/mssql-tools18/bin/sqlcmd -S tcp:127.0.0.1,1433 -U sa -d master -C -b -l 2 -t 2 -Q ''SELECT 1''' *> $null
+            $ready = $LASTEXITCODE -eq 0
+            if (-not $ready) { Start-Sleep -Seconds 1 }
+        } until ($ready -or $timer.Elapsed.TotalSeconds -ge 120)
+
+        if (-not $ready) { throw 'SQL Server readiness timed out waiting for an authenticated SELECT 1 against master.' }
+
+        $port = docker port $container 1433/tcp
+        if ($LASTEXITCODE -ne 0 -or $port -notmatch '^127\.0\.0\.1:\d+$') { throw 'Could not find the SQL Server loopback port.' }
+        $env:BIB_DEDUPE_TEST_SQL_PORT = ($port -split ':')[-1]
+        $env:BIB_DEDUPE_TEST_SQL_PASSWORD = $env:MSSQL_SA_PASSWORD
+        dotnet test src/Clc.BibDedupe.sln --filter 'TestCategory=SqlIntegration'
+        if ($LASTEXITCODE -ne 0) { throw 'SQL integration tests failed.' }
+    } finally {
+        Remove-Item Env:MSSQL_SA_PASSWORD, Env:BIB_DEDUPE_TEST_SQL_PORT, Env:BIB_DEDUPE_TEST_SQL_PASSWORD -ErrorAction SilentlyContinue
+        if ($containerId) { docker stop $container | Out-Null }
+    }
 }
 ```
 
