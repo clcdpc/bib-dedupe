@@ -33,17 +33,18 @@ public class HomeControllerTests
     }
 
     [DataTestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public void Index_Shows_The_Stored_Authorization_Message_And_User_Once(bool isAuthenticated)
+    [DataRow(false, "Test User")]
+    [DataRow(true, "Test User")]
+    [DataRow(true, null)]
+    public void Index_Shows_The_Stored_Authorization_Message_And_User_Once(bool isAuthenticated, string? storedName)
     {
         var controller = CreateController(isAuthenticated);
-        controller.HttpContext.Session.SetAuthMessage("Access denied", "Test User");
+        controller.HttpContext.Session.SetAuthMessage("Access denied", storedName);
 
         var view = controller.Index().Should().BeOfType<ViewResult>().Subject;
         var model = view.Model.Should().BeOfType<LandingPageViewModel>().Subject;
         model.Message.Should().Be("Access denied");
-        model.CurrentUserName.Should().Be("Test User");
+        model.CurrentUserName.Should().Be(storedName);
         controller.HttpContext.Session.Keys.Should().BeEmpty();
     }
 
@@ -92,7 +93,7 @@ public class HomeControllerTests
         var httpContext = new DefaultHttpContext { Session = new TestSession() };
         if (isAuthenticated)
         {
-            httpContext.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "Test User")], "test"));
+            httpContext.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "Signed-in User")], "test"));
         }
 
         return new HomeController { ControllerContext = new ControllerContext { HttpContext = httpContext } };

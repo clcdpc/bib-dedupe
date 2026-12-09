@@ -37,6 +37,7 @@ public class DecisionsControllerTests
 
         model.Decisions.Should().Equal(decisions);
         model.BatchStatus.Should().BeNull();
+        model.ContainerClass.Should().Be("container-fluid");
         _submission.Verify(s => s.GetCurrentBatchAsync(UserEmail), Times.Once);
         _store.Verify(s => s.GetAllAsync(UserEmail), Times.Once);
     }
@@ -51,6 +52,7 @@ public class DecisionsControllerTests
 
         model.Decisions.Should().BeEmpty();
         model.BatchStatus.Should().Be(ActiveBatch);
+        model.ContainerClass.Should().Be("container-fluid");
         _submission.Verify(s => s.GetCurrentBatchAsync(UserEmail), Times.Once);
         _store.VerifyNoOtherCalls();
     }
@@ -65,6 +67,7 @@ public class DecisionsControllerTests
         var model = view.Model.Should().BeOfType<DecisionBatchHistoryViewModel>().Subject;
 
         model.Batches.Should().Equal(batches);
+        model.ContainerClass.Should().Be("container-fluid");
         _history.Verify(h => h.GetHistoryAsync(UserEmail), Times.Once);
     }
 

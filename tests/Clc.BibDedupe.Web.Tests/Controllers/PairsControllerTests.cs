@@ -30,16 +30,21 @@ public class PairsControllerTests
             It.IsAny<int?>(), It.IsAny<string?>(), It.IsAny<bool?>(), true)).ReturnsAsync(_page);
     }
 
-    [TestMethod]
-    public async Task Index_Uses_Default_Pagination_And_Filters()
+    [DataTestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task Index_Uses_Default_Pagination_And_Filters(bool hasResults)
     {
+        var page = hasResults ? _page : new PairsPageResult { Items = [] };
+        _repository.Setup(r => r.GetPagedAsync(1, 20, UserEmail, null, null, null, true)).ReturnsAsync(page);
+
         var result = await CreateController().Index();
 
         var model = await VerifyPageAsync(result, 1, null, null, null);
-        model.Items.Should().Equal(_page.Items);
-        model.TotalCount.Should().Be(21);
-        model.TomOptions.Should().Equal(_page.TomOptions);
-        model.MatchTypeOptions.Should().Equal(_page.MatchTypeOptions);
+        model.Items.Should().Equal(page.Items);
+        model.TotalCount.Should().Be(page.TotalCount);
+        model.TomOptions.Should().Equal(page.TomOptions);
+        model.MatchTypeOptions.Should().Equal(page.MatchTypeOptions);
     }
 
     [TestMethod]
