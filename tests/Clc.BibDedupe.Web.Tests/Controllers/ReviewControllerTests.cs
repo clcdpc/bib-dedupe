@@ -60,6 +60,52 @@ public class ReviewControllerTests
     }
 
     [TestMethod]
+    public async Task Resolve_InvalidAction_ReturnsBadRequest()
+    {
+        var repositoryMock = new Mock<IBibDupePairRepository>(MockBehavior.Strict);
+        var decisionStoreMock = new Mock<IDecisionStore>(MockBehavior.Strict);
+        var currentPairStoreMock = new Mock<ICurrentPairStore>(MockBehavior.Strict);
+        var pairAssignmentStoreMock = new Mock<IPairAssignmentStore>(MockBehavior.Strict);
+        var reviewPageServiceMock = new Mock<IReviewPageService>(MockBehavior.Strict);
+        var navigationServiceMock = new Mock<IPostDecisionNavigationService>(MockBehavior.Strict);
+
+        var controller = CreateController(
+            repositoryMock,
+            decisionStoreMock,
+            currentPairStoreMock,
+            pairAssignmentStoreMock,
+            reviewPageServiceMock,
+            navigationServiceMock);
+
+        var result = await controller.Resolve("InvalidAction", 10, 20);
+
+        result.Should().BeOfType<BadRequestResult>();
+    }
+
+    [TestMethod]
+    public async Task Resolve_InvalidActionInteger_ReturnsBadRequest()
+    {
+        var repositoryMock = new Mock<IBibDupePairRepository>(MockBehavior.Strict);
+        var decisionStoreMock = new Mock<IDecisionStore>(MockBehavior.Strict);
+        var currentPairStoreMock = new Mock<ICurrentPairStore>(MockBehavior.Strict);
+        var pairAssignmentStoreMock = new Mock<IPairAssignmentStore>(MockBehavior.Strict);
+        var reviewPageServiceMock = new Mock<IReviewPageService>(MockBehavior.Strict);
+        var navigationServiceMock = new Mock<IPostDecisionNavigationService>(MockBehavior.Strict);
+
+        var controller = CreateController(
+            repositoryMock,
+            decisionStoreMock,
+            currentPairStoreMock,
+            pairAssignmentStoreMock,
+            reviewPageServiceMock,
+            navigationServiceMock);
+
+        var result = await controller.Resolve("999", 10, 20);
+
+        result.Should().BeOfType<BadRequestResult>();
+    }
+
+    [TestMethod]
     public async Task Resolve_Returns_Payload_And_Releases_Pair_For_Normal_Review()
     {
         var repositoryMock = new Mock<IBibDupePairRepository>(MockBehavior.Strict);
@@ -171,8 +217,10 @@ public class ReviewControllerTests
         payload["reReview"].Should().Be(true);
     }
 
-    [TestMethod]
-    public async Task Resolve_Conflict_Still_Releases_And_Clears_Current_Pair()
+    [DataTestMethod]
+    [DataRow(false, "conflict")]
+    [DataRow(true, "A submission is already in progress.")]
+    public async Task Resolve_Conflict_Still_Releases_And_Clears_Current_Pair(bool activeBatch, string expectedMessage)
     {
         var repositoryMock = new Mock<IBibDupePairRepository>(MockBehavior.Strict);
         var decisionStoreMock = new Mock<IDecisionStore>(MockBehavior.Strict);
@@ -187,7 +235,9 @@ public class ReviewControllerTests
 
         decisionStoreMock
             .Setup(s => s.AddAsync(UserEmail, It.IsAny<PairDecision>()))
-            .ThrowsAsync(new DecisionConflictException(10, "conflict"));
+            .ThrowsAsync(activeBatch
+                ? new ActiveDecisionBatchExistsException(UserEmail)
+                : new DecisionConflictException(10, "conflict"));
 
         pairAssignmentStoreMock.Setup(s => s.ReleaseAsync(UserEmail, 10, 20)).Returns(Task.CompletedTask);
         currentPairStoreMock.Setup(s => s.ClearAsync(UserEmail)).Returns(Task.CompletedTask);
@@ -202,7 +252,12 @@ public class ReviewControllerTests
 
         var result = await controller.Resolve("KeepLeft", 10, 20);
 
-        result.Should().BeOfType<ConflictObjectResult>();
+        var conflict = result.Should().BeOfType<ConflictObjectResult>().Subject;
+        conflict.StatusCode.Should().Be(StatusCodes.Status409Conflict);
+
+        var payload = ToDictionary(conflict.Value!);
+        payload["error"].Should().Be(expectedMessage);
+
         pairAssignmentStoreMock.Verify(s => s.ReleaseAsync(UserEmail, 10, 20), Times.Once);
         currentPairStoreMock.Verify(s => s.ClearAsync(UserEmail), Times.Once);
         navigationServiceMock.VerifyNoOtherCalls();

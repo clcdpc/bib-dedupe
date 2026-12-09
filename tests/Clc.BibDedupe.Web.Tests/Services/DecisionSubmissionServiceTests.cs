@@ -1,5 +1,3 @@
-using System;
-using System.Threading.Tasks;
 using Clc.BibDedupe.Web.Models;
 using Clc.BibDedupe.Web.Services;
 using Hangfire;
@@ -7,429 +5,277 @@ using Hangfire.Common;
 using Hangfire.States;
 using Microsoft.Extensions.Logging;
 using Moq;
-using Clc.BibDedupe.Web.Tests.TestUtilities;
 
 namespace Clc.BibDedupe.Web.Tests.Services;
 
 [TestClass]
 public class DecisionSubmissionServiceTests
 {
-    private const string UserEmail = "user@example.com";
+    private const string UserEmail = "reviewer@example.com";
+    private const string JobId = "job-42";
+    private static readonly DecisionBatchStatus Reserved = new()
+    {
+        BatchId = 42, JobId = string.Empty, StartedAt = DateTimeOffset.Now
+    };
+
+    private readonly Mock<IDecisionBatchTracker> _tracker = new(MockBehavior.Strict);
+    private readonly Mock<IDecisionProcessingExecutor> _executor = new(MockBehavior.Strict);
+    private readonly Mock<IBackgroundJobClient> _jobs = new(MockBehavior.Strict);
+    private readonly Mock<ILogger<DecisionSubmissionService>> _logger = new();
+
+    private DecisionSubmissionService Service => new(_tracker.Object, _executor.Object, _jobs.Object, _logger.Object);
 
     [TestMethod]
     public async Task Getting_The_Current_Batch_Returns_Tracker_Result()
     {
-        var storeMock = new Mock<IDecisionStore>(MockBehavior.Strict);
-        var trackerMock = new Mock<IDecisionBatchTracker>(MockBehavior.Strict);
-        var executorMock = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
-        var backgroundJobsMock = new Mock<IBackgroundJobClient>(MockBehavior.Strict);
-        var logger = new TestLogger<DecisionSubmissionService>();
+        _tracker.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync(Reserved);
 
-        var expected = new DecisionBatchStatus { JobId = "job-7", StartedAt = DateTimeOffset.UtcNow };
-        trackerMock.Setup(t => t.FailOrphanedPendingAsync(It.IsAny<DateTimeOffset>(), "Decision processing job was not enqueued."))
-            .Returns(Task.CompletedTask);
-        trackerMock.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync(expected);
-
-        var service = new DecisionSubmissionService(
-            storeMock.Object,
-            trackerMock.Object,
-            executorMock.Object,
-            backgroundJobsMock.Object,
-            logger);
-
-        var result = await service.GetCurrentBatchAsync(UserEmail);
-
-        result.Should().BeSameAs(expected);
-
-        trackerMock.Verify(t => t.FailOrphanedPendingAsync(It.IsAny<DateTimeOffset>(), "Decision processing job was not enqueued."), Times.Once);
-        trackerMock.Verify(t => t.GetCurrentAsync(UserEmail), Times.Once);
-        storeMock.VerifyNoOtherCalls();
-        executorMock.VerifyNoOtherCalls();
-        backgroundJobsMock.VerifyNoOtherCalls();
+        Assert.AreSame(Reserved, await Service.GetCurrentBatchAsync(UserEmail));
+        _tracker.Verify(t => t.GetCurrentAsync(UserEmail), Times.Once);
+        VerifyNoOtherCalls();
     }
 
     [TestMethod]
     public async Task Submitting_When_A_Batch_Is_Already_In_Progress_Returns_That_Status()
     {
-        var storeMock = new Mock<IDecisionStore>(MockBehavior.Strict);
-        var trackerMock = new Mock<IDecisionBatchTracker>();
-        var executorMock = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
-        var backgroundJobsMock = new Mock<IBackgroundJobClient>(MockBehavior.Strict);
-        var logger = new TestLogger<DecisionSubmissionService>();
+        _tracker.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync(Reserved);
 
-        trackerMock.Setup(t => t.FailOrphanedPendingAsync(It.IsAny<DateTimeOffset>(), "Decision processing job was not enqueued."))
-            .Returns(Task.CompletedTask);
-        var status = new DecisionBatchStatus { JobId = "existing", StartedAt = DateTimeOffset.UtcNow };
-        trackerMock.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync(status);
+        var result = await Service.SubmitAsync(UserEmail);
 
-        var service = new DecisionSubmissionService(
-            storeMock.Object,
-            trackerMock.Object,
-            executorMock.Object,
-            backgroundJobsMock.Object,
-            logger);
-
-        var result = await service.SubmitAsync(UserEmail);
-
-        result.Success.Should().BeFalse();
-        result.ErrorMessage.Should().Be("A batch is already being processed.");
-        result.BatchStatus.Should().BeSameAs(status);
-
-        trackerMock.Verify(t => t.GetCurrentAsync(UserEmail), Times.Once);
-        storeMock.VerifyNoOtherCalls();
-        executorMock.VerifyNoOtherCalls();
-        backgroundJobsMock.VerifyNoOtherCalls();
+        Assert.IsFalse(result.Success);
+        Assert.AreSame(Reserved, result.BatchStatus);
+        Assert.AreEqual(DecisionSubmissionResult.AlreadyInProgress(Reserved).ErrorMessage, result.ErrorMessage);
+        _tracker.Verify(t => t.GetCurrentAsync(UserEmail), Times.Once);
+        VerifyNoOtherCalls();
     }
 
     [TestMethod]
     public async Task Submitting_When_Processing_Is_Unavailable_Returns_An_Error_And_Logs_A_Warning()
     {
-        var storeMock = new Mock<IDecisionStore>(MockBehavior.Strict);
-        var trackerMock = new Mock<IDecisionBatchTracker>();
-        var executorMock = new Mock<IDecisionProcessingExecutor>();
-        var backgroundJobsMock = new Mock<IBackgroundJobClient>(MockBehavior.Strict);
-        var logger = new TestLogger<DecisionSubmissionService>();
+        _tracker.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync((DecisionBatchStatus?)null);
+        _executor.Setup(e => e.CanProcessAsync()).ReturnsAsync(false);
 
-        trackerMock.Setup(t => t.FailOrphanedPendingAsync(It.IsAny<DateTimeOffset>(), "Decision processing job was not enqueued."))
-            .Returns(Task.CompletedTask);
-        trackerMock.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync((DecisionBatchStatus?)null);
-        executorMock.Setup(e => e.CanProcessAsync()).ReturnsAsync(false);
+        AssertUnavailable(await Service.SubmitAsync(UserEmail));
 
-        var service = new DecisionSubmissionService(
-            storeMock.Object,
-            trackerMock.Object,
-            executorMock.Object,
-            backgroundJobsMock.Object,
-            logger);
-
-        var result = await service.SubmitAsync(UserEmail);
-
-        result.Success.Should().BeFalse();
-        result.ErrorMessage.Should().Be("Decision processing is not available.");
-        result.BatchStatus.Should().BeNull();
-
-        logger.Entries.Should().ContainSingle(entry =>
-            entry.Level == LogLevel.Warning &&
-            entry.Message.Contains("Decision processing is not available for user@example.com", StringComparison.Ordinal));
-
-        trackerMock.Verify(t => t.GetCurrentAsync(UserEmail), Times.Once);
-        executorMock.Verify(e => e.CanProcessAsync(), Times.Once);
-        storeMock.VerifyNoOtherCalls();
-        backgroundJobsMock.VerifyNoOtherCalls();
+        _tracker.Verify(t => t.GetCurrentAsync(UserEmail), Times.Once);
+        _executor.Verify(e => e.CanProcessAsync(), Times.Once);
+        VerifyNoOtherCalls();
+        VerifyLog(LogLevel.Warning, "Decision processing is not available");
     }
 
     [TestMethod]
     public async Task Submitting_When_No_Decisions_Exist_Returns_An_Error()
     {
-        var storeMock = new Mock<IDecisionStore>();
-        var trackerMock = new Mock<IDecisionBatchTracker>();
-        var executorMock = new Mock<IDecisionProcessingExecutor>();
-        var backgroundJobsMock = new Mock<IBackgroundJobClient>(MockBehavior.Strict);
-        var logger = new TestLogger<DecisionSubmissionService>();
+        SetupReservation(null);
 
-        trackerMock.Setup(t => t.FailOrphanedPendingAsync(It.IsAny<DateTimeOffset>(), "Decision processing job was not enqueued."))
-            .Returns(Task.CompletedTask);
-        trackerMock.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync((DecisionBatchStatus?)null);
-        executorMock.Setup(e => e.CanProcessAsync()).ReturnsAsync(true);
-        storeMock.Setup(s => s.CountAsync(UserEmail)).ReturnsAsync(0);
+        var result = await Service.SubmitAsync(UserEmail);
 
-        var service = new DecisionSubmissionService(
-            storeMock.Object,
-            trackerMock.Object,
-            executorMock.Object,
-            backgroundJobsMock.Object,
-            logger);
-
-        var result = await service.SubmitAsync(UserEmail);
-
-        result.Success.Should().BeFalse();
-        result.ErrorMessage.Should().Be("There are no decisions to submit.");
-        result.BatchStatus.Should().BeNull();
-
-        trackerMock.Verify(t => t.GetCurrentAsync(UserEmail), Times.Once);
-        executorMock.Verify(e => e.CanProcessAsync(), Times.Once);
-        storeMock.Verify(s => s.CountAsync(UserEmail), Times.Once);
-        trackerMock.VerifyNoOtherCalls();
-        backgroundJobsMock.VerifyNoOtherCalls();
+        Assert.IsFalse(result.Success);
+        Assert.IsNull(result.BatchStatus);
+        Assert.AreEqual(DecisionSubmissionResult.NoDecisions().ErrorMessage, result.ErrorMessage);
+        _tracker.Verify(t => t.GetCurrentAsync(UserEmail), Times.Once);
+        _executor.Verify(e => e.CanProcessAsync(), Times.Once);
+        _tracker.Verify(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
+        VerifyNoOtherCalls();
     }
 
     [TestMethod]
-    public async Task Submitting_When_Ready_Starts_Background_Processing_And_Logs_Information()
+    public async Task Submitting_When_Ready_Dispatches_Reserved_Batch_And_Reports_Persisted_Status()
     {
-        var storeMock = new Mock<IDecisionStore>();
-        var trackerMock = new Mock<IDecisionBatchTracker>();
-        var executorMock = new Mock<IDecisionProcessingExecutor>();
-        var backgroundJobsMock = new Mock<IBackgroundJobClient>();
-        var logger = new TestLogger<DecisionSubmissionService>();
+        var order = new MockSequence();
+        _tracker.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync((DecisionBatchStatus?)null);
+        _executor.Setup(e => e.CanProcessAsync()).ReturnsAsync(true);
+        _tracker.InSequence(order).Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>()))
+            .ReturnsAsync(Reserved);
+        _tracker.InSequence(order).Setup(t => t.TryBeginDispatchAsync(Reserved.BatchId, It.IsAny<DateTimeOffset>()))
+            .ReturnsAsync(true);
+        _jobs.InSequence(order).Setup(b => b.Create(It.Is<Job>(job => MatchesReservedJob(job)), It.IsAny<EnqueuedState>()))
+            .Returns(JobId);
+        var attached = Reserved with { JobId = JobId };
+        _tracker.InSequence(order).Setup(t => t.SetJobIdAsync(Reserved.BatchId, JobId)).ReturnsAsync(attached);
 
-        var sequence = new MockSequence();
-        trackerMock.InSequence(sequence)
-            .Setup(t => t.FailOrphanedPendingAsync(It.IsAny<DateTimeOffset>(), "Decision processing job was not enqueued."))
-            .Returns(Task.CompletedTask);
-        trackerMock.InSequence(sequence)
-            .Setup(t => t.GetCurrentAsync(UserEmail))
-            .ReturnsAsync((DecisionBatchStatus?)null);
-        executorMock.Setup(e => e.CanProcessAsync()).ReturnsAsync(true);
-        storeMock.Setup(s => s.CountAsync(UserEmail)).ReturnsAsync(3);
+        var result = await Service.SubmitAsync(UserEmail);
 
-        Job? capturedJob = null;
-        trackerMock.InSequence(sequence)
-            .Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>()))
-            .ReturnsAsync((string _, DateTimeOffset start) => new DecisionBatchStatus { BatchId = 42, JobId = string.Empty, StartedAt = start });
-        backgroundJobsMock.InSequence(sequence)
-            .Setup(b => b.Create(It.IsAny<Job>(), It.IsAny<IState>()))
-            .Callback<Job, IState>((job, _) => capturedJob = job)
-            .Returns("job-123");
-        trackerMock.InSequence(sequence)
-            .Setup(t => t.SetJobIdAsync(42, "job-123"))
-            .ReturnsAsync(new DecisionBatchStatus { BatchId = 42, JobId = "job-123", StartedAt = DateTimeOffset.UtcNow });
-
-        var service = new DecisionSubmissionService(
-            storeMock.Object,
-            trackerMock.Object,
-            executorMock.Object,
-            backgroundJobsMock.Object,
-            logger);
-
-        var result = await service.SubmitAsync(UserEmail);
-
-        result.Success.Should().BeTrue();
-        result.ErrorMessage.Should().BeNull();
-        result.BatchStatus.Should().NotBeNull();
-        result.BatchStatus!.JobId.Should().Be("job-123");
-        result.BatchStatus.StartedAt.Should().BeCloseTo(DateTimeOffset.UtcNow, TimeSpan.FromSeconds(5));
-
-        logger.Entries.Should().ContainSingle(entry =>
-            entry.Level == LogLevel.Information &&
-            entry.Message.Contains("Queued decision processing job job-123 for user@example.com", StringComparison.Ordinal));
-
-        capturedJob.Should().NotBeNull();
-        capturedJob!.Type.Should().Be(typeof(DecisionProcessingJob));
-        capturedJob.Method.Name.Should().Be(nameof(DecisionProcessingJob.ExecuteAsync));
-        capturedJob.Args.Should().HaveCount(1);
-        capturedJob.Args[0].Should().Be(UserEmail);
-
-        trackerMock.Verify(t => t.GetCurrentAsync(UserEmail), Times.Once);
-        trackerMock.Verify(t => t.FailOrphanedPendingAsync(It.IsAny<DateTimeOffset>(), "Decision processing job was not enqueued."), Times.Once);
-        executorMock.Verify(e => e.CanProcessAsync(), Times.Once);
-        storeMock.Verify(s => s.CountAsync(UserEmail), Times.Once);
-        trackerMock.Verify(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
-        trackerMock.Verify(t => t.SetJobIdAsync(42, "job-123"), Times.Once);
-        backgroundJobsMock.Verify(b => b.Create(It.IsAny<Job>(), It.IsAny<IState>()), Times.Once);
+        Assert.IsTrue(result.Success);
+        Assert.AreSame(attached, result.BatchStatus);
+        VerifyLog(LogLevel.Information, "Queued decision batch");
     }
 
     [TestMethod]
-    public async Task Submitting_When_Concurrent_Start_Detects_Existing_Active_Batch_Returns_Already_In_Progress()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task Concurrent_Reservation_Conflict_Reconciles_Without_Dispatching(bool activeRowFound)
     {
-        var storeMock = new Mock<IDecisionStore>();
-        var trackerMock = new Mock<IDecisionBatchTracker>();
-        var executorMock = new Mock<IDecisionProcessingExecutor>();
-        var backgroundJobsMock = new Mock<IBackgroundJobClient>(MockBehavior.Strict);
-        var logger = new TestLogger<DecisionSubmissionService>();
-
-        trackerMock.Setup(t => t.FailOrphanedPendingAsync(It.IsAny<DateTimeOffset>(), "Decision processing job was not enqueued."))
-            .Returns(Task.CompletedTask);
-        var active = new DecisionBatchStatus { JobId = "job-existing", StartedAt = DateTimeOffset.UtcNow };
-        trackerMock.SetupSequence(t => t.GetCurrentAsync(UserEmail))
-            .ReturnsAsync((DecisionBatchStatus?)null)
-            .ReturnsAsync(active);
-        executorMock.Setup(e => e.CanProcessAsync()).ReturnsAsync(true);
-        storeMock.Setup(s => s.CountAsync(UserEmail)).ReturnsAsync(2);
-        trackerMock.Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>()))
+        _tracker.SetupSequence(t => t.GetCurrentAsync(UserEmail))
+            .ReturnsAsync((DecisionBatchStatus?)null).ReturnsAsync(activeRowFound ? Reserved : null);
+        _executor.Setup(e => e.CanProcessAsync()).ReturnsAsync(true);
+        _tracker.Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>()))
             .ThrowsAsync(new ActiveDecisionBatchExistsException(UserEmail));
 
-        var service = new DecisionSubmissionService(
-            storeMock.Object,
-            trackerMock.Object,
-            executorMock.Object,
-            backgroundJobsMock.Object,
-            logger);
+        var result = await Service.SubmitAsync(UserEmail);
 
-        var result = await service.SubmitAsync(UserEmail);
+        if (activeRowFound)
+        {
+            Assert.AreSame(Reserved, result.BatchStatus);
+            Assert.AreEqual(DecisionSubmissionResult.AlreadyInProgress(Reserved).ErrorMessage, result.ErrorMessage);
+        }
+        else
+        {
+            AssertUnavailable(result);
+        }
 
-        result.Success.Should().BeFalse();
-        result.ErrorMessage.Should().Be("A batch is already being processed.");
-        result.BatchStatus.Should().BeSameAs(active);
-        backgroundJobsMock.VerifyNoOtherCalls();
+        _jobs.VerifyNoOtherCalls();
     }
 
     [TestMethod]
-    public async Task Submitting_When_Concurrent_Start_Reports_Conflict_But_Current_Batch_Is_Missing_Returns_Processing_Unavailable()
+    public async Task Hangfire_Filter_Cancellation_Cancels_Only_The_Unclaimed_Batch()
     {
-        var storeMock = new Mock<IDecisionStore>();
-        var trackerMock = new Mock<IDecisionBatchTracker>();
-        var executorMock = new Mock<IDecisionProcessingExecutor>();
-        var backgroundJobsMock = new Mock<IBackgroundJobClient>(MockBehavior.Strict);
-        var logger = new TestLogger<DecisionSubmissionService>();
+        SetupDispatch();
+        _jobs.Setup(j => j.Create(It.IsAny<Job>(), It.IsAny<EnqueuedState>())).Returns((string)null!);
+        _tracker.Setup(t => t.CancelUnclaimedAsync(Reserved.BatchId, It.IsAny<string>())).ReturnsAsync(true);
 
-        trackerMock.Setup(t => t.FailOrphanedPendingAsync(It.IsAny<DateTimeOffset>(), "Decision processing job was not enqueued."))
-            .Returns(Task.CompletedTask);
-        trackerMock.SetupSequence(t => t.GetCurrentAsync(UserEmail))
-            .ReturnsAsync((DecisionBatchStatus?)null)
-            .ReturnsAsync((DecisionBatchStatus?)null);
-        executorMock.Setup(e => e.CanProcessAsync()).ReturnsAsync(true);
-        storeMock.Setup(s => s.CountAsync(UserEmail)).ReturnsAsync(1);
-        trackerMock.Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>()))
-            .ThrowsAsync(new ActiveDecisionBatchExistsException(UserEmail));
+        AssertUnavailable(await Service.SubmitAsync(UserEmail));
 
-        var service = new DecisionSubmissionService(
-            storeMock.Object,
-            trackerMock.Object,
-            executorMock.Object,
-            backgroundJobsMock.Object,
-            logger);
-
-        var result = await service.SubmitAsync(UserEmail);
-
-        result.Success.Should().BeFalse();
-        result.ErrorMessage.Should().Be("Decision processing is not available.");
-        result.BatchStatus.Should().BeNull();
+        _tracker.Verify(t => t.CancelUnclaimedAsync(Reserved.BatchId, It.IsAny<string>()), Times.Once);
+        _tracker.Verify(t => t.SetJobIdAsync(It.IsAny<int>(), It.IsAny<string>()), Times.Never);
     }
 
     [TestMethod]
-    public async Task Submitting_When_Enqueue_Fails_Marks_Batch_Failed_And_Returns_Processing_Unavailable()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Enqueue_Exception_Leaves_Reservation_Owned_Even_For_Cancellation_Exception(bool canceled)
     {
-        var storeMock = new Mock<IDecisionStore>();
-        var trackerMock = new Mock<IDecisionBatchTracker>();
-        var executorMock = new Mock<IDecisionProcessingExecutor>();
-        var backgroundJobsMock = new Mock<IBackgroundJobClient>();
-        var logger = new TestLogger<DecisionSubmissionService>();
+        SetupDispatch();
+        Exception error = canceled ? new OperationCanceledException() : new InvalidOperationException();
+        _jobs.Setup(j => j.Create(It.IsAny<Job>(), It.IsAny<EnqueuedState>())).Throws(error);
+        _tracker.Setup(t => t.GetByBatchIdAsync(Reserved.BatchId)).ReturnsAsync(Reserved);
 
-        trackerMock.Setup(t => t.FailOrphanedPendingAsync(It.IsAny<DateTimeOffset>(), "Decision processing job was not enqueued."))
-            .Returns(Task.CompletedTask);
-        trackerMock.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync((DecisionBatchStatus?)null);
-        executorMock.Setup(e => e.CanProcessAsync()).ReturnsAsync(true);
-        storeMock.Setup(s => s.CountAsync(UserEmail)).ReturnsAsync(1);
-        trackerMock.Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>()))
-            .ReturnsAsync((string _, DateTimeOffset start) => new DecisionBatchStatus { BatchId = 50, JobId = string.Empty, StartedAt = start });
-        backgroundJobsMock.Setup(b => b.Create(It.IsAny<Job>(), It.IsAny<IState>()))
-            .Throws(new InvalidOperationException("hangfire offline"));
-        trackerMock.Setup(t => t.FailAsync(UserEmail, It.IsAny<DateTimeOffset>(), "Failed to enqueue decision processing job."))
-            .Returns(Task.CompletedTask);
+        AssertUnavailable(await Service.SubmitAsync(UserEmail));
 
-        var service = new DecisionSubmissionService(
-            storeMock.Object,
-            trackerMock.Object,
-            executorMock.Object,
-            backgroundJobsMock.Object,
-            logger);
-
-        var result = await service.SubmitAsync(UserEmail);
-
-        result.Success.Should().BeFalse();
-        result.ErrorMessage.Should().Be("Decision processing is not available.");
-        trackerMock.Verify(t => t.FailAsync(UserEmail, It.IsAny<DateTimeOffset>(), "Failed to enqueue decision processing job."), Times.Once);
-        trackerMock.Verify(t => t.SetJobIdAsync(It.IsAny<int>(), It.IsAny<string>()), Times.Never);
+        _tracker.Verify(t => t.CancelUnclaimedAsync(It.IsAny<int>(), It.IsAny<string>()), Times.Never);
+        VerifyLog(LogLevel.Error, "Could not confirm dispatch");
     }
 
     [TestMethod]
-    public async Task Submitting_When_Enqueue_Returns_Null_Marks_Batch_Failed_And_Returns_Processing_Unavailable()
+    public async Task Lost_Enqueue_Acknowledgement_Can_Reconcile_With_Fast_Worker_Attachment()
     {
-        var storeMock = new Mock<IDecisionStore>();
-        var trackerMock = new Mock<IDecisionBatchTracker>();
-        var executorMock = new Mock<IDecisionProcessingExecutor>();
-        var backgroundJobsMock = new Mock<IBackgroundJobClient>();
-        var logger = new TestLogger<DecisionSubmissionService>();
+        SetupDispatch();
+        var finished = Reserved with { JobId = JobId, ExecutionStartedAt = DateTimeOffset.Now, CompletedAt = DateTimeOffset.Now };
+        _jobs.Setup(j => j.Create(It.IsAny<Job>(), It.IsAny<EnqueuedState>()))
+            .Throws(new InvalidOperationException("Acknowledgement lost"));
+        _tracker.Setup(t => t.GetByBatchIdAsync(Reserved.BatchId)).ReturnsAsync(finished);
 
-        trackerMock.Setup(t => t.FailOrphanedPendingAsync(It.IsAny<DateTimeOffset>(), "Decision processing job was not enqueued."))
-            .Returns(Task.CompletedTask);
-        trackerMock.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync((DecisionBatchStatus?)null);
-        executorMock.Setup(e => e.CanProcessAsync()).ReturnsAsync(true);
-        storeMock.Setup(s => s.CountAsync(UserEmail)).ReturnsAsync(1);
-        trackerMock.Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>()))
-            .ReturnsAsync((string _, DateTimeOffset start) => new DecisionBatchStatus { BatchId = 51, JobId = string.Empty, StartedAt = start });
-        backgroundJobsMock.Setup(b => b.Create(It.IsAny<Job>(), It.IsAny<IState>()))
-            .Returns((string)null!);
-        trackerMock.Setup(t => t.FailAsync(UserEmail, It.IsAny<DateTimeOffset>(), "Decision processing job enqueue was cancelled."))
-            .Returns(Task.CompletedTask);
+        var result = await Service.SubmitAsync(UserEmail);
 
-        var service = new DecisionSubmissionService(
-            storeMock.Object,
-            trackerMock.Object,
-            executorMock.Object,
-            backgroundJobsMock.Object,
-            logger);
-
-        var result = await service.SubmitAsync(UserEmail);
-
-        result.Success.Should().BeFalse();
-        result.ErrorMessage.Should().Be("Decision processing is not available.");
-        trackerMock.Verify(t => t.FailAsync(UserEmail, It.IsAny<DateTimeOffset>(), "Decision processing job enqueue was cancelled."), Times.Once);
-        trackerMock.Verify(t => t.SetJobIdAsync(It.IsAny<int>(), It.IsAny<string>()), Times.Never);
+        Assert.IsTrue(result.Success);
+        Assert.AreSame(finished, result.BatchStatus);
     }
 
     [TestMethod]
-    public async Task Submitting_When_SetJobId_Fails_Reconciles_Using_Persisted_Batch()
+    public async Task Retries_Transient_Attachment_And_Preserves_Fast_Completion()
     {
-        var storeMock = new Mock<IDecisionStore>();
-        var trackerMock = new Mock<IDecisionBatchTracker>();
-        var executorMock = new Mock<IDecisionProcessingExecutor>();
-        var backgroundJobsMock = new Mock<IBackgroundJobClient>();
-        var logger = new TestLogger<DecisionSubmissionService>();
+        SetupAcceptedJob();
+        var finished = Reserved with { JobId = JobId, ExecutionStartedAt = DateTimeOffset.Now, CompletedAt = DateTimeOffset.Now };
+        _tracker.SetupSequence(t => t.SetJobIdAsync(Reserved.BatchId, JobId))
+            .ThrowsAsync(new InvalidOperationException()).ReturnsAsync(finished);
 
-        trackerMock.Setup(t => t.FailOrphanedPendingAsync(It.IsAny<DateTimeOffset>(), "Decision processing job was not enqueued."))
-            .Returns(Task.CompletedTask);
-        trackerMock.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync((DecisionBatchStatus?)null);
-        executorMock.Setup(e => e.CanProcessAsync()).ReturnsAsync(true);
-        storeMock.Setup(s => s.CountAsync(UserEmail)).ReturnsAsync(1);
-        trackerMock.Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>()))
-            .ReturnsAsync((string _, DateTimeOffset start) => new DecisionBatchStatus { BatchId = 77, JobId = string.Empty, StartedAt = start });
-        backgroundJobsMock.Setup(b => b.Create(It.IsAny<Job>(), It.IsAny<IState>()))
-            .Returns("job-77");
-        trackerMock.Setup(t => t.SetJobIdAsync(77, "job-77"))
-            .ThrowsAsync(new InvalidOperationException("transient SQL"));
-        trackerMock.Setup(t => t.GetByBatchIdAsync(77))
-            .ReturnsAsync(new DecisionBatchStatus { BatchId = 77, JobId = string.Empty, StartedAt = DateTimeOffset.UtcNow });
+        var result = await Service.SubmitAsync(UserEmail);
 
-        var service = new DecisionSubmissionService(
-            storeMock.Object,
-            trackerMock.Object,
-            executorMock.Object,
-            backgroundJobsMock.Object,
-            logger);
-
-        var result = await service.SubmitAsync(UserEmail);
-
-        result.Success.Should().BeTrue();
-        result.BatchStatus.Should().NotBeNull();
-        result.BatchStatus!.BatchId.Should().Be(77);
-        result.BatchStatus.JobId.Should().Be("job-77");
+        Assert.IsTrue(result.Success);
+        Assert.AreSame(finished, result.BatchStatus);
+        _tracker.Verify(t => t.SetJobIdAsync(Reserved.BatchId, JobId), Times.Exactly(2));
+        _tracker.Verify(t => t.GetByBatchIdAsync(It.IsAny<int>()), Times.Never);
     }
 
     [TestMethod]
-    public async Task Submitting_When_SetJobId_And_Reconciliation_Read_Fail_Returns_Processing_Unavailable()
+    [DataRow(JobId, true)]
+    [DataRow("", false)]
+    [DataRow("other", false)]
+    [DataRow(null, false)]
+    public async Task Repeated_Attachment_Failure_Reports_Only_Matching_Durable_JobId(string? persistedId, bool success)
     {
-        var storeMock = new Mock<IDecisionStore>();
-        var trackerMock = new Mock<IDecisionBatchTracker>();
-        var executorMock = new Mock<IDecisionProcessingExecutor>();
-        var backgroundJobsMock = new Mock<IBackgroundJobClient>();
-        var logger = new TestLogger<DecisionSubmissionService>();
+        SetupAcceptedJob();
+        _tracker.Setup(t => t.SetJobIdAsync(Reserved.BatchId, JobId)).ThrowsAsync(new InvalidOperationException());
+        var read = _tracker.Setup(t => t.GetByBatchIdAsync(Reserved.BatchId));
+        if (persistedId is null)
+        {
+            read.ThrowsAsync(new InvalidOperationException());
+        }
+        else
+        {
+            read.ReturnsAsync(Reserved with { JobId = persistedId });
+        }
 
-        trackerMock.Setup(t => t.FailOrphanedPendingAsync(It.IsAny<DateTimeOffset>(), "Decision processing job was not enqueued."))
-            .Returns(Task.CompletedTask);
-        trackerMock.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync((DecisionBatchStatus?)null);
-        executorMock.Setup(e => e.CanProcessAsync()).ReturnsAsync(true);
-        storeMock.Setup(s => s.CountAsync(UserEmail)).ReturnsAsync(1);
-        trackerMock.Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>()))
-            .ReturnsAsync((string _, DateTimeOffset start) => new DecisionBatchStatus { BatchId = 78, JobId = string.Empty, StartedAt = start });
-        backgroundJobsMock.Setup(b => b.Create(It.IsAny<Job>(), It.IsAny<IState>()))
-            .Returns("job-78");
-        trackerMock.Setup(t => t.SetJobIdAsync(78, "job-78"))
-            .ThrowsAsync(new InvalidOperationException("transient SQL"));
-        trackerMock.Setup(t => t.GetByBatchIdAsync(78))
-            .ThrowsAsync(new InvalidOperationException("transient read SQL"));
+        var result = await Service.SubmitAsync(UserEmail);
 
-        var service = new DecisionSubmissionService(
-            storeMock.Object,
-            trackerMock.Object,
-            executorMock.Object,
-            backgroundJobsMock.Object,
-            logger);
+        Assert.AreEqual(success, result.Success);
+        if (success)
+        {
+            Assert.AreEqual(persistedId, result.BatchStatus?.JobId);
+        }
+        else
+        {
+            AssertUnavailable(result);
+        }
 
-        var result = await service.SubmitAsync(UserEmail);
+        _tracker.Verify(t => t.SetJobIdAsync(Reserved.BatchId, JobId), Times.Exactly(2));
+        _tracker.Verify(t => t.GetByBatchIdAsync(Reserved.BatchId), Times.Once);
+        _tracker.Verify(t => t.CancelUnclaimedAsync(It.IsAny<int>(), It.IsAny<string>()), Times.Never);
+    }
 
-        result.Success.Should().BeFalse();
-        result.ErrorMessage.Should().Be("Decision processing is not available.");
-        result.BatchStatus.Should().BeNull();
+    [TestMethod]
+    public async Task Lost_Dispatch_Marker_Acknowledgement_Does_Not_Enqueue()
+    {
+        SetupReservation(Reserved);
+        _tracker.Setup(t => t.TryBeginDispatchAsync(Reserved.BatchId, It.IsAny<DateTimeOffset>()))
+            .ThrowsAsync(new InvalidOperationException());
+        _tracker.Setup(t => t.GetByBatchIdAsync(Reserved.BatchId)).ThrowsAsync(new InvalidOperationException());
+
+        AssertUnavailable(await Service.SubmitAsync(UserEmail));
+
+        _jobs.VerifyNoOtherCalls();
+        _tracker.Verify(t => t.CancelUnclaimedAsync(It.IsAny<int>(), It.IsAny<string>()), Times.Never);
+    }
+
+    private void SetupReservation(DecisionBatchStatus? status)
+    {
+        _tracker.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync((DecisionBatchStatus?)null);
+        _executor.Setup(e => e.CanProcessAsync()).ReturnsAsync(true);
+        _tracker.Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>())).ReturnsAsync(status);
+    }
+
+    private void SetupDispatch()
+    {
+        SetupReservation(Reserved);
+        _tracker.Setup(t => t.TryBeginDispatchAsync(Reserved.BatchId, It.IsAny<DateTimeOffset>())).ReturnsAsync(true);
+    }
+
+    private void SetupAcceptedJob()
+    {
+        SetupDispatch();
+        _jobs.Setup(j => j.Create(It.IsAny<Job>(), It.IsAny<EnqueuedState>())).Returns(JobId);
+    }
+
+    private static bool MatchesReservedJob(Job job) =>
+        job.Type == typeof(DecisionProcessingJob) && job.Method.Name == nameof(DecisionProcessingJob.ExecuteAsync) &&
+        job.Args.Count == 3 && Equals(job.Args[0], Reserved.BatchId) && Equals(job.Args[1], UserEmail) && job.Args[2] is null;
+
+    private static void AssertUnavailable(DecisionSubmissionResult result)
+    {
+        Assert.IsFalse(result.Success);
+        Assert.IsNull(result.BatchStatus);
+        Assert.AreEqual(DecisionSubmissionResult.ProcessingUnavailable().ErrorMessage, result.ErrorMessage);
+    }
+
+    private void VerifyLog(LogLevel level, string start) =>
+        _logger.Verify(log => log.Log(level, It.IsAny<EventId>(),
+            It.Is<It.IsAnyType>((state, _) => state.ToString()!.StartsWith(start, StringComparison.Ordinal)),
+            It.IsAny<Exception>(), It.IsAny<Func<It.IsAnyType, Exception?, string>>()), Times.Once);
+
+    private void VerifyNoOtherCalls()
+    {
+        _tracker.VerifyNoOtherCalls();
+        _executor.VerifyNoOtherCalls();
+        _jobs.VerifyNoOtherCalls();
     }
 }

@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Data;
+using System.Data.Common;
 using System.Linq;
 using System.Threading.Tasks;
 using Dapper;
@@ -9,48 +10,59 @@ namespace Clc.BibDedupe.Web.Services;
 
 public class SqlDecisionStore(IDbConnection db) : IDecisionStore
 {
-    private const string Table = "BibDedupe.DecisionQueue";
-
-    public async Task AddAsync(string userId, PairDecision decision)
+    public Task AddAsync(string userId, PairDecision decision) => MutateAsync(userId, async transaction =>
     {
-        var decisions = await LoadDecisionSummariesAsync(userId);
-        var existing = decisions.FirstOrDefault(d =>
-            d.Pair.LeftBibId == decision.Pair.LeftBibId &&
-            d.Pair.RightBibId == decision.Pair.RightBibId);
-        if (existing is not null)
-        {
-            existing.Action = decision.Action;
-        }
-        else
-        {
-            decisions.Add(new PairDecision
-            {
-                Pair = new BibDupePair
-                {
-                    LeftBibId = decision.Pair.LeftBibId,
-                    RightBibId = decision.Pair.RightBibId
-                },
-                Action = decision.Action
-            });
-        }
+        var keepLeftId = (int)BibDupePairAction.KeepLeft;
+        var keepRightId = (int)BibDupePairAction.KeepRight;
 
-        DecisionConflictValidator.EnsureNoMergeConflicts(decisions);
+        var existingMergesQuery = @"
+            SELECT LeftBibId, RightBibId, ActionId
+            FROM BibDedupe.DecisionQueue
+            WHERE UserEmail = @UserEmail
+              AND ActionId IN (@KeepLeftId, @KeepRightId)
+              AND NOT (LeftBibId = @LeftBibId AND RightBibId = @RightBibId)";
 
         var parameters = new
         {
             UserEmail = userId,
             LeftBibId = decision.Pair.LeftBibId,
             RightBibId = decision.Pair.RightBibId,
-            ActionId = (int)decision.Action
+            ActionId = (int)decision.Action,
+            KeepLeftId = keepLeftId,
+            KeepRightId = keepRightId
         };
 
-        var updated = await db.ExecuteAsync($"UPDATE {Table} SET ActionId = @ActionId WHERE UserEmail = @UserEmail AND LeftBibId = @LeftBibId AND RightBibId = @RightBibId", parameters);
+        var mergeRows = await db.QueryAsync<DecisionSummaryRow>(existingMergesQuery, parameters, transaction);
+
+        var decisions = mergeRows.Select(r => new PairDecision
+        {
+            Pair = new BibDupePair
+            {
+                LeftBibId = r.LeftBibId,
+                RightBibId = r.RightBibId
+            },
+            Action = (BibDupePairAction)r.ActionId
+        }).ToList();
+
+        decisions.Add(decision);
+
+        DecisionConflictValidator.EnsureNoMergeConflicts(decisions);
+
+        var updated = await db.ExecuteAsync($"""
+            {SqlDecisionBatchTracker.SetOptions}
+            UPDATE BibDedupe.DecisionQueue SET ActionId = @ActionId
+            WHERE UserEmail = @UserEmail AND LeftBibId = @LeftBibId AND RightBibId = @RightBibId;
+            """, parameters, transaction);
 
         if (updated == 0)
         {
-            await db.ExecuteAsync($"INSERT INTO {Table}(UserEmail, LeftBibId, RightBibId, ActionId) VALUES (@UserEmail, @LeftBibId, @RightBibId, @ActionId)", parameters);
+            await db.ExecuteAsync($"""
+                {SqlDecisionBatchTracker.SetOptions}
+                INSERT INTO BibDedupe.DecisionQueue (UserEmail, LeftBibId, RightBibId, ActionId)
+                VALUES (@UserEmail, @LeftBibId, @RightBibId, @ActionId);
+                """, parameters, transaction);
         }
-    }
+    });
 
     public async Task<IEnumerable<PairDecision>> GetAllAsync(string userId)
     {
@@ -126,14 +138,44 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
             };
     }
 
-    public Task RemoveAsync(string userId, int leftBibId, int rightBibId) =>
-        db.ExecuteAsync($"DELETE FROM {Table} WHERE UserEmail = @UserEmail AND LeftBibId = @LeftBibId AND RightBibId = @RightBibId",
-            new { UserEmail = userId, LeftBibId = leftBibId, RightBibId = rightBibId });
+    public Task RemoveAsync(string userId, int leftBibId, int rightBibId) => MutateAsync(userId, transaction =>
+        db.ExecuteAsync($"""
+            {SqlDecisionBatchTracker.SetOptions}
+            DELETE FROM BibDedupe.DecisionQueue
+            WHERE UserEmail = @UserEmail AND LeftBibId = @LeftBibId AND RightBibId = @RightBibId;
+            """, new { UserEmail = userId, LeftBibId = leftBibId, RightBibId = rightBibId }, transaction));
 
     public Task UpdateAsync(string userId, PairDecision decision) => AddAsync(userId, decision);
 
     public async Task<int> CountAsync(string userId) =>
-        await db.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM {Table} WHERE UserEmail = @UserEmail", new { UserEmail = userId });
+        await db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM BibDedupe.DecisionQueue WHERE UserEmail = @UserEmail", new { UserEmail = userId });
+
+    private async Task MutateAsync(string userId, Func<IDbTransaction, Task> mutate)
+    {
+        var connection = (DbConnection)db;
+        var openedHere = connection.State == ConnectionState.Closed;
+        if (openedHere)
+        {
+            await connection.OpenAsync();
+        }
+
+        try
+        {
+            await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+            await SqlDecisionQueueLock.AcquireAsync(connection, transaction, userId);
+            await SqlDecisionQueueLock.ThrowIfActiveAsync(connection, transaction, userId);
+
+            await mutate(transaction);
+            await transaction.CommitAsync();
+        }
+        finally
+        {
+            if (openedHere)
+            {
+                await connection.CloseAsync();
+            }
+        }
+    }
 
     private static PairDecision MapRow(DecisionRow row) => new()
     {
@@ -164,23 +206,6 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
         public string? RightAuthor { get; init; }
         public string? TOM { get; init; }
         public string? MatchesJson { get; init; }
-    }
-
-    private async Task<List<PairDecision>> LoadDecisionSummariesAsync(string userId)
-    {
-        var rows = await db.QueryAsync<DecisionSummaryRow>(
-            $"SELECT LeftBibId, RightBibId, ActionId FROM {Table} WHERE UserEmail = @UserEmail",
-            new { UserEmail = userId });
-
-        return rows.Select(r => new PairDecision
-        {
-            Pair = new BibDupePair
-            {
-                LeftBibId = r.LeftBibId,
-                RightBibId = r.RightBibId
-            },
-            Action = (BibDupePairAction)r.ActionId
-        }).ToList();
     }
 
     private sealed class DecisionSummaryRow

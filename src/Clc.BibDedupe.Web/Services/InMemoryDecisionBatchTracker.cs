@@ -1,102 +1,110 @@
-using System.Collections.Concurrent;
 using Clc.BibDedupe.Web.Models;
 
 namespace Clc.BibDedupe.Web.Services;
 
-public class InMemoryDecisionBatchTracker : IDecisionBatchTracker
+public class InMemoryDecisionBatchTracker(IDecisionStore store) : IDecisionBatchTracker
 {
-    private readonly ConcurrentDictionary<string, DecisionBatchStatus> batches = new();
+    private readonly object gate = new();
+    private readonly Dictionary<int, DecisionBatchStatus> batches = new();
+    private readonly Dictionary<string, int> activeBatches = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<int, string> reviewers = new();
     private int nextBatchId;
-    public Task FailOrphanedPendingAsync(DateTimeOffset staleBefore, string failureMessage)
-    {
-        foreach (var (userEmail, status) in batches)
-        {
-            if (!status.IsTerminal && string.IsNullOrWhiteSpace(status.JobId) && status.StartedAt < staleBefore)
-            {
-                batches[userEmail] = status with { FailedAt = DateTimeOffset.UtcNow, FailureMessage = failureMessage };
-            }
-        }
-
-        return Task.CompletedTask;
-    }
-
-    public Task CompleteAsync(string userEmail, DateTimeOffset completedAt)
-    {
-        if (batches.TryGetValue(userEmail, out var status) && !status.IsTerminal)
-        {
-            batches[userEmail] = status with { CompletedAt = completedAt, FailedAt = null, FailureMessage = null };
-        }
-
-        return Task.CompletedTask;
-    }
-
-    public Task FailAsync(string userEmail, DateTimeOffset failedAt, string errorMessage)
-    {
-        if (batches.TryGetValue(userEmail, out var status) && !status.IsTerminal)
-        {
-            batches[userEmail] = status with { FailedAt = failedAt, FailureMessage = errorMessage };
-        }
-
-        return Task.CompletedTask;
-    }
 
     public Task<DecisionBatchStatus?> GetCurrentAsync(string userEmail)
     {
-        if (batches.TryGetValue(userEmail, out var status) && !status.IsTerminal)
+        lock (gate)
         {
-            return Task.FromResult<DecisionBatchStatus?>(status);
+            return Task.FromResult(activeBatches.TryGetValue(userEmail, out var batchId) ? batches[batchId] : null);
         }
-
-        return Task.FromResult<DecisionBatchStatus?>(null);
     }
 
     public Task<DecisionBatchStatus?> GetByBatchIdAsync(int batchId)
     {
-        var status = batches.Values.FirstOrDefault(s => s.BatchId == batchId);
-        return Task.FromResult<DecisionBatchStatus?>(status);
+        lock (gate)
+        {
+            return Task.FromResult(batches.GetValueOrDefault(batchId));
+        }
     }
 
-    public Task<DecisionBatchStatus> StartAsync(string userEmail, DateTimeOffset startedAt)
+    public async Task<DecisionBatchStatus?> StartAsync(string userEmail, DateTimeOffset startedAt)
     {
-        var status = new DecisionBatchStatus
+        var count = await store.CountAsync(userEmail);
+        lock (gate)
         {
-            BatchId = Interlocked.Increment(ref nextBatchId),
-            JobId = string.Empty,
-            StartedAt = startedAt,
-            CompletedAt = null,
-            FailedAt = null,
-            FailureMessage = null
-        };
+            if (activeBatches.ContainsKey(userEmail))
+            {
+                throw new ActiveDecisionBatchExistsException(userEmail);
+            }
 
-        try
-        {
-            var updated = batches.AddOrUpdate(
-                userEmail,
-                status,
-                (_, existing) => existing.IsTerminal ? status : throw new ActiveDecisionBatchExistsException(userEmail));
+            if (count == 0)
+            {
+                return null;
+            }
 
-            return Task.FromResult(updated);
-        }
-        catch (ActiveDecisionBatchExistsException)
-        {
-            throw;
+            var batch = new DecisionBatchStatus { BatchId = ++nextBatchId, JobId = string.Empty, StartedAt = startedAt };
+            batches.Add(batch.BatchId, batch);
+            reviewers.Add(batch.BatchId, userEmail);
+            activeBatches.Add(userEmail, batch.BatchId);
+            return batch;
         }
     }
+
+    public Task<bool> TryBeginDispatchAsync(int batchId, DateTimeOffset dispatchStartedAt) =>
+        Transition(batchId, batch => batch.DispatchStartedAt is null,
+            batch => batch with { DispatchStartedAt = dispatchStartedAt });
 
     public Task<DecisionBatchStatus> SetJobIdAsync(int batchId, string jobId)
     {
-        var batch = batches.FirstOrDefault(kvp => kvp.Value.BatchId == batchId);
-        if (batch.Equals(default(KeyValuePair<string, DecisionBatchStatus>)))
+        ArgumentException.ThrowIfNullOrWhiteSpace(jobId);
+        lock (gate)
         {
-            throw new InvalidOperationException($"Unable to set JobId for batch {batchId}.");
-        }
+            if (!batches.TryGetValue(batchId, out var batch) || batch.DispatchStartedAt is null ||
+                (batch.JobId.Length != 0 && batch.JobId != jobId) || (batch.IsTerminal && batch.ExecutionStartedAt is null))
+            {
+                throw new InvalidOperationException($"Unable to attach Hangfire job {jobId} to batch {batchId}.");
+            }
 
-        var userEmail = batch.Key;
-        var status = batch.Value;
-        var updated = string.IsNullOrWhiteSpace(status.JobId)
-            ? status with { JobId = jobId }
-            : status;
-        batches[userEmail] = updated;
-        return Task.FromResult(updated);
+            var updated = batch with { JobId = jobId };
+            batches[batchId] = updated;
+            return Task.FromResult(updated);
+        }
+    }
+
+    public Task<bool> CancelUnclaimedAsync(int batchId, string failureMessage) =>
+        Transition(batchId, batch => batch.ExecutionStartedAt is null,
+            batch => batch with { FailedAt = DateTimeOffset.Now, FailureMessage = failureMessage });
+
+    public Task<bool> TryClaimAsync(int batchId, string userEmail, DateTimeOffset executionStartedAt) =>
+        Transition(batchId, batch => batch.DispatchStartedAt is not null && batch.ExecutionStartedAt is null &&
+            StringComparer.OrdinalIgnoreCase.Equals(reviewers[batchId], userEmail),
+            batch => batch with { ExecutionStartedAt = executionStartedAt });
+
+    public Task<bool> CompleteAsync(int batchId, DateTimeOffset completedAt) =>
+        Transition(batchId, batch => batch.ExecutionStartedAt is not null,
+            batch => batch with { CompletedAt = completedAt, ProcessingFinishedAt = completedAt });
+
+    public Task<bool> FailAsync(int batchId, DateTimeOffset failedAt, string errorMessage) =>
+        Transition(batchId, batch => batch.ExecutionStartedAt is not null,
+            batch => batch with { FailedAt = failedAt, ProcessingFinishedAt = failedAt, FailureMessage = errorMessage });
+
+    private Task<bool> Transition(int batchId, Predicate<DecisionBatchStatus> eligible,
+        Func<DecisionBatchStatus, DecisionBatchStatus> update)
+    {
+        lock (gate)
+        {
+            if (!batches.TryGetValue(batchId, out var batch) || batch.IsTerminal || !eligible(batch))
+            {
+                return Task.FromResult(false);
+            }
+
+            var updated = update(batch);
+            batches[batchId] = updated;
+            if (updated.IsTerminal)
+            {
+                activeBatches.Remove(reviewers[batchId]);
+            }
+
+            return Task.FromResult(true);
+        }
     }
 }

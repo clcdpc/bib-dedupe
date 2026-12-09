@@ -13,7 +13,6 @@ namespace Clc.BibDedupe.Web.Controllers;
 public class DecisionsController(
     IDecisionStore store,
     IDecisionSubmissionService submissionService,
-    IDecisionBatchTracker batchTracker,
     IDecisionBatchHistoryService historyService) : Controller
 {
     public async Task<IActionResult> Index()
@@ -54,14 +53,16 @@ public class DecisionsController(
     public async Task<IActionResult> Remove(int leftBibId, int rightBibId)
     {
         var email = User.GetEmail();
-        var batch = await batchTracker.GetCurrentAsync(email);
 
-        if (batch is not null)
+        try
         {
-            return Conflict("A submission is already in progress.");
+            await store.RemoveAsync(email, leftBibId, rightBibId);
         }
-
-        await store.RemoveAsync(email, leftBibId, rightBibId);
+        catch (ActiveDecisionBatchExistsException)
+        {
+            const string message = "A submission is already in progress.";
+            return Request.IsAjaxRequest() ? Conflict(new { error = message }) : Conflict(message);
+        }
 
         return Request.IsAjaxRequest()
             ? Ok()

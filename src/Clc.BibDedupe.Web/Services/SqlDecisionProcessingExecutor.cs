@@ -9,19 +9,21 @@ public class SqlDecisionProcessingExecutor(IDbConnection db) : IDecisionProcessi
 {
     public Task<bool> CanProcessAsync() => Task.FromResult(true);
 
-    public async Task<DecisionProcessingSummary> ExecuteAsync(string userEmail, CancellationToken cancellationToken = default)
+    public async Task<DecisionProcessingSummary> ExecuteAsync(int batchId, string userEmail, CancellationToken cancellationToken = default)
     {
         var parameters = new DynamicParameters();
+        parameters.Add("BatchId", batchId);
         parameters.Add("UserEmail", userEmail);
         parameters.Add("TotalDecisions", dbType: DbType.Int32, direction: ParameterDirection.Output);
         parameters.Add("SucceededCount", dbType: DbType.Int32, direction: ParameterDirection.Output);
         parameters.Add("FailedCount", dbType: DbType.Int32, direction: ParameterDirection.Output);
 
-        await db.ExecuteAsync(
+        await db.ExecuteAsync(new CommandDefinition(
             "BibDedupe.ProcessDecisionBatch",
             parameters,
             commandType: CommandType.StoredProcedure,
-            commandTimeout: 0);
+            commandTimeout: 0,
+            cancellationToken: cancellationToken));
 
         return new DecisionProcessingSummary
         {

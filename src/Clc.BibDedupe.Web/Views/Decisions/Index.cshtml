@@ -20,9 +20,24 @@
 @if (Model.HasPendingBatch && batch is not null)
 {
     <div class="alert alert-info" role="status">
-        You have a batch in process that started at
+        Decision batch <strong>@batch.BatchId</strong> was submitted at
         <strong>@batch.StartedAt.ToLocalTime().ToString("g")</strong>.
-        You will be notified once processing is complete.
+        @if (batch.ProcessingFinishedAt is not null)
+        {
+            <span>Processing has stopped. The batch is awaiting a final status.</span>
+        }
+        else if (batch.ExecutionStartedAt is not null)
+        {
+            <span>The batch was picked up for processing.</span>
+        }
+        else if (!string.IsNullOrEmpty(batch.JobId))
+        {
+            <span>The batch is queued for processing.</span>
+        }
+        else
+        {
+            <span>The batch is reserved and its dispatch is awaiting confirmation.</span>
+        }
     </div>
 }
 else

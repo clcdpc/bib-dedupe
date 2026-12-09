@@ -51,7 +51,7 @@ public class ReviewController(
         [FromForm] int leftBibId,
         [FromForm] int rightBibId)
     {
-        if (!Enum.TryParse(action, out BibDupePairAction parsed))
+        if (!Enum.TryParse(action, out BibDupePairAction parsed) || !Enum.IsDefined(parsed))
         {
             return BadRequest();
         }
@@ -75,6 +75,10 @@ public class ReviewController(
         try
         {
             await decisionStore.AddAsync(userEmail, decision);
+        }
+        catch (ActiveDecisionBatchExistsException)
+        {
+            return Conflict(new { error = "A submission is already in progress." });
         }
         catch (DecisionConflictException ex)
         {

@@ -1,147 +1,153 @@
 using System.Data;
-using Dapper;
+using System.Data.Common;
 using Clc.BibDedupe.Web.Models;
+using Dapper;
 using Microsoft.Data.SqlClient;
 
 namespace Clc.BibDedupe.Web.Services;
 
 public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
 {
+    internal const string Active = "CompletedAt IS NULL AND FailedAt IS NULL";
     private const string Table = "BibDedupe.DecisionBatches";
-    public Task FailOrphanedPendingAsync(DateTimeOffset staleBefore, string failureMessage) =>
-        db.ExecuteAsync(
-            $"UPDATE {Table} SET FailedAt = @FailedAt, FailureMessage = @FailureMessage WHERE CompletedAt IS NULL AND FailedAt IS NULL AND (JobId IS NULL OR JobId = '') AND StartedAt < @StaleBefore",
-            new { FailedAt = DateTimeOffset.UtcNow.UtcDateTime, FailureMessage = failureMessage, StaleBefore = staleBefore.UtcDateTime });
+    private const string Fields = "BatchId, JobId, StartedAt, DispatchStartedAt, ExecutionStartedAt, ProcessingFinishedAt, CompletedAt, FailedAt, FailureMessage";
+    private static readonly string InsertedFields = "inserted." + Fields.Replace(", ", ", inserted.");
+    private const string ActiveIndex = "UX_DecisionBatches_ActivePerUser";
+    internal const string SetOptions = """
+        SET ANSI_NULLS ON;
+        SET ANSI_PADDING ON;
+        SET ANSI_WARNINGS ON;
+        SET ARITHABORT ON;
+        SET CONCAT_NULL_YIELDS_NULL ON;
+        SET QUOTED_IDENTIFIER ON;
+        SET NUMERIC_ROUNDABORT OFF;
+        """;
 
-    public async Task CompleteAsync(string userEmail, DateTimeOffset completedAt)
+    public async Task<DecisionBatchStatus?> GetCurrentAsync(string userEmail) =>
+        (await db.QuerySingleOrDefaultAsync<DecisionBatchRow>(
+            $"SELECT {Fields} FROM {Table} WHERE UserEmail = @UserEmail AND {Active}",
+            new { UserEmail = userEmail }))?.ToStatus();
+
+    public async Task<DecisionBatchStatus?> GetByBatchIdAsync(int batchId) =>
+        (await db.QuerySingleOrDefaultAsync<DecisionBatchRow>(
+            $"SELECT {Fields} FROM {Table} WHERE BatchId = @BatchId", new { BatchId = batchId }))?.ToStatus();
+
+    public async Task<DecisionBatchStatus?> StartAsync(string userEmail, DateTimeOffset startedAt)
     {
-        await db.ExecuteAsync($"UPDATE {Table} SET CompletedAt = @CompletedAt, FailedAt = NULL, FailureMessage = NULL WHERE UserEmail = @UserEmail AND CompletedAt IS NULL AND FailedAt IS NULL", new
+        var closeConnection = db.State == ConnectionState.Closed;
+        if (closeConnection)
         {
-            UserEmail = userEmail,
-            CompletedAt = completedAt.UtcDateTime
-        });
-    }
-
-    public async Task FailAsync(string userEmail, DateTimeOffset failedAt, string errorMessage)
-    {
-        await db.ExecuteAsync($"UPDATE {Table} SET FailedAt = @FailedAt, FailureMessage = @FailureMessage WHERE UserEmail = @UserEmail AND CompletedAt IS NULL AND FailedAt IS NULL", new
-        {
-            UserEmail = userEmail,
-            FailedAt = failedAt.UtcDateTime,
-            FailureMessage = errorMessage
-        });
-    }
-
-    public async Task<DecisionBatchStatus?> GetCurrentAsync(string userEmail)
-    {
-        var row = await db.QueryFirstOrDefaultAsync<DecisionBatchRow>($"SELECT TOP 1 BatchId, JobId, StartedAt, CompletedAt, FailedAt, FailureMessage FROM {Table} WHERE UserEmail = @UserEmail ORDER BY StartedAt DESC", new { UserEmail = userEmail });
-
-        if (row is null || row.CompletedAt.HasValue || row.FailedAt.HasValue)
-        {
-            return null;
+            await ((DbConnection)db).OpenAsync();
         }
 
-        return new DecisionBatchStatus
-        {
-            BatchId = row.BatchId,
-            JobId = row.JobId,
-            StartedAt = new DateTimeOffset(DateTime.SpecifyKind(row.StartedAt, DateTimeKind.Utc)),
-            CompletedAt = row.CompletedAt is null
-                ? null
-                : new DateTimeOffset(DateTime.SpecifyKind(row.CompletedAt.Value, DateTimeKind.Utc)),
-            FailedAt = row.FailedAt is null
-                ? null
-                : new DateTimeOffset(DateTime.SpecifyKind(row.FailedAt.Value, DateTimeKind.Utc)),
-            FailureMessage = row.FailureMessage
-        };
-    }
-
-    public async Task<DecisionBatchStatus?> GetByBatchIdAsync(int batchId)
-    {
-        var row = await db.QueryFirstOrDefaultAsync<DecisionBatchRow>($"SELECT TOP 1 BatchId, JobId, StartedAt, CompletedAt, FailedAt, FailureMessage FROM {Table} WHERE BatchId = @BatchId", new { BatchId = batchId });
-        if (row is null)
-        {
-            return null;
-        }
-
-        return new DecisionBatchStatus
-        {
-            BatchId = row.BatchId,
-            JobId = row.JobId,
-            StartedAt = new DateTimeOffset(DateTime.SpecifyKind(row.StartedAt, DateTimeKind.Utc)),
-            CompletedAt = row.CompletedAt is null ? null : new DateTimeOffset(DateTime.SpecifyKind(row.CompletedAt.Value, DateTimeKind.Utc)),
-            FailedAt = row.FailedAt is null ? null : new DateTimeOffset(DateTime.SpecifyKind(row.FailedAt.Value, DateTimeKind.Utc)),
-            FailureMessage = row.FailureMessage
-        };
-    }
-
-    public async Task<DecisionBatchStatus> StartAsync(string userEmail, DateTimeOffset startedAt)
-    {
         try
         {
-            var batchId = await db.QuerySingleAsync<int>($"INSERT INTO {Table} (UserEmail, JobId, StartedAt) OUTPUT INSERTED.BatchId VALUES (@UserEmail, @JobId, @StartedAt)", new
-            {
-                UserEmail = userEmail,
-                JobId = string.Empty,
-                StartedAt = startedAt.UtcDateTime
-            });
-
-            return new DecisionBatchStatus
-            {
-                BatchId = batchId,
-                JobId = string.Empty,
-                StartedAt = startedAt,
-                CompletedAt = null,
-                FailedAt = null,
-                FailureMessage = null
-            };
+            using var transaction = db.BeginTransaction(IsolationLevel.ReadCommitted);
+            await SqlDecisionQueueLock.AcquireAsync(db, transaction, userEmail);
+            await SqlDecisionQueueLock.ThrowIfActiveAsync(db, transaction, userEmail);
+            var parameters = new { UserEmail = userEmail, StartedAt = startedAt.LocalDateTime };
+            var row = await db.QuerySingleOrDefaultAsync<DecisionBatchRow>($"""
+                {SetOptions}
+                INSERT INTO {Table} (UserEmail, JobId, StartedAt)
+                OUTPUT {InsertedFields}
+                SELECT @UserEmail, '', @StartedAt
+                WHERE EXISTS (SELECT 1 FROM BibDedupe.DecisionQueue WHERE UserEmail = @UserEmail);
+                """, parameters, transaction);
+            transaction.Commit();
+            return row?.ToStatus();
         }
-        catch (SqlException ex) when (ex.Number is 2601 or 2627)
+        catch (SqlException ex) when (ex.Number == 2601 &&
+                                     ex.Message.Contains($"'{ActiveIndex}'", StringComparison.Ordinal))
         {
             throw new ActiveDecisionBatchExistsException(userEmail, ex);
         }
+        finally
+        {
+            if (closeConnection)
+            {
+                db.Close();
+            }
+        }
     }
+
+    public Task<bool> TryBeginDispatchAsync(int batchId, DateTimeOffset dispatchStartedAt) =>
+        UpdateAsync("DispatchStartedAt = @DispatchStartedAt", "DispatchStartedAt IS NULL",
+            new { BatchId = batchId, DispatchStartedAt = dispatchStartedAt.LocalDateTime });
 
     public async Task<DecisionBatchStatus> SetJobIdAsync(int batchId, string jobId)
     {
-        var rows = await db.ExecuteAsync(
-            $"UPDATE {Table} SET JobId = @JobId WHERE BatchId = @BatchId AND CompletedAt IS NULL AND FailedAt IS NULL AND (JobId IS NULL OR JobId = '')",
-            new { BatchId = batchId, JobId = jobId });
-
-        if (rows == 0)
+        ArgumentException.ThrowIfNullOrWhiteSpace(jobId);
+        var row = await db.QuerySingleOrDefaultAsync<DecisionBatchRow>($"""
+            {SetOptions}
+            UPDATE {Table} SET JobId = @JobId
+            OUTPUT {InsertedFields}
+            WHERE BatchId = @BatchId AND DispatchStartedAt IS NOT NULL AND JobId = ''
+              AND (ExecutionStartedAt IS NOT NULL OR ({Active}));
+            """, new { BatchId = batchId, JobId = jobId });
+        if (row is not null)
         {
-            rows = await db.ExecuteAsync(
-                $"UPDATE {Table} SET JobId = @JobId WHERE BatchId = @BatchId AND (JobId IS NULL OR JobId = '')",
-                new { BatchId = batchId, JobId = jobId });
+            return row.ToStatus();
         }
 
-        var row = await db.QueryFirstOrDefaultAsync<DecisionBatchRow>(
-            $"SELECT TOP 1 BatchId, JobId, StartedAt, CompletedAt, FailedAt, FailureMessage FROM {Table} WHERE BatchId = @BatchId",
-            new { BatchId = batchId });
-
-        if (row is null)
+        var persisted = await GetByBatchIdAsync(batchId);
+        if (persisted?.JobId == jobId && (!persisted.IsTerminal || persisted.ExecutionStartedAt is not null))
         {
-            throw new InvalidOperationException($"Unable to set JobId for batch {batchId}.");
+            return persisted;
         }
 
-        return new DecisionBatchStatus
-        {
-            BatchId = row.BatchId,
-            JobId = string.IsNullOrWhiteSpace(row.JobId) ? jobId : row.JobId,
-            StartedAt = new DateTimeOffset(DateTime.SpecifyKind(row.StartedAt, DateTimeKind.Utc)),
-            CompletedAt = row.CompletedAt is null ? null : new DateTimeOffset(DateTime.SpecifyKind(row.CompletedAt.Value, DateTimeKind.Utc)),
-            FailedAt = row.FailedAt is null ? null : new DateTimeOffset(DateTime.SpecifyKind(row.FailedAt.Value, DateTimeKind.Utc)),
-            FailureMessage = row.FailureMessage
-        };
+        throw new InvalidOperationException($"Unable to attach Hangfire job {jobId} to batch {batchId}.");
     }
+
+    public async Task<bool> CancelUnclaimedAsync(int batchId, string failureMessage) =>
+        await db.QuerySingleAsync<int>("BibDedupe.CancelUnclaimedDecisionBatch",
+            new { BatchId = batchId, FailureMessage = failureMessage }, commandType: CommandType.StoredProcedure) == 1;
+
+    public Task<bool> TryClaimAsync(int batchId, string userEmail, DateTimeOffset executionStartedAt) =>
+        UpdateAsync("ExecutionStartedAt = @ExecutionStartedAt",
+            "UserEmail = @UserEmail AND DispatchStartedAt IS NOT NULL AND ExecutionStartedAt IS NULL",
+            new { BatchId = batchId, UserEmail = userEmail, ExecutionStartedAt = executionStartedAt.LocalDateTime });
+
+    public Task<bool> CompleteAsync(int batchId, DateTimeOffset completedAt) =>
+        UpdateAsync("CompletedAt = @CompletedAt", "ProcessingFinishedAt IS NOT NULL AND ProcessingSucceeded = 1",
+            new { BatchId = batchId, CompletedAt = completedAt.LocalDateTime });
+
+    public Task<bool> FailAsync(int batchId, DateTimeOffset failedAt, string errorMessage) =>
+        UpdateAsync("FailedAt = @FailedAt, FailureMessage = @FailureMessage",
+            "ProcessingFinishedAt IS NOT NULL AND ProcessingSucceeded = 0",
+            new { BatchId = batchId, FailedAt = failedAt.LocalDateTime, FailureMessage = errorMessage });
+
+    private async Task<bool> UpdateAsync(string update, string condition, object parameters) =>
+        await db.ExecuteAsync($"""
+            {SetOptions}
+            UPDATE {Table} SET {update} WHERE BatchId = @BatchId AND {Active} AND {condition};
+            """, parameters) == 1;
 
     private sealed class DecisionBatchRow
     {
         public int BatchId { get; init; }
         public string JobId { get; init; } = string.Empty;
         public DateTime StartedAt { get; init; }
+        public DateTime? DispatchStartedAt { get; init; }
+        public DateTime? ExecutionStartedAt { get; init; }
+        public DateTime? ProcessingFinishedAt { get; init; }
         public DateTime? CompletedAt { get; init; }
         public DateTime? FailedAt { get; init; }
         public string? FailureMessage { get; init; }
+
+        public DecisionBatchStatus ToStatus() => new()
+        {
+            BatchId = BatchId,
+            JobId = JobId,
+            StartedAt = AsLocal(StartedAt),
+            DispatchStartedAt = AsLocalNullable(DispatchStartedAt),
+            ExecutionStartedAt = AsLocalNullable(ExecutionStartedAt),
+            ProcessingFinishedAt = AsLocalNullable(ProcessingFinishedAt),
+            CompletedAt = AsLocalNullable(CompletedAt),
+            FailedAt = AsLocalNullable(FailedAt),
+            FailureMessage = FailureMessage
+        };
+
+        private static DateTimeOffset AsLocal(DateTime timestamp) => new(DateTime.SpecifyKind(timestamp, DateTimeKind.Local));
+        private static DateTimeOffset? AsLocalNullable(DateTime? timestamp) => timestamp is null ? null : AsLocal(timestamp.Value);
     }
 }
