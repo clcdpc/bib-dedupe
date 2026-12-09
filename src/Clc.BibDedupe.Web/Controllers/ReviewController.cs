@@ -51,7 +51,7 @@ public class ReviewController(
         [FromForm] int leftBibId,
         [FromForm] int rightBibId)
     {
-        if (!Enum.TryParse(action, out BibDupePairAction parsed))
+        if (!Enum.TryParse(action, out BibDupePairAction parsed) || !Enum.IsDefined(parsed))
         {
             return BadRequest();
         }

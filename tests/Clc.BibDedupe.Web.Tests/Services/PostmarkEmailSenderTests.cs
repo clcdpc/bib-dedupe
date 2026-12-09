@@ -1,5 +1,6 @@
 using Clc.BibDedupe.Web.Options;
 using Clc.BibDedupe.Web.Services;
+using Options = Microsoft.Extensions.Options.Options;
 using Microsoft.Extensions.Options;
 using Moq;
 
