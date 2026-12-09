@@ -102,6 +102,18 @@ public class PairsControllerTests
     [DataRow("false", false)]
     [DataRow("TrUe", true)]
     [DataRow("FaLsE", false)]
+    public async Task Index_Applies_HasHolds_Without_Other_Filters(string value, bool expectedHasHolds)
+    {
+        var result = await CreateController($"?hasHolds={value}").Index(hasHolds: value);
+
+        await VerifyPageAsync(result, 1, null, null, expectedHasHolds);
+    }
+
+    [DataTestMethod]
+    [DataRow("true", true)]
+    [DataRow("false", false)]
+    [DataRow("TrUe", true)]
+    [DataRow("FaLsE", false)]
     [DataRow("invalid", null)]
     [DataRow("", null)]
     [DataRow(null, null)]

@@ -65,8 +65,10 @@ public class DecisionProcessingJobTests
         logger.Entries.Should().BeEmpty();
     }
 
-    [TestMethod]
-    public async Task ExecuteAsync_When_Notification_Throws_Logs_Error_But_Succeeds()
+    [DataTestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ExecuteAsync_Awaits_Completion_Notification_And_Logs_Delivery_Errors(bool deliveryFails)
     {
         var executorMock = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
         var trackerMock = new Mock<IDecisionBatchTracker>(MockBehavior.Strict);
@@ -74,28 +76,57 @@ public class DecisionProcessingJobTests
         var logger = new TestLogger<DecisionProcessingJob>();
 
         var summary = new DecisionProcessingSummary { TotalDecisions = 10, SucceededCount = 10, FailedCount = 0 };
+        var sequence = new MockSequence();
+        var notification = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var completedAt = default(DateTimeOffset);
 
         executorMock.Setup(e => e.ExecuteAsync(UserEmail, default)).ReturnsAsync(summary);
-        trackerMock.Setup(t => t.CompleteAsync(UserEmail, It.IsAny<DateTimeOffset>()))
+        trackerMock.InSequence(sequence).Setup(t => t.CompleteAsync(UserEmail, It.IsAny<DateTimeOffset>()))
             .Callback((string _, DateTimeOffset timestamp) => completedAt = timestamp)
             .Returns(Task.CompletedTask);
-        notificationMock.Setup(n => n.NotifyCompletedAsync(UserEmail, summary, It.IsAny<DateTimeOffset>())).ThrowsAsync(new Exception("Notification failed"));
+        notificationMock.InSequence(sequence)
+            .Setup(n => n.NotifyCompletedAsync(UserEmail, summary, It.IsAny<DateTimeOffset>()))
+            .Returns(notification.Task);
 
         var job = new DecisionProcessingJob(executorMock.Object, trackerMock.Object, notificationMock.Object, logger);
+        // The executor and tracker tasks complete inline, so the notification is the first pending task.
+        var execution = job.ExecuteAsync(UserEmail);
 
-        await job.ExecuteAsync(UserEmail);
+        try
+        {
+            notificationMock.Verify(n => n.NotifyCompletedAsync(UserEmail, summary,
+                It.Is<DateTimeOffset>(timestamp => timestamp.EqualsExact(completedAt))), Times.Once);
+            execution.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            if (deliveryFails)
+            {
+                notification.TrySetException(new Exception("Notification failed"));
+            }
+            else
+            {
+                notification.TrySetResult();
+            }
+
+            await execution.WaitAsync(TestTimeout);
+        }
 
         executorMock.Verify(e => e.ExecuteAsync(UserEmail, default), Times.Once);
         trackerMock.Verify(t => t.CompleteAsync(UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
         trackerMock.VerifyNoOtherCalls();
-        notificationMock.Verify(n => n.NotifyCompletedAsync(UserEmail, summary,
-            It.Is<DateTimeOffset>(timestamp => timestamp.EqualsExact(completedAt))), Times.Once);
         notificationMock.VerifyNoOtherCalls();
 
-        logger.Entries.Should().ContainSingle(e =>
-            e.Level == LogLevel.Error &&
-            e.Message.Contains("Failed to send completion notification for user@example.com", StringComparison.Ordinal));
+        if (deliveryFails)
+        {
+            logger.Entries.Should().ContainSingle(e =>
+                e.Level == LogLevel.Error &&
+                e.Message.Contains($"Failed to send completion notification for {UserEmail}", StringComparison.Ordinal));
+        }
+        else
+        {
+            logger.Entries.Should().BeEmpty();
+        }
     }
 
     [TestMethod]
@@ -225,8 +256,10 @@ public class DecisionProcessingJobTests
         notificationMock.VerifyNoOtherCalls();
     }
 
-    [TestMethod]
-    public async Task ExecuteAsync_When_Failure_Notification_Throws_Logs_Error_But_Still_Throws_Original_Exception()
+    [DataTestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ExecuteAsync_Awaits_Failure_Notification_And_Rethrows_Original_Exception(bool deliveryFails)
     {
         var executorMock = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
         var trackerMock = new Mock<IDecisionBatchTracker>(MockBehavior.Strict);
@@ -234,37 +267,57 @@ public class DecisionProcessingJobTests
         var logger = new TestLogger<DecisionProcessingJob>();
 
         var originalException = new InvalidOperationException("Executor failed");
-        var notificationException = new Exception("Failure notification failed");
+        var sequence = new MockSequence();
+        var notification = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var failedAt = default(DateTimeOffset);
         var failureMessage = string.Empty;
 
         executorMock.Setup(e => e.ExecuteAsync(UserEmail, default)).ThrowsAsync(originalException);
-        trackerMock.Setup(t => t.FailAsync(UserEmail, It.IsAny<DateTimeOffset>(), It.IsAny<string>()))
+        trackerMock.InSequence(sequence).Setup(t => t.FailAsync(UserEmail, It.IsAny<DateTimeOffset>(), It.IsAny<string>()))
             .Callback((string _, DateTimeOffset timestamp, string message) => (failedAt, failureMessage) = (timestamp, message))
             .Returns(Task.CompletedTask);
-        notificationMock.Setup(n => n.NotifyFailedAsync(UserEmail, null, It.IsAny<DateTimeOffset>(), It.IsAny<string>())).ThrowsAsync(notificationException);
+        notificationMock.InSequence(sequence)
+            .Setup(n => n.NotifyFailedAsync(UserEmail, null, It.IsAny<DateTimeOffset>(), It.IsAny<string>()))
+            .Returns(notification.Task);
 
         var job = new DecisionProcessingJob(executorMock.Object, trackerMock.Object, notificationMock.Object, logger);
+        var execution = job.ExecuteAsync(UserEmail);
 
-        var act = () => job.ExecuteAsync(UserEmail);
+        try
+        {
+            notificationMock.Verify(n => n.NotifyFailedAsync(UserEmail, null,
+                It.Is<DateTimeOffset>(timestamp => timestamp.EqualsExact(failedAt)), failureMessage), Times.Once);
+            execution.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            if (deliveryFails)
+            {
+                notification.TrySetException(new Exception("Failure notification failed"));
+            }
+            else
+            {
+                notification.TrySetResult();
+            }
 
-        var thrown = await act.Should().ThrowAsync<InvalidOperationException>();
-        thrown.Which.Should().BeSameAs(originalException);
+            var thrown = await FluentActions.Awaiting(() => execution.WaitAsync(TestTimeout))
+                .Should().ThrowAsync<InvalidOperationException>();
+            thrown.Which.Should().BeSameAs(originalException);
+        }
 
         failureMessage.Should().Contain(originalException.Message);
         executorMock.Verify(e => e.ExecuteAsync(UserEmail, default), Times.Once);
         trackerMock.Verify(t => t.FailAsync(UserEmail, It.IsAny<DateTimeOffset>(), failureMessage), Times.Once);
         trackerMock.VerifyNoOtherCalls();
-        notificationMock.Verify(n => n.NotifyFailedAsync(UserEmail, null,
-            It.Is<DateTimeOffset>(timestamp => timestamp.EqualsExact(failedAt)), failureMessage), Times.Once);
         notificationMock.VerifyNoOtherCalls();
 
         logger.Entries.Should().Contain(e =>
             e.Level == LogLevel.Error &&
-            e.Message.Contains("Failed to process decision batch for user@example.com", StringComparison.Ordinal));
+            e.Message.Contains($"Failed to process decision batch for {UserEmail}", StringComparison.Ordinal));
 
-        logger.Entries.Should().Contain(e =>
+        logger.Entries.Where(e =>
             e.Level == LogLevel.Error &&
-            e.Message.Contains("Failed to send failure notification for user@example.com", StringComparison.Ordinal));
+            e.Message.Contains($"Failed to send failure notification for {UserEmail}", StringComparison.Ordinal))
+            .Should().HaveCount(deliveryFails ? 1 : 0);
     }
 }
