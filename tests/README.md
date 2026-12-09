@@ -24,7 +24,7 @@ An unfiltered run reports the SQL tests as skipped when the SQL test environment
 
 ## SQL Server integration tests
 
-The `SqlIntegration` tests cover queue locking and writes through Dapper, batch execution and recovery, Hangfire's SQL Server storage and workers, and fresh and existing database upgrades. Use a fresh SQL Server 2022 container bound to loopback. The tests create and drop uniquely named databases and use synthetic bibliographic data. Install `sqlcmd` on the host and put it on `PATH` for the migration tests.
+The `SqlIntegration` tests cover queue locking and writes through Dapper, batch execution and recovery, Hangfire's SQL Server storage and workers, and fresh and existing database upgrades. Use a fresh SQL Server 2022 container bound to loopback. The tests create and drop uniquely named databases and use synthetic bibliographic data. Install `sqlcmd` on the host and put it on `PATH` for the migration tests. The container uses UTC. Run from a host in a different local time zone to exercise the recovery timestamp mismatch.
 
 Run this block in PowerShell 7. It gives SQL Server two minutes to accept an authenticated `SELECT 1` against `master` using the container's bundled `sqlcmd`.
 
@@ -38,7 +38,7 @@ Run this block in PowerShell 7. It gives SQL Server two minutes to accept an aut
 
     try {
         $containerId = docker run --rm --detach --name $container --publish '127.0.0.1::1433' `
-            --env ACCEPT_EULA=Y --env MSSQL_SA_PASSWORD mcr.microsoft.com/mssql/server:2022-latest
+            --env ACCEPT_EULA=Y --env TZ=Etc/UTC --env MSSQL_SA_PASSWORD mcr.microsoft.com/mssql/server:2022-latest
         if ($LASTEXITCODE -ne 0) { throw 'Could not start the SQL Server test container.' }
 
         $timer = [Diagnostics.Stopwatch]::StartNew()

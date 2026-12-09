@@ -8,6 +8,7 @@ public interface IDecisionStore
     Task<PairDecision?> GetAsync(string userId, int leftBibId, int rightBibId);
     Task<IEnumerable<PairDecision>> GetAllAsync(string userId);
     Task RemoveAsync(string userId, int leftBibId, int rightBibId);
-    Task UpdateAsync(string userId, PairDecision decision);
+    // Returns false when the queued decision is missing.
+    Task<bool> UpdateAsync(string userId, PairDecision decision);
     Task<int> CountAsync(string userId);
 }

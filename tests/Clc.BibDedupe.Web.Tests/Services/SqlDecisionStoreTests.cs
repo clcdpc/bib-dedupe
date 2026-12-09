@@ -100,11 +100,23 @@ public class SqlDecisionStoreTests
     [TestMethod]
     public async Task UpdateAsync_Changes_The_Existing_Pair_Without_Conflicting_With_Itself()
     {
+        (await _store.UpdateAsync(UserEmail, CreateDecision(10, 20, BibDupePairAction.KeepRight))).Should().BeFalse();
+        (await ReadQueueAsync()).Should().BeEmpty();
+
         await _store.AddAsync(UserEmail, CreateDecision(10, 20, BibDupePairAction.KeepLeft));
 
-        await _store.UpdateAsync(UserEmail, CreateDecision(10, 20, BibDupePairAction.KeepRight));
+        (await _store.UpdateAsync(UserEmail, CreateDecision(10, 20, BibDupePairAction.KeepRight))).Should().BeTrue();
 
         (await ReadQueueAsync()).Should().Equal(new QueueEntry(UserEmail, 10, 20, (int)BibDupePairAction.KeepRight));
+
+        await _store.AddAsync(UserEmail, CreateDecision(30, 20, BibDupePairAction.Skip));
+        await FluentActions.Awaiting(() => _store.UpdateAsync(UserEmail, CreateDecision(30, 20, BibDupePairAction.KeepLeft)))
+            .Should().ThrowAsync<DecisionConflictException>();
+        (await ReadQueueAsync()).Should().BeEquivalentTo(new[]
+        {
+            new QueueEntry(UserEmail, 10, 20, (int)BibDupePairAction.KeepRight),
+            new QueueEntry(UserEmail, 30, 20, (int)BibDupePairAction.Skip)
+        });
     }
 
     [TestMethod]

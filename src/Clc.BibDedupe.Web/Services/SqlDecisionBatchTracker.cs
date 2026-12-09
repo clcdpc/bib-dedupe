@@ -23,6 +23,11 @@ public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
         SET NUMERIC_ROUNDABORT OFF;
         """;
 
+    internal static string BatchTimeZone { get; } =
+        TimeZoneInfo.TryConvertIanaIdToWindowsId(TimeZoneInfo.Local.Id, out var windowsId)
+            ? windowsId
+            : TimeZoneInfo.Local.Id;
+
     public async Task<DecisionBatchStatus?> GetCurrentAsync(string userEmail) =>
         (await db.QuerySingleOrDefaultAsync<DecisionBatchRow>(
             $"SELECT {Fields} FROM {Table} WHERE UserEmail = @UserEmail AND {Active}",
@@ -100,7 +105,8 @@ public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
 
     public async Task<bool> CancelUnclaimedAsync(int batchId, string failureMessage) =>
         await db.QuerySingleAsync<int>("BibDedupe.CancelUnclaimedDecisionBatch",
-            new { BatchId = batchId, FailureMessage = failureMessage }, commandType: CommandType.StoredProcedure) == 1;
+            new { BatchId = batchId, FailureMessage = failureMessage, BatchTimeZone },
+            commandType: CommandType.StoredProcedure) == 1;
 
     public Task<bool> TryClaimAsync(int batchId, string userEmail, DateTimeOffset executionStartedAt) =>
         UpdateAsync("ExecutionStartedAt = @ExecutionStartedAt",
@@ -117,9 +123,10 @@ public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
             new { BatchId = batchId, FailedAt = failedAt.LocalDateTime, FailureMessage = errorMessage });
 
     private async Task<bool> UpdateAsync(string update, string condition, object parameters) =>
-        await db.ExecuteAsync($"""
+        await db.QuerySingleAsync<int>($"""
             {SetOptions}
             UPDATE {Table} SET {update} WHERE BatchId = @BatchId AND {Active} AND {condition};
+            SELECT @@ROWCOUNT;
             """, parameters) == 1;
 
     private sealed class DecisionBatchRow

@@ -618,7 +618,8 @@ BEGIN
         where pu.ExternalID = @UserEmail
     )
 
-    if (@LogonUserId is null) throw 50000, 'user email not found', 1;
+    IF @LogonUserId IS NULL
+        THROW 51005, 'User email not found before catalog work.', 1;
 
     declare @logonBranchId int = (
         select branch.OrganizationID
@@ -790,21 +791,17 @@ BEGIN
             END TRY
             BEGIN CATCH
                 -- keep original merge error as the thrown error
-            END CATCH
-        END
+            END CATCH;
+        END;
 
-        DECLARE @ErrorMessage NVARCHAR(4000) = ERROR_MESSAGE();
-        DECLARE @ErrorSeverity INT = ERROR_SEVERITY();
-        DECLARE @ErrorState INT = ERROR_STATE();
-        RAISERROR(@ErrorMessage, @ErrorSeverity, @ErrorState);
-        RETURN;
-    END CATCH
+        THROW;
+    END CATCH;
 
-    IF @isUnindexed = 1
-        EXEC [Polaris].sys.sp_executesql
-            N'EXEC Polaris.IndexBib @keepBibRecordId;',
-            N'@keepBibRecordId INT',
-            @keepBibRecordId = @KeepBibId;
+    -- A reindex error here follows a committed merge and must reach batch recovery.
+    EXEC [Polaris].sys.sp_executesql
+        N'EXEC Polaris.IndexBib @keepBibRecordId;',
+        N'@keepBibRecordId INT',
+        @keepBibRecordId = @KeepBibId;
 END
 GO
 
@@ -841,6 +838,7 @@ GO
 CREATE OR ALTER PROCEDURE BibDedupe.ProcessDecisionBatch
     @BatchId INT,
     @UserEmail NVARCHAR(256),
+    @BatchTimeZone NVARCHAR(128),
     @TotalDecisions INT OUTPUT,
     @SucceededCount INT OUTPUT,
     @FailedCount INT OUTPUT
@@ -859,7 +857,7 @@ BEGIN
 
     -- Commit this gate before any work. An interruption must never make the batch eligible again.
     UPDATE BibDedupe.DecisionBatches
-    SET ProcessingStartedAt = SYSDATETIME()
+    SET ProcessingStartedAt = CONVERT(DATETIME2, SYSDATETIMEOFFSET() AT TIME ZONE @BatchTimeZone)
     WHERE BatchId = @BatchId AND UserEmail = @UserEmail
       AND DispatchStartedAt IS NOT NULL AND ExecutionStartedAt IS NOT NULL
       AND ProcessingStartedAt IS NULL AND ProcessingFinishedAt IS NULL
@@ -877,6 +875,7 @@ BEGIN
     DECLARE @SucceededTotal INT = 0;
     DECLARE @FailedTotal INT = 0;
     DECLARE @WorkStarted BIT = 0;
+    DECLARE @Operation NVARCHAR(64) = N'read the decision queue';
 
     BEGIN TRY
         DECLARE decision_cursor CURSOR LOCAL FAST_FORWARD FOR
@@ -895,46 +894,43 @@ BEGIN
             SET @ErrorMessage = NULL;
 
             BEGIN TRY
-                IF (@ActionId = 1)
+                IF (@ActionId IN (1, 4))
                 BEGIN
-                    EXEC BibDedupe.MergeBibs @LeftBibId, @RightBibId, @UserEmail;
+                    SET @Operation = N'merge catalog records';
+                    DECLARE @KeepBibId INT = CASE WHEN @ActionId = 4 THEN @RightBibId ELSE @LeftBibId END;
+                    DECLARE @DeleteBibId INT = CASE WHEN @ActionId = 4 THEN @LeftBibId ELSE @RightBibId END;
+                    EXEC BibDedupe.MergeBibs @KeepBibId, @DeleteBibId, @UserEmail;
+
+                    SET @Operation = N'write merge history';
+                    INSERT INTO BibDedupe.PairDecisions (DecisionTimestamp, UserEmail, KeptBibId, DeletedBibId, ActionId)
+                    VALUES (SYSDATETIME(), @UserEmail, @KeepBibId, @DeleteBibId, @ActionId);
                 END
                 ELSE IF (@ActionId = 2)
                 BEGIN
+                    SET @Operation = N'record not duplicate';
                     EXEC BibDedupe.MarkNotDuplicate @LeftBibId, @RightBibId, @UserEmail;
                 END
                 ELSE IF (@ActionId = 3)
                 BEGIN
+                    SET @Operation = N'record skip';
                     EXEC BibDedupe.Skip @LeftBibId, @RightBibId, @UserEmail;
-                END
-                ELSE IF (@ActionId = 4)
-                BEGIN
-                    EXEC BibDedupe.MergeBibs @RightBibId, @LeftBibId, @UserEmail;
                 END
                 ELSE
                 BEGIN
                     SET @ErrorMessage = CONCAT('Unsupported action id ', @ActionId, '.');
                 END
 
-                IF (@ActionId IN (1, 4))
-                BEGIN
-                    INSERT INTO BibDedupe.PairDecisions (DecisionTimestamp, UserEmail, KeptBibId, DeletedBibId, ActionId)
-                    VALUES (
-                        SYSDATETIME(),
-                        @UserEmail,
-                        CASE WHEN @ActionId = 4 THEN @RightBibId ELSE @LeftBibId END,
-                        CASE WHEN @ActionId = 4 THEN @LeftBibId ELSE @RightBibId END,
-                        @ActionId
-                    );
-                END
-
                 SET @Succeeded = CASE WHEN @ErrorMessage IS NULL THEN 1 ELSE 0 END;
             END TRY
             BEGIN CATCH
-                IF @@TRANCOUNT > 0
-                BEGIN
+                -- Only the explicit pre-catalog validation error proves it is safe to continue a failed merge.
+                IF @ActionId IN (1, 4)
+                   AND (@Operation <> N'merge catalog records' OR ERROR_NUMBER() <> 51005
+                        OR ISNULL(ERROR_PROCEDURE(), N'') NOT IN (N'MergeBibs', N'BibDedupe.MergeBibs'))
+                    THROW;
+
+                IF XACT_STATE() <> 0
                     ROLLBACK TRANSACTION;
-                END;
                 SET @ErrorMessage = ERROR_MESSAGE();
             END CATCH;
 
@@ -949,23 +945,28 @@ BEGIN
                 SET @FailedTotal = @FailedTotal + 1;
             END
 
+            SET @Operation = N'write batch result';
             INSERT INTO BibDedupe.DecisionBatchResults
                 (BatchId, LeftBibId, RightBibId, ActionId, Succeeded, ErrorMessage, ProcessedAt)
             VALUES
-                (@BatchId, @LeftBibId, @RightBibId, @ActionId, @Succeeded, @ErrorMessage, SYSDATETIME());
+                (@BatchId, @LeftBibId, @RightBibId, @ActionId, @Succeeded, @ErrorMessage,
+                 CONVERT(DATETIME2, SYSDATETIMEOFFSET() AT TIME ZONE @BatchTimeZone));
 
+            SET @Operation = N'read the decision queue';
             FETCH NEXT FROM decision_cursor INTO @LeftBibId, @RightBibId, @ActionId;
         END
 
         CLOSE decision_cursor;
         DEALLOCATE decision_cursor;
 
+        SET @Operation = N'consume the queue and save the outcome';
         BEGIN TRANSACTION;
 
         DELETE FROM BibDedupe.DecisionQueue WHERE UserEmail = @UserEmail;
 
         UPDATE BibDedupe.DecisionBatches
-        SET ProcessingFinishedAt = SYSDATETIME(), ProcessingSucceeded = 1
+        SET ProcessingFinishedAt = CONVERT(DATETIME2, SYSDATETIMEOFFSET() AT TIME ZONE @BatchTimeZone),
+            ProcessingSucceeded = 1
         WHERE BatchId = @BatchId AND CompletedAt IS NULL AND FailedAt IS NULL;
 
         IF @@ROWCOUNT <> 1
@@ -980,8 +981,13 @@ BEGIN
         BEGIN TRY
             -- An intact queue may contain decisions whose effects already committed.
             UPDATE BibDedupe.DecisionBatches
-            SET ProcessingFinishedAt = SYSDATETIME(),
-                ProcessingSucceeded = CASE WHEN @WorkStarted = 0 THEN 0 ELSE NULL END
+            SET ProcessingFinishedAt = CONVERT(DATETIME2, SYSDATETIMEOFFSET() AT TIME ZONE @BatchTimeZone),
+                ProcessingSucceeded = CASE WHEN @WorkStarted = 0 THEN 0 ELSE NULL END,
+                FailureMessage = LEFT(CONCAT(N'Batch ', @BatchId, N': ', @Operation,
+                    CASE WHEN @Operation IN (N'merge catalog records', N'write merge history', N'write batch result')
+                         THEN CONCAT(N' for pair ', @LeftBibId, N'/', @RightBibId, N' (action ', @ActionId, N')') END,
+                    N'. SQL error ', ERROR_NUMBER(), N' at ', ERROR_PROCEDURE(), N':', ERROR_LINE(), N'. ',
+                    ERROR_MESSAGE()), 1024)
             WHERE BatchId = @BatchId AND ProcessingFinishedAt IS NULL
               AND CompletedAt IS NULL AND FailedAt IS NULL;
         END TRY
@@ -1001,7 +1007,8 @@ GO
 
 CREATE OR ALTER PROCEDURE BibDedupe.CancelUnclaimedDecisionBatch
     @BatchId INT,
-    @FailureMessage NVARCHAR(1024)
+    @FailureMessage NVARCHAR(1024),
+    @BatchTimeZone NVARCHAR(128)
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -1015,7 +1022,8 @@ BEGIN
         THROW 51004, 'A decision batch cancellation requires a reason.', 1;
 
     UPDATE BibDedupe.DecisionBatches
-    SET FailedAt = SYSDATETIME(), FailureMessage = @FailureMessage
+    SET FailedAt = CONVERT(DATETIME2, SYSDATETIMEOFFSET() AT TIME ZONE @BatchTimeZone),
+        FailureMessage = @FailureMessage
     WHERE BatchId = @BatchId AND ExecutionStartedAt IS NULL
       AND CompletedAt IS NULL AND FailedAt IS NULL;
 

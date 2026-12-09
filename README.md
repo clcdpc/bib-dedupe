@@ -114,10 +114,10 @@ For production deployments, make sure to:
 
 1. Put the web application in maintenance mode on every instance to stop new submissions and queue edits. Record the application version and back up `clcdb` and Hangfire storage using your normal recovery procedure. Plan for any Polaris changes made after the backup.
 2. Inspect Hangfire for `DecisionProcessingJob.ExecuteAsync(string userEmail)` in enqueued, scheduled, processing, and failed states. Let a job finish on the old version only when its reviewer, queue, and ownership are clear. Stop all old web instances and Hangfire workers and have a DBA confirm that their SQL processing requests and any transaction rollbacks have ended. Keep old workers stopped, including during a deployment restart.
-3. Inspect active `BibDedupe.DecisionBatches` rows and related results, queue entries, and Hangfire jobs. Reconcile legacy active rows individually, including duplicates. Check the underlying bibliographic state for any interrupted work and remove only queue entries whose effects have been accounted for. Record the verified terminal outcome against its exact `BatchId` with server-local time. Preserve the rows and existing results. A missing JobId or an old timestamp gives no assurance that the worker stopped.
+3. Inspect active `BibDedupe.DecisionBatches` rows and related results, queue entries, and Hangfire jobs. Reconcile legacy active rows individually, including duplicates. Check the underlying bibliographic state for any interrupted work and remove only queue entries whose effects have been accounted for. Record the verified terminal outcome against its exact `BatchId` in the application's local time zone. Preserve the rows and existing results. A missing JobId or an old timestamp gives no assurance that the worker stopped.
 4. Run `sqlcmd -b -S <server> -i sql/BibDedupe_Initialize.sql`. The script stops on an error and sets `ANSI_NULLS`, `ANSI_PADDING`, `ANSI_WARNINGS`, `ARITHABORT`, `CONCAT_NULL_YIELDS_NULL`, and `QUOTED_IDENTIFIER` ON, and `NUMERIC_ROUNDABORT` OFF. The decision batch schema and filtered unique index changes share a transaction. On first upgrade the script rejects any remaining legacy active rows, rolls back that transaction, and leaves the rows for operator review. `-I` is optional.
 5. Deploy the updated app to every instance before restarting workers. The app needs its existing table access and permission to execute `BibDedupe.ProcessDecisionBatch` and `BibDedupe.CancelUnclaimedDecisionBatch`. Use a deployment identity with database and schema change permissions for initialization. The app's batch writes and SQL procedures set the required session options for the filtered index.
-6. Start the updated instances with staff access still restricted. Check the database migration exit status, the active decision batch display, and Hangfire worker readiness. Confirm that the new job method accepts a batch ID. Restore normal access after readiness checks pass.
+6. Start the updated instances with staff access still restricted. Check the database migration exit status, the active decision batch display, and Hangfire worker readiness. Confirm that the new job method accepts a batch ID. Verify that every app and worker host uses the application's local time zone and that SQL Server recognizes its Windows time-zone name in `sys.time_zone_info`. Restore normal access after readiness checks pass.
 
 The new worker logs and ignores legacy user-only jobs. Hangfire can display an ignored job as succeeded. Record that disposition when inspecting old jobs, and cancel pending legacy jobs through Hangfire when their outcome has been reconciled. Leave failed legacy jobs available for diagnosis. Review their original queue and effects before staff submit any remaining work as a new batch.
 
@@ -136,6 +136,8 @@ Deploy and roll back the app, SQL procedures, and persisted jobs as a coordinate
 
 Only one batch per reviewer can remain active. Reservation and queue edits share a reviewer-specific database lock. A reservation requires a nonempty queue, and the reviewer’s queue stays read-only until the batch is terminal. Hangfire invocations carry the originating `BatchId` and reviewer. A durable claim and a one-time SQL processing gate reject duplicate, terminal, and stale work before touching the queue. Result rows use the originating `BatchId`.
 
+Decision batch timestamps and new result timestamps use the app and worker hosts' local time zone. SQL Server converts processing and cancellation times to that named zone using its daylight-saving rules, so the database host can use a different zone. The stored `DATETIME2` values represent local wall time. Existing history retains the values already stored. Hangfire timestamps and logs can help disambiguate the repeated hour when daylight saving ends.
+
 | Batch evidence | Expected handling |
 | --- | --- |
 | `DispatchStartedAt` is empty | The producer has yet to acquire permission to enter Hangfire. If the producer was interrupted, cancel the unclaimed reservation using its `BatchId`. |
@@ -144,7 +146,9 @@ Only one batch per reviewer can remain active. Reservation and queue edits share
 | `ExecutionStartedAt` exists, `ProcessingFinishedAt` is empty | Work may still be running or may have stopped without writing an outcome. The claim stays active through worker restart. Duplicate delivery leaves it unchanged. |
 | `ProcessingFinishedAt` exists, `ProcessingSucceeded = 1` | SQL finished processing, wrote the result rows, and consumed the queue. A lost acknowledgement or a completion write failure can leave this evidence on an active row. An operator can finalize that row without replaying it. |
 | `ProcessingFinishedAt` exists, `ProcessingSucceeded = 0` | SQL stopped before attempting its first decision. The worker can safely persist failure and retain the queue. An operator may record that failure if the worker could not save it. |
-| `ProcessingFinishedAt` exists, `ProcessingSucceeded` is empty | SQL caught a fatal error after decision work may have started. Earlier operations may have committed. The batch stays active for review of both SQL results and underlying bibliographic changes. |
+| `ProcessingFinishedAt` exists, `ProcessingSucceeded` is empty | SQL stopped after decision work may have started. The batch stays active, with its queue and any earlier result rows preserved. Check `FailureMessage` for the pair, operation, and SQL error, then inspect SQL results and underlying bibliographic changes. |
+
+An explicit reviewer validation error before catalog work is an ordinary item failure, so the batch can proceed to the next decision. An unexpected merge error requires reconciliation once catalog work may have started. This includes unindexing, reindexing after a commit, and failures to persist merge history or results. The worker stops at that decision and retains the claim. A transaction rollback alone cannot confirm the effects of the catalog calls.
 
 Inspect the exact batch and its result rows before any recovery write. The SQL examples assume a privileged operator connected to the application database.
 
@@ -162,17 +166,18 @@ WHERE BatchId = @BatchId
 ORDER BY ResultId;
 ```
 
-To cancel an unclaimed reservation, pass the inspected batch ID and an incident reference. The procedure reports one affected row if it wins the race against the worker claim. It reports zero if the worker already claimed the batch or the row is terminal. A delayed job cannot acquire a claim after cancellation wins, and the queue remains available for staff.
+To cancel an unclaimed reservation, pass the inspected batch ID, an incident reference, and the application's Windows time-zone name. Use the name from `sys.time_zone_info` that corresponds to the app hosts' local zone. The procedure reports one affected row if it wins the race against the worker claim. It reports zero if the worker already claimed the batch or the row is terminal. A delayed job cannot acquire a claim after cancellation wins, and the queue remains available for staff.
 
 ```sql
 EXEC BibDedupe.CancelUnclaimedDecisionBatch
     @BatchId = 123,
-    @FailureMessage = N'Operator cancelled an unclaimed reservation (incident 456).';
+    @FailureMessage = N'Operator cancelled an unclaimed reservation (incident 456).',
+    @BatchTimeZone = N'Eastern Standard Time';
 ```
 
 For a claimed batch that needs manual recovery, freeze submissions and queue edits, stop all workers that might execute it, and confirm that their relevant SQL requests and rollbacks have ended. Inspect the queue, results, Hangfire details, and actual bibliographic state. In particular, a missing result row can follow a committed bibliographic operation. If the outcome is uncertain, keep the batch active until the effects can be reconciled. Leave `ExecutionStartedAt` and `ProcessingStartedAt` intact through recovery. When reconciling partial work, remove only accounted-for queue entries and record the failure together in one transaction before reopening staff access.
 
-For a confirmed successful SQL outcome, an operator can record the persisted finish time using an exact batch and reviewer. For a confirmed pre-work failure, the same session options and identity filter apply, with `ProcessingSucceeded = 0` and an update to `FailedAt` and `FailureMessage` using the inspected error. Check that exactly one row changed before returning service to staff.
+For a confirmed successful SQL outcome or pre-work failure, use the exact batch and reviewer. Copy the persisted `ProcessingFinishedAt` into the appropriate terminal field when the outcome was written by this version. If reconciling earlier timestamps, verify their source zone before copying them. When recording a new operator timestamp for reconciled partial work, use `CONVERT(DATETIME2, SYSDATETIMEOFFSET() AT TIME ZONE @BatchTimeZone)` with the application's zone. Run the matching update below and check that exactly one row changed before reopening access.
 
 ```sql
 SET ANSI_NULLS ON;
@@ -183,11 +188,21 @@ SET CONCAT_NULL_YIELDS_NULL ON;
 SET QUOTED_IDENTIFIER ON;
 SET NUMERIC_ROUNDABORT OFF;
 
+-- Confirmed success
 UPDATE BibDedupe.DecisionBatches
 SET CompletedAt = ProcessingFinishedAt
 WHERE BatchId = 123 AND UserEmail = N'reviewer@example.com'
   AND CompletedAt IS NULL AND FailedAt IS NULL
   AND ProcessingFinishedAt IS NOT NULL AND ProcessingSucceeded = 1;
+SELECT @@ROWCOUNT AS ChangedRows;
+
+-- Confirmed pre-work failure
+UPDATE BibDedupe.DecisionBatches
+SET FailedAt = ProcessingFinishedAt,
+    FailureMessage = COALESCE(FailureMessage, N'Operator confirmed pre-work failure (incident 456).')
+WHERE BatchId = 123 AND UserEmail = N'reviewer@example.com'
+  AND CompletedAt IS NULL AND FailedAt IS NULL
+  AND ProcessingFinishedAt IS NOT NULL AND ProcessingSucceeded = 0;
 SELECT @@ROWCOUNT AS ChangedRows;
 ```
 

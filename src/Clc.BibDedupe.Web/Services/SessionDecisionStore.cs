@@ -22,7 +22,11 @@ public class SessionDecisionStore(IHttpContextAccessor accessor) : IDecisionStor
     private void Save(List<PairDecision> items) =>
         Session.SetString(SessionKey, JsonSerializer.Serialize(items));
 
-    public Task AddAsync(string userId, PairDecision decision)
+    public Task AddAsync(string userId, PairDecision decision) => SaveAsync(decision, updateOnly: false);
+
+    public Task<bool> UpdateAsync(string userId, PairDecision decision) => SaveAsync(decision, updateOnly: true);
+
+    private Task<bool> SaveAsync(PairDecision decision, bool updateOnly)
     {
         var items = Load();
         var existing = items.FirstOrDefault(d =>
@@ -33,15 +37,19 @@ public class SessionDecisionStore(IHttpContextAccessor accessor) : IDecisionStor
             existing.Action = decision.Action;
             existing.Pair = decision.Pair.Clone();
         }
-        else
+        else if (!updateOnly)
         {
             items.Add(CloneDecision(decision));
+        }
+        else
+        {
+            return Task.FromResult(false);
         }
 
         DecisionConflictValidator.EnsureNoMergeConflicts(items);
 
         Save(items);
-        return Task.CompletedTask;
+        return Task.FromResult(true);
     }
 
     public Task<IEnumerable<PairDecision>> GetAllAsync(string userId) =>
@@ -54,8 +62,6 @@ public class SessionDecisionStore(IHttpContextAccessor accessor) : IDecisionStor
         Save(items);
         return Task.CompletedTask;
     }
-
-    public Task UpdateAsync(string userId, PairDecision decision) => AddAsync(userId, decision);
 
     public Task<int> CountAsync(string userId) => Task.FromResult(Load().Count);
 

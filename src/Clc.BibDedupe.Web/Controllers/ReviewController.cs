@@ -62,19 +62,23 @@ public class ReviewController(
             ? CreateDecisionFromPair(pair, parsed)
             : await decisionStore.GetAsync(userEmail, leftBibId, rightBibId);
 
-        if (decision is null)
-        {
-            await pairAssignmentStore.ReleaseAsync(userEmail, leftBibId, rightBibId);
-            await currentPairStore.ClearAsync(userEmail);
-            return Conflict(new { error = "Pair is not available for this user." });
-        }
-
         var isReReview = pair is null;
-        decision.Action = parsed;
-
         try
         {
-            await decisionStore.AddAsync(userEmail, decision);
+            if (decision is null)
+            {
+                return Conflict(new { error = "Pair is not available for this user." });
+            }
+
+            decision.Action = parsed;
+            if (!isReReview)
+            {
+                await decisionStore.AddAsync(userEmail, decision);
+            }
+            else if (!await decisionStore.UpdateAsync(userEmail, decision))
+            {
+                return Conflict(new { error = "Pair is no longer in your decision queue." });
+            }
         }
         catch (ActiveDecisionBatchExistsException)
         {

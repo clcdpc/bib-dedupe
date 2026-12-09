@@ -49,6 +49,20 @@ public class SessionDecisionStoreTests
     }
 
     [TestMethod]
+    public async Task UpdateAsync_Changes_Only_An_Existing_Decision()
+    {
+        var store = CreateStore(out _);
+        var decision = CreateDecision(1, 2, BibDupePairAction.KeepLeft);
+
+        (await store.UpdateAsync(UserId, decision)).Should().BeFalse();
+        (await store.GetAllAsync(UserId)).Should().BeEmpty();
+
+        await store.AddAsync(UserId, CreateDecision(1, 2, BibDupePairAction.Skip));
+        (await store.UpdateAsync(UserId, decision)).Should().BeTrue();
+        (await store.GetAllAsync(UserId)).Should().ContainSingle().Which.Action.Should().Be(BibDupePairAction.KeepLeft);
+    }
+
+    [TestMethod]
     public async Task Adding_A_Conflicting_Decision_Throws_A_Conflict_Exception()
     {
         var store = CreateStore(out _);

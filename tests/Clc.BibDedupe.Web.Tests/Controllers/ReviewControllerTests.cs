@@ -179,7 +179,8 @@ public class ReviewControllerTests
         decisionStoreMock
             .Setup(s => s.GetAsync(UserEmail, 10, 20))
             .ReturnsAsync(new PairDecision { Pair = new BibDupePair { LeftBibId = 10, RightBibId = 20 }, Action = BibDupePairAction.Skip });
-        decisionStoreMock.Setup(s => s.AddAsync(UserEmail, It.IsAny<PairDecision>())).Returns(Task.CompletedTask);
+        decisionStoreMock.Setup(s => s.UpdateAsync(UserEmail, It.Is<PairDecision>(d => d.Action == BibDupePairAction.KeepLeft)))
+            .ReturnsAsync(true);
 
         pairAssignmentStoreMock.Setup(s => s.ReleaseAsync(UserEmail, 10, 20)).Returns(Task.CompletedTask);
         currentPairStoreMock.Setup(s => s.ClearAsync(UserEmail)).Returns(Task.CompletedTask);
@@ -215,6 +216,10 @@ public class ReviewControllerTests
         payload["nextPairUrl"].Should().Be("/decisions");
         payload["hasNextPair"].Should().Be(false);
         payload["reReview"].Should().Be(true);
+
+        pairAssignmentStoreMock.VerifyAll();
+        currentPairStoreMock.VerifyAll();
+        decisionStoreMock.VerifyAll();
     }
 
     [DataTestMethod]

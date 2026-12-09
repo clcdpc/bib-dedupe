@@ -14,6 +14,7 @@ public class SqlDecisionProcessingExecutor(IDbConnection db) : IDecisionProcessi
         var parameters = new DynamicParameters();
         parameters.Add("BatchId", batchId);
         parameters.Add("UserEmail", userEmail);
+        parameters.Add("BatchTimeZone", SqlDecisionBatchTracker.BatchTimeZone);
         parameters.Add("TotalDecisions", dbType: DbType.Int32, direction: ParameterDirection.Output);
         parameters.Add("SucceededCount", dbType: DbType.Int32, direction: ParameterDirection.Output);
         parameters.Add("FailedCount", dbType: DbType.Int32, direction: ParameterDirection.Output);
