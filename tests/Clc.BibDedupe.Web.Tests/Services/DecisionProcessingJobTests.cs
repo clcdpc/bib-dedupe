@@ -1,13 +1,8 @@
-using System;
-using System.Threading;
-using System.Threading.Tasks;
 using Clc.BibDedupe.Web.Models;
 using Clc.BibDedupe.Web.Services;
 using Clc.BibDedupe.Web.Tests.TestUtilities;
 using Microsoft.Extensions.Logging;
-using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
-using FluentAssertions;
 
 namespace Clc.BibDedupe.Web.Tests.Services;
 
@@ -75,7 +70,7 @@ public class DecisionProcessingJobTests
         var notificationMock = new Mock<IDecisionBatchNotificationService>(MockBehavior.Strict);
         var logger = new TestLogger<DecisionProcessingJob>();
 
-        var exception = new Exception("Executor failed");
+        var exception = new InvalidOperationException("Executor failed");
 
         executorMock.Setup(e => e.ExecuteAsync(UserEmail, default)).ThrowsAsync(exception);
 
@@ -86,14 +81,14 @@ public class DecisionProcessingJobTests
 
         var act = () => job.ExecuteAsync(UserEmail);
 
-        await act.Should().ThrowAsync<Exception>().WithMessage("Executor failed");
+        await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("Executor failed");
 
+        executorMock.Verify(e => e.ExecuteAsync(UserEmail, default), Times.Once);
         trackerMock.Verify(t => t.FailAsync(UserEmail, It.IsAny<DateTimeOffset>(), It.Is<string>(s => s.Contains("Executor failed", StringComparison.Ordinal))), Times.Once);
         notificationMock.Verify(n => n.NotifyFailedAsync(UserEmail, null, It.IsAny<DateTimeOffset>(), It.Is<string>(s => s.Contains("Executor failed", StringComparison.Ordinal))), Times.Once);
 
-        logger.Entries.Should().Contain(e =>
-            e.Level == LogLevel.Error &&
-            e.Message.Contains("Failed to process decision batch for user@example.com", StringComparison.Ordinal));
+        logger.Entries.Should().ContainSingle(e => e.Level == LogLevel.Error)
+            .Which.Message.Should().Contain($"Failed to process decision batch for {UserEmail}");
     }
 
     [TestMethod]
@@ -105,7 +100,7 @@ public class DecisionProcessingJobTests
         var logger = new TestLogger<DecisionProcessingJob>();
 
         var longMessage = new string('a', 2000);
-        var exception = new Exception(longMessage);
+        var exception = new InvalidOperationException(longMessage);
 
         executorMock.Setup(e => e.ExecuteAsync(UserEmail, default)).ThrowsAsync(exception);
 
@@ -116,10 +111,11 @@ public class DecisionProcessingJobTests
 
         var act = () => job.ExecuteAsync(UserEmail);
 
-        await act.Should().ThrowAsync<Exception>();
+        await act.Should().ThrowAsync<InvalidOperationException>();
 
-        trackerMock.Verify(t => t.FailAsync(UserEmail, It.IsAny<DateTimeOffset>(), It.Is<string>(s => s.Length <= 1024)), Times.Once);
-        notificationMock.Verify(n => n.NotifyFailedAsync(UserEmail, null, It.IsAny<DateTimeOffset>(), It.Is<string>(s => s.Length <= 1024)), Times.Once);
+        var expectedFailureMessage = exception.ToString()[..1024];
+        trackerMock.Verify(t => t.FailAsync(UserEmail, It.IsAny<DateTimeOffset>(), expectedFailureMessage), Times.Once);
+        notificationMock.Verify(n => n.NotifyFailedAsync(UserEmail, null, It.IsAny<DateTimeOffset>(), expectedFailureMessage), Times.Once);
     }
 
     [TestMethod]
@@ -145,8 +141,11 @@ public class DecisionProcessingJobTests
 
         await act.Should().ThrowAsync<Exception>().WithMessage("Tracker complete failed");
 
+        trackerMock.Verify(t => t.CompleteAsync(UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
         trackerMock.Verify(t => t.FailAsync(UserEmail, It.IsAny<DateTimeOffset>(), It.Is<string>(s => s.Contains("Tracker complete failed", StringComparison.Ordinal))), Times.Once);
+        notificationMock.Verify(n => n.NotifyCompletedAsync(It.IsAny<string>(), It.IsAny<DecisionProcessingSummary>(), It.IsAny<DateTimeOffset>()), Times.Never);
         notificationMock.Verify(n => n.NotifyFailedAsync(UserEmail, summary, It.IsAny<DateTimeOffset>(), It.Is<string>(s => s.Contains("Tracker complete failed", StringComparison.Ordinal))), Times.Once);
+        notificationMock.VerifyNoOtherCalls();
     }
 
     [TestMethod]
@@ -157,7 +156,7 @@ public class DecisionProcessingJobTests
         var notificationMock = new Mock<IDecisionBatchNotificationService>(MockBehavior.Strict);
         var logger = new TestLogger<DecisionProcessingJob>();
 
-        var originalException = new Exception("Executor failed");
+        var originalException = new InvalidOperationException("Executor failed");
         var notificationException = new Exception("Failure notification failed");
 
         executorMock.Setup(e => e.ExecuteAsync(UserEmail, default)).ThrowsAsync(originalException);
@@ -168,7 +167,18 @@ public class DecisionProcessingJobTests
 
         var act = () => job.ExecuteAsync(UserEmail);
 
-        await act.Should().ThrowAsync<Exception>().WithMessage("Executor failed");
+        var thrown = await act.Should().ThrowAsync<InvalidOperationException>();
+        thrown.Which.Should().BeSameAs(originalException);
+
+        executorMock.Verify(e => e.ExecuteAsync(UserEmail, default), Times.Once);
+        trackerMock.Verify(t => t.FailAsync(
+            UserEmail, It.IsAny<DateTimeOffset>(),
+            It.Is<string>(message => message.Contains(originalException.Message, StringComparison.Ordinal))), Times.Once);
+        trackerMock.VerifyNoOtherCalls();
+        notificationMock.Verify(n => n.NotifyFailedAsync(
+            UserEmail, null, It.IsAny<DateTimeOffset>(),
+            It.Is<string>(message => message.Contains(originalException.Message, StringComparison.Ordinal))), Times.Once);
+        notificationMock.VerifyNoOtherCalls();
 
         logger.Entries.Should().Contain(e =>
             e.Level == LogLevel.Error &&
