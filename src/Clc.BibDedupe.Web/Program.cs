@@ -66,8 +66,8 @@ namespace Clc.BibDedupe.Web
                     .AddSingleton<IBibDupePairRepository, TestFileBibDupePairRepository>()
                     .AddSingleton<IDecisionStore, SessionDecisionStore>()
                     .AddSingleton<IPairAssignmentStore, InMemoryPairAssignmentStore>()
-                    .AddSingleton<IDecisionBatchTracker, InMemoryDecisionBatchTracker>()
-                    .AddSingleton<IDecisionBatchHistoryService, InMemoryDecisionBatchHistoryService>()
+                    .AddSingleton<IDecisionBatchTracker, DisabledDecisionBatchTracker>()
+                    .AddSingleton<IDecisionBatchHistoryService, DisabledDecisionBatchHistoryService>()
                     .AddSingleton<IDecisionProcessingExecutor, NoOpDecisionProcessingExecutor>()
                     .AddSingleton<IEmailSender, NoOpEmailSender>();
 

@@ -1049,8 +1049,14 @@ public class DecisionProcessingSqlIntegrationTests
         await using var database = await SqlTestDatabase.CreateAsync();
         await using var observer = database.CreateConnection();
         await CreateSchemaAsync(observer, "none");
-        await observer.ExecuteAsync("INSERT INTO Polaris.PolarisUsers VALUES (1, @Reviewer, 1), (2, @OtherReviewer, 1);",
-            new { Reviewer, OtherReviewer });
+        await observer.ExecuteAsync("""
+            INSERT INTO Polaris.PolarisUsers VALUES (1, @Reviewer, 1), (2, @OtherReviewer, 1);
+            INSERT INTO BibDedupe.DecisionBatches
+                (UserEmail, JobId, StartedAt, CompletedAt, FailedAt, ProcessingPairLowBibId, ProcessingPairHighBibId)
+            VALUES
+                (@IndependentReviewer, N'completed-history', SYSDATETIME(), SYSDATETIME(), NULL, 50, 60),
+                (@IndependentReviewer, N'failed-history', SYSDATETIME(), NULL, SYSDATETIME(), 50, 60);
+            """, new { Reviewer, OtherReviewer, IndependentReviewer = independentReviewer });
         await observer.ExecuteAsync("""
             ALTER PROCEDURE Polaris.IndexBib @Bib INT AS
             BEGIN

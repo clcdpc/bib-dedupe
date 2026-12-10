@@ -999,6 +999,7 @@ BEGIN
                 WHERE (ProcessingPairLowBibId IN (@LeftBibId, @RightBibId)
                     OR ProcessingPairHighBibId IN (@LeftBibId, @RightBibId))
                   AND CompletedAt IS NULL AND FailedAt IS NULL
+                  AND ProcessingPairLowBibId IS NOT NULL
             )
                 SET @ErrorMessage = N'A bibliographic record in this pair is awaiting recovery in another decision batch.';
             ELSE IF EXISTS (
