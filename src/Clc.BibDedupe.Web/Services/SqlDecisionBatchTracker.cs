@@ -35,11 +35,29 @@ public class SqlDecisionBatchTracker(IDbConnection db, ILogger<SqlDecisionBatchT
 
     public async Task<DecisionBatchStatus?> GetByBatchIdAsync(int batchId)
     {
-        // A failed write can leave the tracking connection unusable.
-        await using var connection = db is SqlConnection sql ? (SqlConnection)((ICloneable)sql).Clone() : null;
+        await using var connection = CloneReadConnection();
         return (await (connection ?? db).QuerySingleOrDefaultAsync<DecisionBatchRow>(
             $"SELECT {Fields} FROM {Table} WHERE BatchId = @BatchId", new { BatchId = batchId }))?.ToStatus();
     }
+
+    public async Task<DecisionProcessingSummary?> GetSuccessfulProcessingAsync(int batchId, string userEmail, Guid claimAttemptId)
+    {
+        await using var connection = CloneReadConnection();
+        return await (connection ?? db).QuerySingleOrDefaultAsync<DecisionProcessingSummary>("""
+            SELECT COUNT(r.ResultId) AS TotalDecisions,
+                   COUNT(CASE WHEN r.Succeeded = 1 THEN 1 END) AS SucceededCount,
+                   COUNT(CASE WHEN r.Succeeded = 0 THEN 1 END) AS FailedCount
+            FROM BibDedupe.DecisionBatches b WITH (HOLDLOCK)
+            LEFT JOIN BibDedupe.DecisionBatchResults r WITH (HOLDLOCK) ON r.BatchId = b.BatchId
+            WHERE b.BatchId = @BatchId AND b.UserEmail = @UserEmail
+              AND b.ExecutionClaimAttemptId = @ClaimAttemptId
+              AND b.ProcessingFinishedAt IS NOT NULL AND b.ProcessingSucceeded = 1 AND b.FailedAt IS NULL
+            GROUP BY b.BatchId;
+            """, new { BatchId = batchId, UserEmail = userEmail, ClaimAttemptId = claimAttemptId });
+    }
+
+    // A failed command can leave its connection unusable.
+    private SqlConnection? CloneReadConnection() => db is SqlConnection sql ? (SqlConnection)((ICloneable)sql).Clone() : null;
 
     public async Task<DecisionBatchStatus?> StartAsync(string userEmail, DateTimeOffset startedAt, IReadOnlySet<string> expectedQueue)
     {

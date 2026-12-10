@@ -63,35 +63,16 @@ public class DecisionProcessingJob(
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Failed to process decision batch for {UserEmail} (batch {BatchId})", userEmail, batchId);
-
-            var failedAt = DateTimeOffset.Now;
-            var failureMessage = DecisionBatchStatus.LimitFailureMessage(ex.ToString());
-            var failureRecorded = false;
-
-            try
+            var recoveredSummary = await ReadSuccessfulProcessingAsync(batchId, userEmail, claimAttemptId);
+            if (recoveredSummary is null)
             {
-                failureRecorded = await tracker.FailAsync(batchId, failedAt, failureMessage);
-                if (!failureRecorded)
-                {
-                    logger.LogWarning("Failure status could not be confirmed for decision batch {BatchId}", batchId);
-                }
-            }
-            catch (Exception trackingException)
-            {
-                logger.LogError(trackingException, "Failed to record processing failure for decision batch {BatchId}", batchId);
+                await RecordProcessingFailureAsync(batchId, userEmail, claimAttemptId, ex);
+                throw;
             }
 
-            if (failureRecorded)
-            {
-                await TryNotifyFailedAsync(userEmail, null, failedAt, failureMessage);
-            }
-            else
-            {
-                await TryRecordRecoveryDiagnosticAsync(batchId, claimAttemptId, "Processing stopped with an error.", ex);
-            }
-
-            throw;
+            summary = recoveredSummary;
+            logger.LogWarning(ex, "Recovered processing outcome for decision batch {BatchId} and claim {ClaimAttemptId} from durable state",
+                batchId, claimAttemptId);
         }
 
         var completedAt = DateTimeOffset.Now;
@@ -104,8 +85,8 @@ public class DecisionProcessingJob(
         }
         catch (Exception ex)
         {
-            var persistedCompletedAt = await ReadCompletedAtAsync(batchId, claimAttemptId);
-            if (persistedCompletedAt is null)
+            var persisted = await ReadClaimedBatchAsync(batchId, claimAttemptId, "completion");
+            if (persisted is not { CompletedAt: { } persistedCompletedAt, FailedAt: null })
             {
                 logger.LogError(ex, "Failed to record completion for decision batch {BatchId}", batchId);
                 await TryRecordRecoveryDiagnosticAsync(batchId, claimAttemptId,
@@ -113,7 +94,7 @@ public class DecisionProcessingJob(
                 throw;
             }
 
-            completedAt = persistedCompletedAt.Value;
+            completedAt = persistedCompletedAt;
             logger.LogWarning(ex, "Recovered completion for decision batch {BatchId} and claim {ClaimAttemptId} from durable state",
                 batchId, claimAttemptId);
         }
@@ -136,18 +117,70 @@ public class DecisionProcessingJob(
         }
     }
 
-    private async Task<DateTimeOffset?> ReadCompletedAtAsync(int batchId, Guid claimAttemptId)
+    private async Task<DecisionProcessingSummary?> ReadSuccessfulProcessingAsync(int batchId, string userEmail, Guid claimAttemptId)
+    {
+        try
+        {
+            return await tracker.GetSuccessfulProcessingAsync(batchId, userEmail, claimAttemptId);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to read the processing outcome for decision batch {BatchId}", batchId);
+            return null;
+        }
+    }
+
+    private async Task RecordProcessingFailureAsync(int batchId, string userEmail, Guid claimAttemptId, Exception exception)
+    {
+        logger.LogError(exception, "Failed to process decision batch for {UserEmail} (batch {BatchId})", userEmail, batchId);
+
+        var failedAt = DateTimeOffset.Now;
+        var failureMessage = DecisionBatchStatus.LimitFailureMessage(exception.ToString());
+        var failureRecorded = false;
+
+        try
+        {
+            failureRecorded = await tracker.FailAsync(batchId, failedAt, failureMessage);
+            if (!failureRecorded)
+            {
+                logger.LogWarning("Failure status could not be confirmed for decision batch {BatchId}", batchId);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to record processing failure for decision batch {BatchId}", batchId);
+        }
+
+        if (!failureRecorded)
+        {
+            var persisted = await ReadClaimedBatchAsync(batchId, claimAttemptId, "failure");
+            if (persisted is not { FailedAt: { } persistedFailedAt, CompletedAt: null })
+            {
+                await TryRecordRecoveryDiagnosticAsync(batchId, claimAttemptId, "Processing stopped with an error.", exception);
+                return;
+            }
+
+            failedAt = persistedFailedAt;
+            failureMessage = persisted.FailureMessage ?? string.Empty;
+            logger.LogWarning("Recovered failure for decision batch {BatchId} and claim {ClaimAttemptId} from durable state",
+                batchId, claimAttemptId);
+        }
+
+        await TryNotifyFailedAsync(userEmail, null, failedAt, failureMessage);
+    }
+
+    private async Task<DecisionBatchStatus?> ReadClaimedBatchAsync(int batchId, Guid claimAttemptId, string status)
     {
         try
         {
             var batch = await tracker.GetByBatchIdAsync(batchId);
-            return batch is { FailedAt: null } && batch.BatchId == batchId && batch.ExecutionClaimAttemptId == claimAttemptId
-                ? batch.CompletedAt
+            return batch is not null && batch.BatchId == batchId && batch.ExecutionClaimAttemptId == claimAttemptId
+                ? batch
                 : null;
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Failed to read completion status for decision batch {BatchId}", batchId);
+            logger.LogError(ex, "Failed to read {Status} status for decision batch {BatchId}", status, batchId);
             return null;
         }
     }

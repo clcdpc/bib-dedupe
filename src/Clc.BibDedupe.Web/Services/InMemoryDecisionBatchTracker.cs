@@ -26,6 +26,9 @@ public class InMemoryDecisionBatchTracker(IDecisionStore store) : IDecisionBatch
         }
     }
 
+    public Task<DecisionProcessingSummary?> GetSuccessfulProcessingAsync(int batchId, string userEmail, Guid claimAttemptId) =>
+        Task.FromResult<DecisionProcessingSummary?>(null);
+
     public async Task<DecisionBatchStatus?> StartAsync(string userEmail, DateTimeOffset startedAt, IReadOnlySet<string> expectedQueue)
     {
         var decisions = await store.GetAllAsync(userEmail);
