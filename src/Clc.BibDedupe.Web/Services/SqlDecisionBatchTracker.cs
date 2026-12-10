@@ -6,7 +6,7 @@ using Microsoft.Data.SqlClient;
 
 namespace Clc.BibDedupe.Web.Services;
 
-public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
+public class SqlDecisionBatchTracker(IDbConnection db, ILogger<SqlDecisionBatchTracker>? logger = null) : IDecisionBatchTracker
 {
     internal const string Active = "CompletedAt IS NULL AND FailedAt IS NULL";
     private const string Table = "BibDedupe.DecisionBatches";
@@ -45,9 +45,10 @@ public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
             await ((DbConnection)db).OpenAsync();
         }
 
+        IDbTransaction? transaction = null;
         try
         {
-            using var transaction = db.BeginTransaction(IsolationLevel.ReadCommitted);
+            transaction = db.BeginTransaction(IsolationLevel.ReadCommitted);
             await SqlDecisionQueueLock.AcquireAsync(db, transaction, userEmail);
             await SqlDecisionQueueLock.ThrowIfActiveAsync(db, transaction, userEmail);
             var parameters = new { UserEmail = userEmail, StartedAt = startedAt.LocalDateTime };
@@ -67,20 +68,79 @@ public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
                 SELECT @UserEmail, '', @StartedAt
                 WHERE EXISTS (SELECT 1 FROM BibDedupe.DecisionQueue WHERE UserEmail = @UserEmail);
                 """, parameters, transaction);
-            transaction.Commit();
+            try
+            {
+                transaction.Commit();
+            }
+            catch (Exception ex) when (row is not null)
+            {
+                var interruptedTransaction = transaction;
+                transaction = null;
+                await RecoverReservationAsync(interruptedTransaction, row.BatchId, userEmail, ex);
+                throw;
+            }
+
             return row?.ToStatus();
         }
-        catch (SqlException ex) when (ex.Number == 2601 &&
+        catch (SqlException ex) when (transaction is not null && ex.Number == 2601 &&
                                      ex.Message.Contains($"'{ActiveIndex}'", StringComparison.Ordinal))
         {
             throw new ActiveDecisionBatchExistsException(userEmail, ex);
         }
         finally
         {
-            if (closeConnection)
+            try
             {
-                db.Close();
+                transaction?.Dispose();
             }
+            finally
+            {
+                if (closeConnection)
+                {
+                    db.Close();
+                }
+            }
+        }
+    }
+
+    private async Task RecoverReservationAsync(IDbTransaction interruptedTransaction, int batchId, string userEmail, Exception commitError)
+    {
+        logger?.LogError(commitError, "Could not confirm the reservation commit for decision batch {BatchId}", batchId);
+
+        try
+        {
+            interruptedTransaction.Dispose();
+
+            // Cloning retains the configured credentials after the original connection has opened.
+            await using var connection = (SqlConnection)((ICloneable)db).Clone();
+            await connection.OpenAsync();
+            await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+
+            // Keep the lock through cancellation so a dispatcher cannot make the row ineligible between the two operations.
+            var eligibleBatchId = await connection.QuerySingleOrDefaultAsync<int?>($"""
+                SELECT BatchId FROM {Table} WITH (UPDLOCK)
+                WHERE BatchId = @BatchId AND UserEmail = @UserEmail AND {Active}
+                  AND DispatchStartedAt IS NULL AND ExecutionStartedAt IS NULL;
+                """, new { BatchId = batchId, UserEmail = userEmail }, transaction);
+            if (eligibleBatchId is null)
+            {
+                return;
+            }
+
+            var diagnostic = DecisionBatchStatus.LimitFailureMessage(
+                $"The reservation commit could not be confirmed before dispatch. {commitError.Message}");
+            if (await CancelUnclaimedAsync(connection, batchId, diagnostic, transaction))
+            {
+                await transaction.CommitAsync();
+            }
+            else
+            {
+                logger?.LogWarning("Could not confirm cancellation of decision batch {BatchId} after its reservation commit failed", batchId);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger?.LogError(ex, "Could not reconcile the reservation for decision batch {BatchId}", batchId);
         }
     }
 
@@ -112,10 +172,14 @@ public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
         throw new InvalidOperationException($"Unable to attach Hangfire job {jobId} to batch {batchId}.");
     }
 
-    public async Task<bool> CancelUnclaimedAsync(int batchId, string failureMessage) =>
-        await db.QuerySingleAsync<int>("BibDedupe.CancelUnclaimedDecisionBatch",
+    public Task<bool> CancelUnclaimedAsync(int batchId, string failureMessage) =>
+        CancelUnclaimedAsync(db, batchId, failureMessage);
+
+    private static async Task<bool> CancelUnclaimedAsync(IDbConnection connection, int batchId, string failureMessage,
+        IDbTransaction? transaction = null) =>
+        await connection.QuerySingleAsync<int>("BibDedupe.CancelUnclaimedDecisionBatch",
             new { BatchId = batchId, FailureMessage = failureMessage, BatchTimeZone },
-            commandType: CommandType.StoredProcedure) == 1;
+            transaction, commandType: CommandType.StoredProcedure) == 1;
 
     public Task<bool> TryClaimAsync(int batchId, string userEmail, Guid claimAttemptId, DateTimeOffset executionStartedAt) =>
         UpdateAsync("ExecutionStartedAt = @ExecutionStartedAt, ExecutionClaimAttemptId = @ClaimAttemptId",

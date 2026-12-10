@@ -25,21 +25,18 @@ public class SessionDecisionStore(IHttpContextAccessor accessor) : IDecisionStor
     private void Save(List<PairDecision> items) =>
         Session.SetString(SessionKey, JsonSerializer.Serialize(items));
 
-    public Task AddAsync(string userId, PairDecision decision) => SaveAsync(decision);
-
-    public Task<bool> TryAddAsync(string userId, PairDecision decision) => SaveAsync(decision, insertOnly: true);
+    public Task<bool> TryAddAsync(string userId, PairDecision decision) => SaveAsync(decision, expectedVersion: null);
 
     public Task<bool> UpdateAsync(string userId, PairDecision decision, byte[] expectedVersion) =>
         expectedVersion is { Length: 16 } ? SaveAsync(decision, expectedVersion: expectedVersion) : Task.FromResult(false);
 
-    private Task<bool> SaveAsync(PairDecision decision, bool insertOnly = false, byte[]? expectedVersion = null)
+    private Task<bool> SaveAsync(PairDecision decision, byte[]? expectedVersion)
     {
         var items = Load();
         var existing = items.FirstOrDefault(d =>
             d.Pair.LeftBibId == decision.Pair.LeftBibId &&
             d.Pair.RightBibId == decision.Pair.RightBibId);
-        if ((insertOnly && existing is not null) ||
-            (expectedVersion is not null && existing?.QueueVersion?.SequenceEqual(expectedVersion) != true))
+        if (expectedVersion is null ? existing is not null : existing?.QueueVersion?.SequenceEqual(expectedVersion) != true)
         {
             return Task.FromResult(false);
         }
@@ -48,10 +45,6 @@ public class SessionDecisionStore(IHttpContextAccessor accessor) : IDecisionStor
         {
             existing = decision.Clone();
             items.Add(existing);
-        }
-        else if (expectedVersion is null)
-        {
-            existing.Pair = decision.Pair.Clone();
         }
         existing.Action = decision.Action;
         existing.QueueVersion = Guid.NewGuid().ToByteArray();

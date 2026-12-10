@@ -29,7 +29,7 @@ public class DecisionBatchMigrationTests
         await db.ExecuteAsync("SET QUOTED_IDENTIFIER OFF;");
         var store = new SqlDecisionStore(db);
         var pair = new BibDupePair { LeftBibId = 100, RightBibId = 200 };
-        await store.AddAsync(Reviewer, new PairDecision { Pair = pair, Action = BibDupePairAction.Skip });
+        (await store.TryAddAsync(Reviewer, new PairDecision { Pair = pair, Action = BibDupePairAction.Skip })).Should().BeTrue();
         var version = await db.ExecuteScalarAsync<byte[]>("SELECT QueueVersion FROM BibDedupe.DecisionQueue");
         Assert.IsTrue(await store.UpdateAsync(Reviewer, new PairDecision { Pair = pair, Action = BibDupePairAction.NotDuplicate }, version!));
         var tracker = new SqlDecisionBatchTracker(db);
