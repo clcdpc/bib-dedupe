@@ -10,23 +10,30 @@ public class InMemoryDecisionBatchTrackerTests
     private const string Reviewer = "reviewer@example.com";
     private const string OtherReviewer = "other@example.com";
     private static readonly DateTimeOffset Now = DateTimeOffset.Now;
+    private static readonly PairDecision QueuedDecision = new()
+    {
+        Pair = new BibDupePair { LeftBibId = 10, RightBibId = 20 },
+        QueueVersion = Guid.NewGuid().ToByteArray()
+    };
+    private static readonly IReadOnlySet<string> Snapshot =
+        new HashSet<string> { DecisionQueueSnapshot.Entry(10, 20, QueuedDecision.QueueVersion!) };
 
     [TestMethod]
     public async Task Concurrent_Reservations_Protect_One_Reviewer_Without_Blocking_Another()
     {
-        var bothCounting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var finishCount = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bothReading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishRead = new TaskCompletionSource<IEnumerable<PairDecision>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
         var store = new Mock<IDecisionStore>();
-        store.Setup(s => s.CountAsync(OtherReviewer)).ReturnsAsync(1);
-        store.Setup(s => s.CountAsync(Reviewer)).Returns(() =>
+        store.Setup(s => s.GetAllAsync(OtherReviewer)).ReturnsAsync([QueuedDecision]);
+        store.Setup(s => s.GetAllAsync(Reviewer)).Returns(() =>
         {
             if (Interlocked.Increment(ref calls) == 2)
             {
-                bothCounting.SetResult();
+                bothReading.SetResult();
             }
 
-            return finishCount.Task;
+            return finishRead.Task;
         });
         var tracker = new InMemoryDecisionBatchTracker(store.Object);
 
@@ -34,7 +41,7 @@ public class InMemoryDecisionBatchTrackerTests
         {
             try
             {
-                return await tracker.StartAsync(Reviewer, Now);
+                return await tracker.StartAsync(Reviewer, Now, Snapshot);
             }
             catch (ActiveDecisionBatchExistsException)
             {
@@ -46,12 +53,12 @@ public class InMemoryDecisionBatchTrackerTests
         var second = TryStart();
         try
         {
-            await bothCounting.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.IsNotNull(await tracker.StartAsync(OtherReviewer, Now).WaitAsync(TimeSpan.FromSeconds(5)));
+            await bothReading.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsNotNull(await tracker.StartAsync(OtherReviewer, Now, Snapshot).WaitAsync(TimeSpan.FromSeconds(5)));
         }
         finally
         {
-            finishCount.TrySetResult(1);
+            finishRead.TrySetResult([QueuedDecision]);
         }
 
         var results = await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5));
@@ -63,12 +70,12 @@ public class InMemoryDecisionBatchTrackerTests
     public async Task Unclaimed_Abandoned_Batch_Can_Be_Canceled_But_Claimed_Batch_Remains_Protected()
     {
         var tracker = CreateTracker();
-        var abandoned = (await tracker.StartAsync(Reviewer, Now.AddMinutes(-20)))!;
+        var abandoned = (await tracker.StartAsync(Reviewer, Now.AddMinutes(-20), Snapshot))!;
         Assert.IsFalse(await tracker.TryClaimAsync(abandoned.BatchId, Reviewer, Now));
         Assert.IsTrue(await tracker.CancelUnclaimedAsync(abandoned.BatchId, "Abandoned before dispatch."));
         Assert.IsFalse(await tracker.TryBeginDispatchAsync(abandoned.BatchId, Now));
 
-        var current = (await tracker.StartAsync(Reviewer, Now))!;
+        var current = (await tracker.StartAsync(Reviewer, Now, Snapshot))!;
         Assert.IsFalse(await tracker.TryClaimAsync(abandoned.BatchId, Reviewer, Now));
         Assert.IsTrue(await tracker.TryBeginDispatchAsync(current.BatchId, Now));
         Assert.IsFalse(await tracker.TryBeginDispatchAsync(current.BatchId, Now));
@@ -87,7 +94,7 @@ public class InMemoryDecisionBatchTrackerTests
     public async Task Terminal_Transitions_And_Attachment_Are_Atomic_Across_Batches()
     {
         var tracker = CreateTracker();
-        var first = (await tracker.StartAsync(Reviewer, Now))!;
+        var first = (await tracker.StartAsync(Reviewer, Now, Snapshot))!;
         await tracker.TryBeginDispatchAsync(first.BatchId, Now);
         await tracker.TryClaimAsync(first.BatchId, Reviewer, Now);
 
@@ -102,7 +109,7 @@ public class InMemoryDecisionBatchTrackerTests
         Assert.AreNotEqual(finished.IsCompleted, finished.IsFailed);
         Assert.AreEqual("job-1", finished.JobId);
 
-        var second = (await tracker.StartAsync(Reviewer, Now.AddSeconds(2)))!;
+        var second = (await tracker.StartAsync(Reviewer, Now.AddSeconds(2), Snapshot))!;
         Assert.IsFalse(await tracker.CompleteAsync(first.BatchId, Now));
         Assert.IsFalse(await tracker.FailAsync(first.BatchId, Now, "Stale failure."));
         Assert.IsFalse(await tracker.TryClaimAsync(first.BatchId, Reviewer, Now));
@@ -115,11 +122,11 @@ public class InMemoryDecisionBatchTrackerTests
     public async Task Attachment_After_Fast_Completion_And_A_Newer_Reservation_Updates_Only_History()
     {
         var tracker = CreateTracker();
-        var first = (await tracker.StartAsync(Reviewer, Now))!;
+        var first = (await tracker.StartAsync(Reviewer, Now, Snapshot))!;
         await tracker.TryBeginDispatchAsync(first.BatchId, Now);
         await tracker.TryClaimAsync(first.BatchId, Reviewer, Now);
         Assert.IsTrue(await tracker.CompleteAsync(first.BatchId, Now));
-        var second = (await tracker.StartAsync(Reviewer, Now))!;
+        var second = (await tracker.StartAsync(Reviewer, Now, Snapshot))!;
 
         var attached = await tracker.SetJobIdAsync(first.BatchId, "late-job");
 
@@ -132,7 +139,7 @@ public class InMemoryDecisionBatchTrackerTests
     private static InMemoryDecisionBatchTracker CreateTracker()
     {
         var store = new Mock<IDecisionStore>();
-        store.Setup(s => s.CountAsync(It.IsAny<string>())).ReturnsAsync(1);
+        store.Setup(s => s.GetAllAsync(It.IsAny<string>())).ReturnsAsync([QueuedDecision]);
         return new InMemoryDecisionBatchTracker(store.Object);
     }
 

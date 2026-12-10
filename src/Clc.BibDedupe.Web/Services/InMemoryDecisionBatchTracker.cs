@@ -26,9 +26,9 @@ public class InMemoryDecisionBatchTracker(IDecisionStore store) : IDecisionBatch
         }
     }
 
-    public async Task<DecisionBatchStatus?> StartAsync(string userEmail, DateTimeOffset startedAt)
+    public async Task<DecisionBatchStatus?> StartAsync(string userEmail, DateTimeOffset startedAt, IReadOnlySet<string> expectedQueue)
     {
-        var count = await store.CountAsync(userEmail);
+        var decisions = await store.GetAllAsync(userEmail);
         lock (gate)
         {
             if (activeBatches.ContainsKey(userEmail))
@@ -36,7 +36,13 @@ public class InMemoryDecisionBatchTracker(IDecisionStore store) : IDecisionBatch
                 throw new ActiveDecisionBatchExistsException(userEmail);
             }
 
-            if (count == 0)
+            if (!expectedQueue.SetEquals(decisions.Select(d =>
+                    DecisionQueueSnapshot.Entry(d.Pair.LeftBibId, d.Pair.RightBibId, d.QueueVersion!))))
+            {
+                throw new DecisionQueueChangedException();
+            }
+
+            if (expectedQueue.Count == 0)
             {
                 return null;
             }

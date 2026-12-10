@@ -467,10 +467,11 @@ RETURN (
         ISNULL(rightHolds.HoldCount, 0) AS RightHoldCount,
         ISNULL(leftHolds.HoldCount, 0) + ISNULL(rightHolds.HoldCount, 0) AS TotalHoldCount
     FROM BibDedupe.Pairs p
+    -- Match the Final-record rule in populate_pairs.sql.
     JOIN polaris.polaris.BibliographicRecords br_l
-        ON br_l.BibliographicRecordID = p.LeftBibId
+        ON br_l.BibliographicRecordID = p.LeftBibId AND br_l.RecordStatusID = 1
     JOIN polaris.polaris.BibliographicRecords br_r
-        ON br_r.BibliographicRecordID = p.RightBibId
+        ON br_r.BibliographicRecordID = p.RightBibId AND br_r.RecordStatusID = 1
     JOIN polaris.polaris.MARCTypeOfMaterial mtom
         ON mtom.MARCTypeOfMaterialID = p.PrimaryMARCTOMID
     OUTER APPLY (
@@ -576,7 +577,7 @@ RETURN (
         p.TOM,
         p.MatchesJson
     FROM BibDedupe.DecisionQueue dq
-    CROSS APPLY (
+    OUTER APPLY (
         SELECT
             gp.PrimaryMARCTOMID AS PrimaryMarcTomId,
             gp.LeftTitle,
@@ -943,9 +944,11 @@ BEGIN
     DECLARE @Operation NVARCHAR(64) = N'read the decision queue';
     DECLARE @PairLowBibId INT;
     DECLARE @PairHighBibId INT;
-    DECLARE @PairLockResource NVARCHAR(255);
-    DECLARE @PairLockResult INT;
-    DECLARE @PairLockHeld BIT = 0;
+    DECLARE @LowLockResource NVARCHAR(255);
+    DECLARE @HighLockResource NVARCHAR(255);
+    DECLARE @LockResult INT;
+    DECLARE @LowLockHeld BIT = 0;
+    DECLARE @HighLockHeld BIT = 0;
 
     BEGIN TRY
         DECLARE decision_cursor CURSOR LOCAL FAST_FORWARD FOR
@@ -964,24 +967,36 @@ BEGIN
 
             SET @PairLowBibId = CASE WHEN @LeftBibId < @RightBibId THEN @LeftBibId ELSE @RightBibId END;
             SET @PairHighBibId = CASE WHEN @LeftBibId < @RightBibId THEN @RightBibId ELSE @LeftBibId END;
-            SET @PairLockResource = CONCAT(N'BibDedupe.DecisionPair:', @PairLowBibId, N':', @PairHighBibId);
-            SET @Operation = N'lock the decision pair';
-            EXEC @PairLockResult = sys.sp_getapplock @Resource = @PairLockResource,
+            SET @LowLockResource = CONCAT(N'BibDedupe.DecisionBib:', @PairLowBibId);
+            SET @HighLockResource = CONCAT(N'BibDedupe.DecisionBib:', @PairHighBibId);
+            SET @Operation = N'lock the bibliographic records';
+            EXEC @LockResult = sys.sp_getapplock @Resource = @LowLockResource,
                 @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = -1;
-            IF @PairLockResult < 0
+            IF @LockResult >= 0
             BEGIN
-                DECLARE @lockError NVARCHAR(2048) = CONCAT(N'Could not acquire the pair lock (SQL result ', @PairLockResult, N').');
+                SET @LowLockHeld = 1;
+                IF @PairLowBibId <> @PairHighBibId
+                BEGIN
+                    EXEC @LockResult = sys.sp_getapplock @Resource = @HighLockResource,
+                        @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = -1;
+                    IF @LockResult >= 0
+                        SET @HighLockHeld = 1;
+                END;
+            END;
+            IF @LockResult < 0
+            BEGIN
+                DECLARE @lockError NVARCHAR(2048) = CONCAT(N'Could not lock a bibliographic record (SQL result ', @LockResult, N').');
                 THROW 51007, @lockError, 1;
             END;
-            SET @PairLockHeld = 1;
 
             SET @Operation = N'check pair history and recovery';
             IF EXISTS (
                 SELECT 1 FROM BibDedupe.DecisionBatches
-                WHERE ProcessingPairLowBibId = @PairLowBibId AND ProcessingPairHighBibId = @PairHighBibId
+                WHERE (ProcessingPairLowBibId IN (@LeftBibId, @RightBibId)
+                    OR ProcessingPairHighBibId IN (@LeftBibId, @RightBibId))
                   AND CompletedAt IS NULL AND FailedAt IS NULL
             )
-                SET @ErrorMessage = N'This pair is awaiting recovery in another decision batch.';
+                SET @ErrorMessage = N'A bibliographic record in this pair is awaiting recovery in another decision batch.';
             ELSE IF EXISTS (
                 SELECT 1 FROM BibDedupe.PairDecisions
                 WHERE (KeptBibId = @LeftBibId AND DeletedBibId = @RightBibId)
@@ -989,6 +1004,15 @@ BEGIN
             )
                 SET @ErrorMessage = N'This pair has already been processed.';
             ELSE
+            BEGIN
+                SET @Operation = N'check bibliographic record eligibility';
+                -- Use the Final-record rule from GetPairs before calling any catalog procedure.
+                IF (SELECT COUNT(*) FROM Polaris.Polaris.BibliographicRecords
+                    WHERE BibliographicRecordID IN (@LeftBibId, @RightBibId) AND RecordStatusID = 1) <> 2
+                    SET @ErrorMessage = N'Both bibliographic records must exist and have Final status.';
+            END;
+
+            IF @ErrorMessage IS NULL
             BEGIN
                 SET @Operation = N'reserve the decision pair';
                 -- This write survives loss of the SQL session during catalog work.
@@ -1058,15 +1082,22 @@ BEGIN
                 (@BatchId, @LeftBibId, @RightBibId, @ActionId, @Succeeded, @ErrorMessage,
                  CONVERT(DATETIME2, SYSDATETIMEOFFSET() AT TIME ZONE @BatchTimeZone));
 
-            SET @Operation = N'release the decision pair';
+            SET @Operation = N'release the bibliographic records';
             UPDATE BibDedupe.DecisionBatches
             SET ProcessingPairLowBibId = NULL, ProcessingPairHighBibId = NULL
             WHERE BatchId = @BatchId AND ProcessingPairLowBibId = @PairLowBibId
               AND ProcessingPairHighBibId = @PairHighBibId;
-            EXEC @PairLockResult = sys.sp_releaseapplock @Resource = @PairLockResource, @LockOwner = 'Session';
-            IF @PairLockResult < 0
-                THROW 51008, 'Could not release the decision pair lock.', 1;
-            SET @PairLockHeld = 0;
+            IF @HighLockHeld = 1
+            BEGIN
+                EXEC @LockResult = sys.sp_releaseapplock @Resource = @HighLockResource, @LockOwner = 'Session';
+                IF @LockResult < 0
+                    THROW 51008, 'Could not release a bibliographic record lock.', 1;
+                SET @HighLockHeld = 0;
+            END;
+            EXEC @LockResult = sys.sp_releaseapplock @Resource = @LowLockResource, @LockOwner = 'Session';
+            IF @LockResult < 0
+                THROW 51008, 'Could not release a bibliographic record lock.', 1;
+            SET @LowLockHeld = 0;
 
             SET @Operation = N'read the decision queue';
             FETCH NEXT FROM decision_cursor INTO @LeftBibId, @RightBibId, @ActionId;
@@ -1094,9 +1125,16 @@ BEGIN
         IF XACT_STATE() <> 0
             ROLLBACK TRANSACTION;
 
-        IF @PairLockHeld = 1
+        IF @HighLockHeld = 1
         BEGIN TRY
-            EXEC sys.sp_releaseapplock @Resource = @PairLockResource, @LockOwner = 'Session';
+            EXEC sys.sp_releaseapplock @Resource = @HighLockResource, @LockOwner = 'Session';
+        END TRY
+        BEGIN CATCH
+            -- Session termination also releases the lock.
+        END CATCH;
+        IF @LowLockHeld = 1
+        BEGIN TRY
+            EXEC sys.sp_releaseapplock @Resource = @LowLockResource, @LockOwner = 'Session';
         END TRY
         BEGIN CATCH
             -- Session termination also releases the lock.

@@ -134,12 +134,16 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
         return row is null ? null : MapRow(row);
     }
 
-    public Task RemoveAsync(string userId, int leftBibId, int rightBibId) => MutateAsync(userId, transaction =>
-        db.ExecuteAsync($"""
-            {SqlDecisionBatchTracker.SetOptions}
-            DELETE FROM BibDedupe.DecisionQueue
-            WHERE UserEmail = @UserEmail AND LeftBibId = @LeftBibId AND RightBibId = @RightBibId;
-            """, new { UserEmail = userId, LeftBibId = leftBibId, RightBibId = rightBibId }, transaction));
+    public Task<bool> RemoveAsync(string userId, int leftBibId, int rightBibId, byte[] expectedVersion) =>
+        expectedVersion is not { Length: 8 } ? Task.FromResult(false) : MutateAsync(userId, async transaction =>
+            await db.QuerySingleAsync<int>($"""
+                {SqlDecisionBatchTracker.SetOptions}
+                DELETE FROM BibDedupe.DecisionQueue
+                WHERE UserEmail = @UserEmail AND LeftBibId = @LeftBibId AND RightBibId = @RightBibId
+                  AND QueueVersion = @ExpectedVersion;
+                SELECT @@ROWCOUNT;
+                """, new { UserEmail = userId, LeftBibId = leftBibId, RightBibId = rightBibId, ExpectedVersion = expectedVersion },
+                transaction) == 1);
 
     public async Task<int> CountAsync(string userId) =>
         await db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM BibDedupe.DecisionQueue WHERE UserEmail = @UserEmail", new { UserEmail = userId });
@@ -191,7 +195,8 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
             RightBibId = row.RightBibId
         },
         Action = (BibDupePairAction)row.ActionId,
-        QueueVersion = row.QueueVersion
+        QueueVersion = row.QueueVersion,
+        CatalogDetailsAvailable = row.PrimaryMarcTomId.HasValue
     };
 
     private sealed class DecisionRow

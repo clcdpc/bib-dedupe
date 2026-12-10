@@ -15,6 +15,8 @@ public class DecisionsController(
     IDecisionSubmissionService submissionService,
     IDecisionBatchHistoryService historyService) : Controller
 {
+    private const string RefreshQueue = "Refresh the Decisions page and review the queue before trying again.";
+
     public async Task<IActionResult> Index()
     {
         var email = User.GetEmail();
@@ -50,13 +52,21 @@ public class DecisionsController(
 
     [HttpPost]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> Remove(int leftBibId, int rightBibId)
+    public async Task<IActionResult> Remove(int leftBibId, int rightBibId, [FromForm] string? queueVersion)
     {
+        if (!ModelState.IsValid || !DecisionQueueSnapshot.TryParseVersion(queueVersion, out var version))
+        {
+            return QueueError(StatusCodes.Status400BadRequest, RefreshQueue);
+        }
+
         var email = User.GetEmail();
 
         try
         {
-            await store.RemoveAsync(email, leftBibId, rightBibId);
+            if (!await store.RemoveAsync(email, leftBibId, rightBibId, version))
+            {
+                return QueueError(StatusCodes.Status409Conflict, $"The queued decision changed or was removed. {RefreshQueue}");
+            }
         }
         catch (ActiveDecisionBatchExistsException)
         {
@@ -71,10 +81,20 @@ public class DecisionsController(
 
     [HttpPost]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> Submit()
+    public async Task<IActionResult> Submit([FromForm] string? queueSnapshot)
     {
+        if (!ModelState.IsValid || !DecisionQueueSnapshot.TryParse(queueSnapshot, out var snapshot))
+        {
+            return QueueError(StatusCodes.Status400BadRequest, RefreshQueue);
+        }
+
         var email = User.GetEmail();
-        var result = await submissionService.SubmitAsync(email);
+        var result = await submissionService.SubmitAsync(email, snapshot);
+
+        if (result.IsQueueChanged)
+        {
+            return QueueError(StatusCodes.Status409Conflict, result.ErrorMessage!);
+        }
 
         var isAjaxRequest = Request.IsAjaxRequest();
 
@@ -97,4 +117,7 @@ public class DecisionsController(
             ? Ok(new { startedAt = result.BatchStatus?.StartedAt })
             : RedirectToAction(nameof(Index));
     }
+
+    private IActionResult QueueError(int statusCode, string message) =>
+        Request.IsAjaxRequest() ? StatusCode(statusCode, new { error = message }) : StatusCode(statusCode, message);
 }

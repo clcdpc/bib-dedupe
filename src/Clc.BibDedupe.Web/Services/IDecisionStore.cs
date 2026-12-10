@@ -8,7 +8,7 @@ public interface IDecisionStore
     Task<bool> TryAddAsync(string userId, PairDecision decision);
     Task<PairDecision?> GetAsync(string userId, int leftBibId, int rightBibId);
     Task<IEnumerable<PairDecision>> GetAllAsync(string userId);
-    Task RemoveAsync(string userId, int leftBibId, int rightBibId);
+    Task<bool> RemoveAsync(string userId, int leftBibId, int rightBibId, byte[] expectedVersion);
     Task<bool> UpdateAsync(string userId, PairDecision decision, byte[] expectedVersion);
     Task<int> CountAsync(string userId);
 }

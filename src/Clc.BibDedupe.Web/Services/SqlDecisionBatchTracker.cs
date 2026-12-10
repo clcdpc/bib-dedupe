@@ -37,7 +37,7 @@ public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
         (await db.QuerySingleOrDefaultAsync<DecisionBatchRow>(
             $"SELECT {Fields} FROM {Table} WHERE BatchId = @BatchId", new { BatchId = batchId }))?.ToStatus();
 
-    public async Task<DecisionBatchStatus?> StartAsync(string userEmail, DateTimeOffset startedAt)
+    public async Task<DecisionBatchStatus?> StartAsync(string userEmail, DateTimeOffset startedAt, IReadOnlySet<string> expectedQueue)
     {
         var closeConnection = db.State == ConnectionState.Closed;
         if (closeConnection)
@@ -51,6 +51,15 @@ public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
             await SqlDecisionQueueLock.AcquireAsync(db, transaction, userEmail);
             await SqlDecisionQueueLock.ThrowIfActiveAsync(db, transaction, userEmail);
             var parameters = new { UserEmail = userEmail, StartedAt = startedAt.LocalDateTime };
+            var versions = await db.QueryAsync<(int LeftBibId, int RightBibId, byte[] QueueVersion)>(
+                "SELECT LeftBibId, RightBibId, QueueVersion FROM BibDedupe.DecisionQueue WHERE UserEmail = @UserEmail",
+                parameters, transaction);
+            if (!expectedQueue.SetEquals(versions.Select(row =>
+                    DecisionQueueSnapshot.Entry(row.LeftBibId, row.RightBibId, row.QueueVersion))))
+            {
+                throw new DecisionQueueChangedException();
+            }
+
             var row = await db.QuerySingleOrDefaultAsync<DecisionBatchRow>($"""
                 {SetOptions}
                 INSERT INTO {Table} (UserEmail, JobId, StartedAt)

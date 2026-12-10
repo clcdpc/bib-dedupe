@@ -1,3 +1,5 @@
+using System.Data;
+using Clc.BibDedupe.Web.Models;
 using Dapper;
 using Microsoft.Data.SqlClient;
 
@@ -10,6 +12,11 @@ internal sealed class SqlTestDatabase(string databaseName, string adminConnectio
     public string ConnectionString { get; } = connectionString;
 
     public SqlConnection CreateConnection() => new(ConnectionString);
+
+    public static async Task<IReadOnlySet<string>> ReadQueueSnapshotAsync(IDbConnection db, string userEmail) =>
+        (await db.QueryAsync<(int Left, int Right, byte[] Version)>(
+            "SELECT LeftBibId, RightBibId, QueueVersion FROM BibDedupe.DecisionQueue WHERE UserEmail = @userEmail",
+            new { userEmail })).Select(row => DecisionQueueSnapshot.Entry(row.Left, row.Right, row.Version)).ToHashSet();
 
     public static async Task WaitForBlockAsync(SqlConnection observer, int blocked, int blocker, string resourceType = "APPLICATION")
     {

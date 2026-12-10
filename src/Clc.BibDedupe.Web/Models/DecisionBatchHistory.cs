@@ -30,7 +30,9 @@ public record DecisionBatchHistory
     public int FailureCount { get; private init; }
     public bool HasResults => TotalResults > 0;
     public bool HasFailures => FailureCount > 0;
-    public bool HasFailed => FailedAt.HasValue || !string.IsNullOrWhiteSpace(FailureMessage);
+    public bool HasFailed => FailedAt.HasValue;
+    public bool HasDiagnostic => !string.IsNullOrWhiteSpace(FailureMessage);
+    public bool AwaitingRecovery => !HasFailed && !CompletedAt.HasValue && HasDiagnostic;
 }
 
 public record DecisionBatchResult

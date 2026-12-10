@@ -6,7 +6,7 @@ public interface IDecisionBatchTracker
 {
     Task<DecisionBatchStatus?> GetCurrentAsync(string userEmail);
     Task<DecisionBatchStatus?> GetByBatchIdAsync(int batchId);
-    Task<DecisionBatchStatus?> StartAsync(string userEmail, DateTimeOffset startedAt);
+    Task<DecisionBatchStatus?> StartAsync(string userEmail, DateTimeOffset startedAt, IReadOnlySet<string> expectedQueue);
     Task<bool> TryBeginDispatchAsync(int batchId, DateTimeOffset dispatchStartedAt);
     Task<DecisionBatchStatus> SetJobIdAsync(int batchId, string jobId);
     Task<bool> CancelUnclaimedAsync(int batchId, string failureMessage);

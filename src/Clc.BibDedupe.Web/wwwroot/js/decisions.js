@@ -13,12 +13,31 @@ document.addEventListener('DOMContentLoaded', () => {
     keepRight: document.getElementById('modal-keep-right'),
     notDuplicate: document.getElementById('modal-not-duplicate'),
     skip: document.getElementById('modal-skip'),
+    unavailable: document.getElementById('modal-unavailable'),
   };
   const errorAlert = document.querySelector('[data-submit-error]');
+  const confirmError = document.querySelector('[data-confirm-error]');
   const tableBody = document.querySelector('#decision-table tbody');
   const modalElement = document.getElementById('submitModal');
   const confirmButton = document.getElementById('confirm-submit');
   const submitForm = document.getElementById('submit-form');
+  const removeForms = document.querySelectorAll('.remove-form');
+  let pending = false;
+  let confirmedQueue = null;
+
+  const getRows = () => Array.from(tableBody?.rows ?? []);
+
+  const updateControls = () => {
+    if (submitButton) {
+      submitButton.disabled = pending || confirmedQueue !== null || !tableBody?.rows.length;
+    }
+    if (confirmButton) {
+      confirmButton.disabled = pending;
+    }
+    removeForms.forEach((form) => {
+      form.querySelector('button[type="submit"]').disabled = pending || confirmedQueue !== null;
+    });
+  };
 
   const updateSummaryDisplay = (summary) => {
     if (!summaryElements.total) {
@@ -38,28 +57,30 @@ document.addEventListener('DOMContentLoaded', () => {
     modalElements.keepRight.textContent = summary.keepRight;
     modalElements.notDuplicate.textContent = summary.notDuplicate;
     modalElements.skip.textContent = summary.skip;
+    modalElements.unavailable.textContent = `${summary.unavailable} with unavailable catalog details`;
+    modalElements.unavailable.classList.toggle('d-none', summary.unavailable === 0);
   };
 
-  const calculateSummary = () => {
+  const calculateSummary = (rows) => {
     const summary = {
       total: 0,
       keepLeft: 0,
       keepRight: 0,
       notDuplicate: 0,
       skip: 0,
+      unavailable: 0,
     };
 
-    if (!tableBody) {
-      return summary;
-    }
-
-    tableBody.querySelectorAll('tr').forEach((row) => {
+    rows.forEach((row) => {
       const action = Number(row.getAttribute('data-action'));
       if (!Number.isFinite(action)) {
         return;
       }
 
       summary.total += 1;
+      if (row.dataset.unavailable === 'true') {
+        summary.unavailable += 1;
+      }
 
       switch (action) {
         case 1:
@@ -82,49 +103,44 @@ document.addEventListener('DOMContentLoaded', () => {
     return summary;
   };
 
-  const updateSubmitButtonState = (summary) => {
-    if (!submitButton) {
+  const setError = (alert, message = '') => {
+    if (!alert) {
       return;
     }
 
-    submitButton.disabled = summary.total === 0;
-  };
-
-  const showError = (message) => {
-    if (!errorAlert) {
-      return;
-    }
-
-    errorAlert.textContent = message;
-    errorAlert.classList.remove('d-none');
-  };
-
-  const clearError = () => {
-    if (!errorAlert) {
-      return;
-    }
-
-    errorAlert.textContent = '';
-    errorAlert.classList.add('d-none');
+    alert.textContent = message;
+    alert.classList.toggle('d-none', !message);
   };
 
   if (submitButton && modalElement) {
     const modal = new bootstrap.Modal(modalElement);
 
     submitButton.addEventListener('click', () => {
-      const summary = calculateSummary();
-      updateModalSummary(summary);
-      clearError();
+      if (pending || confirmedQueue !== null) {
+        return;
+      }
+      const rows = getRows();
+      confirmedQueue = JSON.stringify(rows.map((row) => row.dataset.queueEntry));
+      updateModalSummary(calculateSummary(rows));
+      setError(errorAlert);
+      setError(confirmError);
+      updateControls();
       modal.show();
     });
 
+    modalElement.addEventListener('hidden.bs.modal', () => {
+      confirmedQueue = null;
+      updateControls();
+    });
+
     confirmButton?.addEventListener('click', async () => {
-      if (!submitForm) {
+      if (!submitForm || pending || confirmedQueue === null) {
         return;
       }
 
-      clearError();
-      confirmButton.disabled = true;
+      setError(confirmError);
+      pending = true;
+      updateControls();
 
       const token = submitForm.querySelector('input[name="__RequestVerificationToken"]').value;
 
@@ -135,13 +151,13 @@ document.addEventListener('DOMContentLoaded', () => {
             RequestVerificationToken: token,
             'X-Requested-With': 'XMLHttpRequest',
           },
+          body: new URLSearchParams({ queueSnapshot: confirmedQueue }),
         });
 
         if (!response.ok) {
           const data = await response.json().catch(() => ({}));
           const message = data.error || 'Unable to submit decisions at this time.';
-          showError(message);
-          confirmButton.disabled = false;
+          setError(confirmedQueue === null ? errorAlert : confirmError, message);
           return;
         }
 
@@ -149,34 +165,38 @@ document.addEventListener('DOMContentLoaded', () => {
         window.location.reload();
       } catch (err) {
         console.error(err);
-        showError('An unexpected error occurred.');
-        confirmButton.disabled = false;
+        setError(confirmedQueue === null ? errorAlert : confirmError, 'An unexpected error occurred.');
+      } finally {
+        pending = false;
+        updateControls();
       }
     });
   }
 
-  document.querySelectorAll('.remove-form').forEach((form) => {
+  removeForms.forEach((form) => {
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
-      const token = form.querySelector('input[name="__RequestVerificationToken"]').value;
-      const left = form.querySelector('input[name="leftBibId"]').value;
-      const right = form.querySelector('input[name="rightBibId"]').value;
+      if (pending || confirmedQueue !== null) {
+        return;
+      }
+      setError(errorAlert);
+      const body = new URLSearchParams(new FormData(form));
+      pending = true;
+      updateControls();
 
       try {
         const response = await fetch(form.action, {
           method: 'POST',
           headers: {
-            RequestVerificationToken: token,
             'X-Requested-With': 'XMLHttpRequest',
-            'Content-Type': 'application/x-www-form-urlencoded',
           },
-          body: new URLSearchParams({ leftBibId: left, rightBibId: right }),
+          body,
         });
 
         if (!response.ok) {
           const data = await response.json().catch(() => ({}));
           const message = data.error || 'Unable to remove this decision while processing is in progress.';
-          showError(message);
+          setError(errorAlert, message);
           return;
         }
 
@@ -187,12 +207,13 @@ document.addEventListener('DOMContentLoaded', () => {
           badge.textContent = Math.max(parseInt(badge.textContent || '0', 10) - 1, 0).toString();
         }
 
-        const summary = calculateSummary();
-        updateSummaryDisplay(summary);
-        updateSubmitButtonState(summary);
+        updateSummaryDisplay(calculateSummary(getRows()));
       } catch (err) {
         console.error(err);
-        showError('Unable to remove this decision.');
+        setError(errorAlert, 'Unable to remove this decision.');
+      } finally {
+        pending = false;
+        updateControls();
       }
     });
   });

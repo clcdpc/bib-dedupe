@@ -160,7 +160,7 @@ public class SqlDecisionStoreTests
     {
         await _store.AddAsync(UserEmail, CreateDecision(10, 20, BibDupePairAction.KeepLeft));
         var tracker = new SqlDecisionBatchTracker(_connection);
-        var batch = await tracker.StartAsync(UserEmail, DateTimeOffset.Now);
+        var batch = await tracker.StartAsync(UserEmail, DateTimeOffset.Now, await SqlTestDatabase.ReadQueueSnapshotAsync(_connection, UserEmail));
         Assert.IsNotNull(batch);
 
         await FluentActions.Awaiting(() => _store.AddAsync(UserEmail, CreateDecision(30, 40, BibDupePairAction.Skip)))
@@ -171,13 +171,13 @@ public class SqlDecisionStoreTests
         await FluentActions.Awaiting(() => _store.UpdateAsync(UserEmail.ToUpperInvariant(),
                 CreateDecision(10, 20, BibDupePairAction.KeepRight), reviewerVersion))
             .Should().ThrowAsync<ActiveDecisionBatchExistsException>();
-        await FluentActions.Awaiting(() => _store.RemoveAsync(UserEmail, 10, 20))
+        await FluentActions.Awaiting(() => _store.RemoveAsync(UserEmail, 10, 20, reviewerVersion))
             .Should().ThrowAsync<ActiveDecisionBatchExistsException>();
 
         await _store.AddAsync(OtherEmail, CreateDecision(10, 20, BibDupePairAction.Skip));
         await _store.UpdateAsync(OtherEmail, CreateDecision(10, 20, BibDupePairAction.KeepRight),
             await ReadVersionAsync(OtherEmail, 10, 20));
-        await _store.RemoveAsync(OtherEmail, 10, 20);
+        (await _store.RemoveAsync(OtherEmail, 10, 20, await ReadVersionAsync(OtherEmail, 10, 20))).Should().BeTrue();
         (await ReadQueueAsync()).Should().Equal(new QueueEntry(UserEmail, 10, 20, (int)BibDupePairAction.KeepLeft));
     }
 
@@ -205,6 +205,7 @@ public class SqlDecisionStoreTests
         int gateSession = await _connection.QuerySingleAsync<int>("SELECT @@SPID");
         int editorSession = await editor.QuerySingleAsync<int>("SELECT @@SPID");
         int submitterSession = await submitter.QuerySingleAsync<int>("SELECT @@SPID");
+        var snapshot = await SqlTestDatabase.ReadQueueSnapshotAsync(observer, UserEmail);
 
         await using var gate = await _connection.BeginTransactionAsync();
         (await _connection.QuerySingleAsync<int>("""
@@ -219,21 +220,27 @@ public class SqlDecisionStoreTests
         try
         {
             await SqlTestDatabase.WaitForBlockAsync(observer, editorSession, gateSession);
-            reservation = new SqlDecisionBatchTracker(submitter).StartAsync(UserEmail.ToUpperInvariant(), DateTimeOffset.Now);
+            reservation = new SqlDecisionBatchTracker(submitter).StartAsync(UserEmail.ToUpperInvariant(), DateTimeOffset.Now, snapshot);
             await SqlTestDatabase.WaitForBlockAsync(observer, submitterSession, editorSession);
 
             await new SqlDecisionStore(observer).AddAsync(OtherEmail, CreateDecision(30, 40, BibDupePairAction.Skip))
                 .WaitAsync(TimeSpan.FromSeconds(5));
-            (await new SqlDecisionBatchTracker(observer).StartAsync(OtherEmail, DateTimeOffset.Now)
+            var otherSnapshot = await SqlTestDatabase.ReadQueueSnapshotAsync(observer, OtherEmail);
+            (await new SqlDecisionBatchTracker(observer).StartAsync(OtherEmail, DateTimeOffset.Now, otherSnapshot)
                 .WaitAsync(TimeSpan.FromSeconds(5))).Should().NotBeNull();
         }
         finally
         {
             await gate.RollbackAsync();
-            await Task.WhenAll(edit, (Task?)reservation ?? Task.CompletedTask).WaitAsync(TimeSpan.FromSeconds(10));
+            await edit.WaitAsync(TimeSpan.FromSeconds(10));
+            if (reservation is not null)
+            {
+                await FluentActions.Awaiting(() => reservation.WaitAsync(TimeSpan.FromSeconds(10)))
+                    .Should().ThrowAsync<InvalidOperationException>().WithMessage("The decision queue changed.");
+            }
         }
 
-        (await reservation!).Should().NotBeNull();
+        (await new SqlDecisionBatchTracker(observer).GetCurrentAsync(UserEmail)).Should().BeNull();
         (await ReadQueueAsync()).Should().BeEquivalentTo(new[]
         {
             new QueueEntry(UserEmail, 10, 20, (int)BibDupePairAction.KeepLeft),
@@ -255,6 +262,8 @@ public class SqlDecisionStoreTests
         int gateSession = await _connection.QuerySingleAsync<int>("SELECT @@SPID");
         int editorSession = await editor.QuerySingleAsync<int>("SELECT @@SPID");
         int submitterSession = await submitter.QuerySingleAsync<int>("SELECT @@SPID");
+        var snapshot = await SqlTestDatabase.ReadQueueSnapshotAsync(observer, UserEmail);
+        var version = await ReadVersionAsync(UserEmail, 10, 20);
 
         // Pause reservation inside its queue check, after it has acquired the reviewer lock.
         await using var gate = await _connection.BeginTransactionAsync();
@@ -262,12 +271,12 @@ public class SqlDecisionStoreTests
             UPDATE BibDedupe.DecisionQueue WITH (ROWLOCK) SET ActionId = ActionId
             WHERE UserEmail = @UserEmail AND LeftBibId = 10 AND RightBibId = 20;
             """, new { UserEmail }, gate);
-        var reservation = new SqlDecisionBatchTracker(submitter).StartAsync(UserEmail, DateTimeOffset.Now);
+        var reservation = new SqlDecisionBatchTracker(submitter).StartAsync(UserEmail, DateTimeOffset.Now, snapshot);
         Task? edit = null;
         try
         {
             await SqlTestDatabase.WaitForBlockAsync(observer, submitterSession, gateSession, "KEY");
-            edit = new SqlDecisionStore(editor).RemoveAsync(UserEmail, 10, 20);
+            edit = new SqlDecisionStore(editor).RemoveAsync(UserEmail, 10, 20, version);
             await SqlTestDatabase.WaitForBlockAsync(observer, editorSession, submitterSession);
         }
         finally

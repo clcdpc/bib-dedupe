@@ -68,9 +68,7 @@ public class ReviewController(
         {
             if (reReview)
             {
-                var version = new byte[16];
-                if (queueVersion is null || !Convert.TryFromBase64String(queueVersion, version, out var length)
-                    || length is not (8 or 16))
+                if (!DecisionQueueSnapshot.TryParseVersion(queueVersion, out var version))
                 {
                     return BadRequest(new { error = "Refresh the review page and try again." });
                 }
@@ -80,7 +78,7 @@ public class ReviewController(
                     Pair = new BibDupePair { LeftBibId = leftBibId, RightBibId = rightBibId },
                     Action = parsed
                 };
-                if (!await decisionStore.UpdateAsync(userEmail, decision, version[..length]))
+                if (!await decisionStore.UpdateAsync(userEmail, decision, version))
                 {
                     return Conflict(new { error = "The queued decision changed or was removed. Refresh the review page and try again." });
                 }

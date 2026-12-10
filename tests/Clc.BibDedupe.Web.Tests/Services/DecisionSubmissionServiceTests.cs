@@ -13,6 +13,7 @@ public class DecisionSubmissionServiceTests
 {
     private const string UserEmail = "reviewer@example.com";
     private const string JobId = "job-42";
+    private static readonly IReadOnlySet<string> Snapshot = new HashSet<string>();
     private static readonly DecisionBatchStatus Reserved = new()
     {
         BatchId = 42, JobId = string.Empty, StartedAt = DateTimeOffset.Now
@@ -40,7 +41,7 @@ public class DecisionSubmissionServiceTests
     {
         _tracker.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync(Reserved);
 
-        var result = await Service.SubmitAsync(UserEmail);
+        var result = await Service.SubmitAsync(UserEmail, Snapshot);
 
         Assert.IsFalse(result.Success);
         Assert.AreSame(Reserved, result.BatchStatus);
@@ -55,7 +56,7 @@ public class DecisionSubmissionServiceTests
         _tracker.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync((DecisionBatchStatus?)null);
         _executor.Setup(e => e.CanProcessAsync()).ReturnsAsync(false);
 
-        AssertUnavailable(await Service.SubmitAsync(UserEmail));
+        AssertUnavailable(await Service.SubmitAsync(UserEmail, Snapshot));
 
         _tracker.Verify(t => t.GetCurrentAsync(UserEmail), Times.Once);
         _executor.Verify(e => e.CanProcessAsync(), Times.Once);
@@ -68,14 +69,14 @@ public class DecisionSubmissionServiceTests
     {
         SetupReservation(null);
 
-        var result = await Service.SubmitAsync(UserEmail);
+        var result = await Service.SubmitAsync(UserEmail, Snapshot);
 
         Assert.IsFalse(result.Success);
         Assert.IsNull(result.BatchStatus);
         Assert.AreEqual(DecisionSubmissionResult.NoDecisions().ErrorMessage, result.ErrorMessage);
         _tracker.Verify(t => t.GetCurrentAsync(UserEmail), Times.Once);
         _executor.Verify(e => e.CanProcessAsync(), Times.Once);
-        _tracker.Verify(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
+        _tracker.Verify(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>(), Snapshot), Times.Once);
         VerifyNoOtherCalls();
     }
 
@@ -85,7 +86,7 @@ public class DecisionSubmissionServiceTests
         var order = new MockSequence();
         _tracker.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync((DecisionBatchStatus?)null);
         _executor.Setup(e => e.CanProcessAsync()).ReturnsAsync(true);
-        _tracker.InSequence(order).Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>()))
+        _tracker.InSequence(order).Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>(), Snapshot))
             .ReturnsAsync(Reserved);
         _tracker.InSequence(order).Setup(t => t.TryBeginDispatchAsync(Reserved.BatchId, It.IsAny<DateTimeOffset>()))
             .ReturnsAsync(true);
@@ -94,7 +95,7 @@ public class DecisionSubmissionServiceTests
         var attached = Reserved with { JobId = JobId };
         _tracker.InSequence(order).Setup(t => t.SetJobIdAsync(Reserved.BatchId, JobId)).ReturnsAsync(attached);
 
-        var result = await Service.SubmitAsync(UserEmail);
+        var result = await Service.SubmitAsync(UserEmail, Snapshot);
 
         Assert.IsTrue(result.Success);
         Assert.AreSame(attached, result.BatchStatus);
@@ -109,10 +110,10 @@ public class DecisionSubmissionServiceTests
         _tracker.SetupSequence(t => t.GetCurrentAsync(UserEmail))
             .ReturnsAsync((DecisionBatchStatus?)null).ReturnsAsync(activeRowFound ? Reserved : null);
         _executor.Setup(e => e.CanProcessAsync()).ReturnsAsync(true);
-        _tracker.Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>()))
+        _tracker.Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>(), Snapshot))
             .ThrowsAsync(new ActiveDecisionBatchExistsException(UserEmail));
 
-        var result = await Service.SubmitAsync(UserEmail);
+        var result = await Service.SubmitAsync(UserEmail, Snapshot);
 
         if (activeRowFound)
         {
@@ -134,7 +135,7 @@ public class DecisionSubmissionServiceTests
         _jobs.Setup(j => j.Create(It.IsAny<Job>(), It.IsAny<EnqueuedState>())).Returns((string)null!);
         _tracker.Setup(t => t.CancelUnclaimedAsync(Reserved.BatchId, It.IsAny<string>())).ReturnsAsync(true);
 
-        AssertUnavailable(await Service.SubmitAsync(UserEmail));
+        AssertUnavailable(await Service.SubmitAsync(UserEmail, Snapshot));
 
         _tracker.Verify(t => t.CancelUnclaimedAsync(Reserved.BatchId, It.IsAny<string>()), Times.Once);
         _tracker.Verify(t => t.SetJobIdAsync(It.IsAny<int>(), It.IsAny<string>()), Times.Never);
@@ -150,7 +151,7 @@ public class DecisionSubmissionServiceTests
         _jobs.Setup(j => j.Create(It.IsAny<Job>(), It.IsAny<EnqueuedState>())).Throws(error);
         _tracker.Setup(t => t.GetByBatchIdAsync(Reserved.BatchId)).ReturnsAsync(Reserved);
 
-        AssertUnavailable(await Service.SubmitAsync(UserEmail));
+        AssertUnavailable(await Service.SubmitAsync(UserEmail, Snapshot));
 
         _tracker.Verify(t => t.CancelUnclaimedAsync(It.IsAny<int>(), It.IsAny<string>()), Times.Never);
         VerifyLog(LogLevel.Error, "Could not confirm dispatch");
@@ -165,7 +166,7 @@ public class DecisionSubmissionServiceTests
             .Throws(new InvalidOperationException("Acknowledgement lost"));
         _tracker.Setup(t => t.GetByBatchIdAsync(Reserved.BatchId)).ReturnsAsync(finished);
 
-        var result = await Service.SubmitAsync(UserEmail);
+        var result = await Service.SubmitAsync(UserEmail, Snapshot);
 
         Assert.IsTrue(result.Success);
         Assert.AreSame(finished, result.BatchStatus);
@@ -179,7 +180,7 @@ public class DecisionSubmissionServiceTests
         _tracker.SetupSequence(t => t.SetJobIdAsync(Reserved.BatchId, JobId))
             .ThrowsAsync(new InvalidOperationException()).ReturnsAsync(finished);
 
-        var result = await Service.SubmitAsync(UserEmail);
+        var result = await Service.SubmitAsync(UserEmail, Snapshot);
 
         Assert.IsTrue(result.Success);
         Assert.AreSame(finished, result.BatchStatus);
@@ -206,7 +207,7 @@ public class DecisionSubmissionServiceTests
             read.ReturnsAsync(Reserved with { JobId = persistedId });
         }
 
-        var result = await Service.SubmitAsync(UserEmail);
+        var result = await Service.SubmitAsync(UserEmail, Snapshot);
 
         Assert.AreEqual(success, result.Success);
         if (success)
@@ -231,7 +232,7 @@ public class DecisionSubmissionServiceTests
             .ThrowsAsync(new InvalidOperationException());
         _tracker.Setup(t => t.GetByBatchIdAsync(Reserved.BatchId)).ThrowsAsync(new InvalidOperationException());
 
-        AssertUnavailable(await Service.SubmitAsync(UserEmail));
+        AssertUnavailable(await Service.SubmitAsync(UserEmail, Snapshot));
 
         _jobs.VerifyNoOtherCalls();
         _tracker.Verify(t => t.CancelUnclaimedAsync(It.IsAny<int>(), It.IsAny<string>()), Times.Never);
@@ -241,7 +242,7 @@ public class DecisionSubmissionServiceTests
     {
         _tracker.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync((DecisionBatchStatus?)null);
         _executor.Setup(e => e.CanProcessAsync()).ReturnsAsync(true);
-        _tracker.Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>())).ReturnsAsync(status);
+        _tracker.Setup(t => t.StartAsync(UserEmail, It.IsAny<DateTimeOffset>(), Snapshot)).ReturnsAsync(status);
     }
 
     private void SetupDispatch()

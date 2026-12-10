@@ -14,7 +14,7 @@ public class DecisionSubmissionService(
 {
     public Task<DecisionBatchStatus?> GetCurrentBatchAsync(string userEmail) => tracker.GetCurrentAsync(userEmail);
 
-    public async Task<DecisionSubmissionResult> SubmitAsync(string userEmail)
+    public async Task<DecisionSubmissionResult> SubmitAsync(string userEmail, IReadOnlySet<string> expectedQueue)
     {
         DecisionBatchStatus? reservation;
         try
@@ -31,7 +31,11 @@ public class DecisionSubmissionService(
                 return DecisionSubmissionResult.ProcessingUnavailable();
             }
 
-            reservation = await tracker.StartAsync(userEmail, DateTimeOffset.Now);
+            reservation = await tracker.StartAsync(userEmail, DateTimeOffset.Now, expectedQueue);
+        }
+        catch (DecisionQueueChangedException)
+        {
+            return DecisionSubmissionResult.QueueChanged();
         }
         catch (ActiveDecisionBatchExistsException)
         {

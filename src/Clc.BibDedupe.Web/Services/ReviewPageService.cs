@@ -69,7 +69,9 @@ public class ReviewPageService(
         var existingDecision = await decisionStore.GetAsync(userEmail, leftBibId.Value, rightBibId.Value);
         if (existingDecision is not null)
         {
-            return new ReviewPair(leftBibId.Value, rightBibId.Value, existingDecision.Pair.Clone(), existingDecision);
+            return existingDecision.CatalogDetailsAvailable
+                ? new ReviewPair(leftBibId.Value, rightBibId.Value, existingDecision.Pair.Clone(), existingDecision)
+                : null;
         }
 
         var pair = nextPair ?? await repository.GetByBibIdsAsync(leftBibId.Value, rightBibId.Value, userEmail);

@@ -65,12 +65,18 @@ public class SessionDecisionStore(IHttpContextAccessor accessor) : IDecisionStor
     public Task<IEnumerable<PairDecision>> GetAllAsync(string userId) =>
         Task.FromResult<IEnumerable<PairDecision>>(Load());
 
-    public Task RemoveAsync(string userId, int leftBibId, int rightBibId)
+    public Task<bool> RemoveAsync(string userId, int leftBibId, int rightBibId, byte[] expectedVersion)
     {
         var items = Load();
-        items.RemoveAll(d => d.Pair.LeftBibId == leftBibId && d.Pair.RightBibId == rightBibId);
+        var removed = items.RemoveAll(d => d.Pair.LeftBibId == leftBibId && d.Pair.RightBibId == rightBibId
+            && d.QueueVersion!.SequenceEqual(expectedVersion));
+        if (removed == 0)
+        {
+            return Task.FromResult(false);
+        }
+
         Save(items);
-        return Task.CompletedTask;
+        return Task.FromResult(true);
     }
 
     public Task<int> CountAsync(string userId) => Task.FromResult(Load().Count);

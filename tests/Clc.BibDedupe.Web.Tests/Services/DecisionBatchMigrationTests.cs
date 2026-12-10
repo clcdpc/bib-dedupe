@@ -33,7 +33,7 @@ public class DecisionBatchMigrationTests
         var version = await db.ExecuteScalarAsync<byte[]>("SELECT QueueVersion FROM BibDedupe.DecisionQueue");
         Assert.IsTrue(await store.UpdateAsync(Reviewer, new PairDecision { Pair = pair, Action = BibDupePairAction.NotDuplicate }, version!));
         var tracker = new SqlDecisionBatchTracker(db);
-        var started = await tracker.StartAsync(Reviewer, DateTimeOffset.Now);
+        var started = await tracker.StartAsync(Reviewer, DateTimeOffset.Now, await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer));
         Assert.IsNotNull(started);
         Assert.IsTrue(await tracker.TryBeginDispatchAsync(started.BatchId, DateTimeOffset.Now));
         Assert.AreEqual("job-1", (await tracker.SetJobIdAsync(started.BatchId, "job-1")).JobId);
@@ -47,7 +47,8 @@ public class DecisionBatchMigrationTests
         StringAssert.Contains(duplicate.Message, "UX_DecisionBatches_ActivePerUser");
         await db.ExecuteAsync("SET QUOTED_IDENTIFIER OFF;");
         Assert.IsTrue(await tracker.CancelUnclaimedAsync(started.BatchId, "Synthetic cancellation"));
-        await store.RemoveAsync(Reviewer, 100, 200);
+        var currentVersion = await db.ExecuteScalarAsync<byte[]>("SELECT QueueVersion FROM BibDedupe.DecisionQueue");
+        Assert.IsTrue(await store.RemoveAsync(Reviewer, 100, 200, currentVersion!));
         Assert.AreEqual(0, await store.CountAsync(Reviewer));
     }
 
