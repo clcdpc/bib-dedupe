@@ -1,17 +1,5 @@
-using AngleSharp.Html.Parser;
 using Clc.BibDedupe.Web.Models;
-using Clc.BibDedupe.Web.Services;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.Mvc.Abstractions;
-using Microsoft.AspNetCore.Mvc.ModelBinding;
-using Microsoft.AspNetCore.Mvc.Razor;
-using Microsoft.AspNetCore.Mvc.Rendering;
-using Microsoft.AspNetCore.Mvc.ViewFeatures;
-using Microsoft.AspNetCore.Routing;
-using Microsoft.Extensions.DependencyInjection;
-using Moq;
+using Clc.BibDedupe.Web.Tests.TestUtilities;
 
 namespace Clc.BibDedupe.Web.Tests.Views;
 
@@ -40,27 +28,7 @@ public class DecisionBatchHistoryViewTests
             recovering with { BatchId = 6, FailedAt = now }
         };
 
-        var builder = WebApplication.CreateBuilder();
-        builder.Services.AddControllersWithViews().AddApplicationPart(typeof(DecisionBatchHistoryViewModel).Assembly);
-        builder.Services.AddSingleton(Mock.Of<IBibliographicLinkBuilder>());
-        await using var app = builder.Build();
-        using var scope = app.Services.CreateScope();
-        var services = scope.ServiceProvider;
-        var context = new ActionContext(
-            new DefaultHttpContext { RequestServices = services }, new RouteData(), new ActionDescriptor());
-        var view = services.GetRequiredService<IRazorViewEngine>()
-            .GetView(null, "/Views/Decisions/Batches.cshtml", isMainPage: false);
-        Assert.IsTrue(view.Success);
-        var viewData = new ViewDataDictionary<DecisionBatchHistoryViewModel>(
-            services.GetRequiredService<IModelMetadataProvider>(), new ModelStateDictionary())
-        {
-            Model = new DecisionBatchHistoryViewModel { Batches = batches }
-        };
-        var tempData = services.GetRequiredService<ITempDataDictionaryFactory>().GetTempData(context.HttpContext);
-        using var output = new StringWriter();
-        await view.View.RenderAsync(new ViewContext(context, view.View, viewData, tempData, output, new HtmlHelperOptions()));
-
-        var page = new HtmlParser().ParseDocument(output.ToString());
+        var page = await DecisionViewRenderer.RenderAsync("Batches", new DecisionBatchHistoryViewModel { Batches = batches });
         var cards = page.QuerySelectorAll("section.card");
         CollectionAssert.AreEqual(new[] { "In progress", "Awaiting recovery", "Completed", "Completed", "Failed", "Failed" },
             cards.Select(card => card.QuerySelector(".card-header .badge")!.TextContent).ToArray());

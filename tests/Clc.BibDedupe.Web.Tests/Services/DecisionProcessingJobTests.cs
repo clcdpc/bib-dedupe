@@ -233,8 +233,9 @@ public class DecisionProcessingJobTests
         var logger = new TestLogger<DecisionProcessingJob>();
 
         var exception = new InvalidOperationException("Tracker completion failed");
+        var sequence = new MockSequence();
         executorMock.Setup(e => e.ExecuteAsync(BatchId, UserEmail, default)).ReturnsAsync(MixedSummary);
-        var persistence = trackerMock.Setup(t => t.CompleteAsync(BatchId, It.IsAny<DateTimeOffset>()));
+        var persistence = trackerMock.InSequence(sequence).Setup(t => t.CompleteAsync(BatchId, It.IsAny<DateTimeOffset>()));
         if (persistenceThrows)
         {
             persistence.ThrowsAsync(exception);
@@ -243,6 +244,8 @@ public class DecisionProcessingJobTests
         {
             persistence.ReturnsAsync(false);
         }
+        trackerMock.InSequence(sequence).Setup(t => t.TryRecordRecoveryDiagnosticAsync(BatchId, It.IsAny<string>()))
+            .ReturnsAsync(true);
 
         var job = new DecisionProcessingJob(executorMock.Object, trackerMock.Object, notificationMock.Object, logger);
         var thrown = await FluentActions.Awaiting(() => job.ExecuteAsync(BatchId, UserEmail))
@@ -260,6 +263,9 @@ public class DecisionProcessingJobTests
         executorMock.Verify(e => e.ExecuteAsync(BatchId, UserEmail, default), Times.Once);
         trackerMock.Verify(t => t.CompleteAsync(BatchId, It.IsAny<DateTimeOffset>()), Times.Once);
         trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
+        trackerMock.Verify(t => t.TryRecordRecoveryDiagnosticAsync(BatchId,
+            It.Is<string>(message => message.Contains("requires reconciliation") && message.Contains("Processing finished") &&
+                message.Contains(thrown.Which.Message))), Times.Once);
         trackerMock.VerifyNoOtherCalls();
         notificationMock.VerifyNoOtherCalls();
         logger.Entries.Should().ContainSingle(e => e.Level == LogLevel.Error)
@@ -333,9 +339,11 @@ public class DecisionProcessingJobTests
     }
 
     [DataTestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task ExecuteAsync_When_Failure_Is_Unconfirmed_Rethrows_The_Processing_Error(bool persistenceThrows)
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task ExecuteAsync_When_Failure_Is_Unconfirmed_Attempts_Recovery_And_Rethrows(
+        bool persistenceThrows, bool diagnosticThrows)
     {
         var executorMock = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
         var trackerMock = CreateTrackerMock();
@@ -343,8 +351,11 @@ public class DecisionProcessingJobTests
         var logger = new TestLogger<DecisionProcessingJob>();
 
         var original = new InvalidOperationException("Processing failed");
+        var diagnosticError = new InvalidOperationException("Recovery diagnostic write failed");
+        var sequence = new MockSequence();
         executorMock.Setup(e => e.ExecuteAsync(BatchId, UserEmail, default)).ThrowsAsync(original);
-        var persistence = trackerMock.Setup(t => t.FailAsync(BatchId, It.IsAny<DateTimeOffset>(), It.IsAny<string>()));
+        var persistence = trackerMock.InSequence(sequence)
+            .Setup(t => t.FailAsync(BatchId, It.IsAny<DateTimeOffset>(), It.IsAny<string>()));
         if (persistenceThrows)
         {
             persistence.ThrowsAsync(new InvalidOperationException("Tracking failed"));
@@ -352,6 +363,15 @@ public class DecisionProcessingJobTests
         else
         {
             persistence.ReturnsAsync(false);
+        }
+        var recovery = trackerMock.InSequence(sequence).Setup(t => t.TryRecordRecoveryDiagnosticAsync(BatchId, It.IsAny<string>()));
+        if (diagnosticThrows)
+        {
+            recovery.ThrowsAsync(diagnosticError);
+        }
+        else
+        {
+            recovery.ReturnsAsync(true);
         }
 
         var job = new DecisionProcessingJob(executorMock.Object, trackerMock.Object, notificationMock.Object, logger);
@@ -362,6 +382,8 @@ public class DecisionProcessingJobTests
         trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
         trackerMock.Verify(t => t.FailAsync(BatchId, It.IsAny<DateTimeOffset>(),
             It.Is<string>(message => message.Contains(original.Message))), Times.Once);
+        trackerMock.Verify(t => t.TryRecordRecoveryDiagnosticAsync(BatchId,
+            It.Is<string>(message => message.Contains("requires reconciliation") && message.Contains(original.Message))), Times.Once);
         trackerMock.VerifyNoOtherCalls();
         notificationMock.VerifyNoOtherCalls();
         logger.Entries.Should().Contain(e => e.Level == LogLevel.Error &&
@@ -369,6 +391,9 @@ public class DecisionProcessingJobTests
         logger.Entries.Should().Contain(e =>
             e.Level == (persistenceThrows ? LogLevel.Error : LogLevel.Warning) &&
             e.Message.Contains(persistenceThrows ? "Failed to record processing failure" : "Failure status could not be confirmed"));
+        logger.Entries.Count(e => e.Level == LogLevel.Error &&
+            e.Message.Contains($"Failed to record a recovery diagnostic for decision batch {BatchId}"))
+            .Should().Be(diagnosticThrows ? 1 : 0);
     }
 
     [TestMethod]

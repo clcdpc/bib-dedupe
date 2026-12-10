@@ -15,4 +15,6 @@ public record DecisionBatchStatus
     public bool IsCompleted => CompletedAt.HasValue;
     public bool IsFailed => FailedAt.HasValue;
     public bool IsTerminal => IsCompleted || IsFailed;
+
+    internal static string LimitFailureMessage(string message) => message[..Math.Min(message.Length, 1024)];
 }

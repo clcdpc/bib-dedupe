@@ -142,7 +142,9 @@ Before work begins on an eligible pair, the worker saves its IDs in `ProcessingP
 
 Review candidates and worker eligibility use the same Polaris Final status (`RecordStatusID = 1`) as `sql/populate_pairs.sql`. Missing records and retained Deleted records stay visible in the Decisions queue with their IDs and actions. Staff can remove those decisions, and they count in the submission confirmation. The worker records an item failure before catalog work if either record is unavailable.
 
-Batch History shows **Awaiting recovery** when an active batch has a recovery diagnostic. The batch continues to block submissions for its reviewer. Open the batch details for the full diagnostic. Batch History records a terminal failure only when `FailedAt` is set.
+Decisions and Batch History show **Awaiting recovery** when an active batch has a recovery diagnostic. The batch continues to block submissions for its reviewer. Open the batch details for the full diagnostic. Batch History records a terminal failure only when `FailedAt` is set.
+
+If the worker catches a processing error and cannot confirm a terminal status, it tries to save a recovery diagnostic on the batch through its separate tracking connection. It also tries this when a completion write cannot be confirmed. An existing SQL diagnostic takes precedence. The fallback records the error for reconciliation and leaves the execution evidence in place. If the worker process stops before handling the error, or the database stays unavailable, an active claim can still have no diagnostic. Use the Hangfire and SQL evidence below to determine whether that claim is still running or needs reconciliation.
 
 Decision batch timestamps and new result timestamps use the app and worker hosts' local time zone. SQL Server converts processing and cancellation times to that named zone using its daylight-saving rules, so the database host can use a different zone. The stored `DATETIME2` values represent local wall time. Existing history retains the values already stored. Hangfire timestamps and logs can help disambiguate the repeated hour when daylight saving ends.
 

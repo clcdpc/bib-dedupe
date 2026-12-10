@@ -18,9 +18,10 @@ internal sealed class SqlTestDatabase(string databaseName, string adminConnectio
             "SELECT LeftBibId, RightBibId, QueueVersion FROM BibDedupe.DecisionQueue WHERE UserEmail = @userEmail",
             new { userEmail })).Select(row => DecisionQueueSnapshot.Entry(row.Left, row.Right, row.Version)).ToHashSet();
 
-    public static async Task WaitForBlockAsync(SqlConnection observer, int blocked, int blocker, string resourceType = "APPLICATION")
+    public static async Task WaitForBlockAsync(SqlConnection observer, int blocked, int blocker,
+        string resourceType = "APPLICATION", TimeSpan? waitTimeout = null)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var timeout = new CancellationTokenSource(waitTimeout ?? TimeSpan.FromSeconds(5));
         while (true)
         {
             var command = new CommandDefinition("""

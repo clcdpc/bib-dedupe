@@ -93,6 +93,13 @@ public class InMemoryDecisionBatchTracker(IDecisionStore store) : IDecisionBatch
         Transition(batchId, batch => batch.ExecutionStartedAt is not null,
             batch => batch with { FailedAt = failedAt, ProcessingFinishedAt = failedAt, FailureMessage = errorMessage });
 
+    public Task<bool> TryRecordRecoveryDiagnosticAsync(int batchId, string diagnostic)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(diagnostic);
+        return Transition(batchId, batch => batch.ExecutionStartedAt is not null && string.IsNullOrWhiteSpace(batch.FailureMessage),
+            batch => batch with { FailureMessage = DecisionBatchStatus.LimitFailureMessage(diagnostic) });
+    }
+
     private Task<bool> Transition(int batchId, Predicate<DecisionBatchStatus> eligible,
         Func<DecisionBatchStatus, DecisionBatchStatus> update)
     {

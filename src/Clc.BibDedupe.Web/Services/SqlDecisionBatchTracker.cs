@@ -131,6 +131,17 @@ public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
             "ProcessingFinishedAt IS NOT NULL AND ProcessingSucceeded = 0",
             new { BatchId = batchId, FailedAt = failedAt.LocalDateTime, FailureMessage = errorMessage });
 
+    public Task<bool> TryRecordRecoveryDiagnosticAsync(int batchId, string diagnostic)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(diagnostic);
+        // Match the whitespace that the recovery views treat as a missing diagnostic.
+        const string nonWhitespace = "%[^\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]%";
+        return UpdateAsync("FailureMessage = @Diagnostic", """
+            ExecutionStartedAt IS NOT NULL
+            AND (FailureMessage IS NULL OR FailureMessage COLLATE Latin1_General_100_BIN2 NOT LIKE @NonWhitespace)
+            """, new { BatchId = batchId, NonWhitespace = nonWhitespace, Diagnostic = DecisionBatchStatus.LimitFailureMessage(diagnostic) });
+    }
+
     private async Task<bool> UpdateAsync(string update, string condition, object parameters) =>
         await db.QuerySingleAsync<int>($"""
             {SetOptions}

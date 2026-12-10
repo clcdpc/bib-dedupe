@@ -128,12 +128,30 @@ public class InMemoryDecisionBatchTrackerTests
         Assert.IsTrue(await tracker.CompleteAsync(first.BatchId, Now));
         var second = (await tracker.StartAsync(Reviewer, Now, Snapshot))!;
 
+        Assert.IsFalse(await tracker.TryRecordRecoveryDiagnosticAsync(first.BatchId, "Late recovery."));
         var attached = await tracker.SetJobIdAsync(first.BatchId, "late-job");
 
         Assert.AreEqual(first.BatchId, attached.BatchId);
         Assert.AreEqual("late-job", attached.JobId);
         Assert.AreEqual(Now, attached.CompletedAt);
+        Assert.IsNull(attached.FailureMessage);
         Assert.AreEqual(second, await tracker.GetCurrentAsync(Reviewer));
+    }
+
+    [TestMethod]
+    public async Task Recovery_Diagnostic_Only_Fills_A_Missing_Diagnostic_On_An_Active_Claimed_Batch()
+    {
+        var tracker = CreateTracker();
+        var batch = (await tracker.StartAsync(Reviewer, Now, Snapshot))!;
+        await tracker.TryBeginDispatchAsync(batch.BatchId, Now);
+        Assert.IsFalse(await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, "Unclaimed."));
+        Assert.IsTrue(await tracker.TryClaimAsync(batch.BatchId, Reviewer, Now));
+        var claimed = (await tracker.GetByBatchIdAsync(batch.BatchId))!;
+        var diagnostic = "Processing requires reconciliation. " + new string('x', 1024);
+
+        Assert.IsTrue(await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, diagnostic));
+        Assert.IsFalse(await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, "Overwriting diagnostic."));
+        Assert.AreEqual(claimed with { FailureMessage = diagnostic[..1024] }, await tracker.GetCurrentAsync(Reviewer));
     }
 
     private static InMemoryDecisionBatchTracker CreateTracker()

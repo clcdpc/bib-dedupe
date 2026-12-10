@@ -49,19 +49,13 @@ public class DecisionProcessingJob(
             logger.LogError(ex, "Failed to process decision batch for {UserEmail} (batch {BatchId})", userEmail, batchId);
 
             var failedAt = DateTimeOffset.Now;
-            var failureMessage = ex.ToString();
-            if (failureMessage.Length > 1024)
-            {
-                failureMessage = failureMessage[..1024];
-            }
+            var failureMessage = DecisionBatchStatus.LimitFailureMessage(ex.ToString());
+            var failureRecorded = false;
 
             try
             {
-                if (await tracker.FailAsync(batchId, failedAt, failureMessage))
-                {
-                    await TryNotifyFailedAsync(userEmail, null, failedAt, failureMessage);
-                }
-                else
+                failureRecorded = await tracker.FailAsync(batchId, failedAt, failureMessage);
+                if (!failureRecorded)
                 {
                     logger.LogWarning("Failure status could not be confirmed for decision batch {BatchId}", batchId);
                 }
@@ -69,6 +63,15 @@ public class DecisionProcessingJob(
             catch (Exception trackingException)
             {
                 logger.LogError(trackingException, "Failed to record processing failure for decision batch {BatchId}", batchId);
+            }
+
+            if (failureRecorded)
+            {
+                await TryNotifyFailedAsync(userEmail, null, failedAt, failureMessage);
+            }
+            else
+            {
+                await TryRecordRecoveryDiagnosticAsync(batchId, "Processing stopped with an error.", ex);
             }
 
             throw;
@@ -85,10 +88,23 @@ public class DecisionProcessingJob(
         catch (Exception ex)
         {
             logger.LogError(ex, "Failed to record completion for decision batch {BatchId}", batchId);
+            await TryRecordRecoveryDiagnosticAsync(batchId, "Processing finished, but the final status could not be confirmed.", ex);
             throw;
         }
 
         await TryNotifyCompletedAsync(userEmail, summary, completedAt);
+    }
+
+    private async Task TryRecordRecoveryDiagnosticAsync(int batchId, string context, Exception exception)
+    {
+        try
+        {
+            await tracker.TryRecordRecoveryDiagnosticAsync(batchId, $"The batch outcome requires reconciliation. {context} {exception}");
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to record a recovery diagnostic for decision batch {BatchId}", batchId);
+        }
     }
 
     private async Task TryNotifyCompletedAsync(string userEmail, DecisionProcessingSummary summary, DateTimeOffset completedAt)

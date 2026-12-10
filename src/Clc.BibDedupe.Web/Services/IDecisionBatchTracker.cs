@@ -13,4 +13,5 @@ public interface IDecisionBatchTracker
     Task<bool> TryClaimAsync(int batchId, string userEmail, DateTimeOffset executionStartedAt);
     Task<bool> CompleteAsync(int batchId, DateTimeOffset completedAt);
     Task<bool> FailAsync(int batchId, DateTimeOffset failedAt, string errorMessage);
+    Task<bool> TryRecordRecoveryDiagnosticAsync(int batchId, string diagnostic);
 }
