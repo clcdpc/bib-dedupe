@@ -10,7 +10,7 @@ public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
 {
     internal const string Active = "CompletedAt IS NULL AND FailedAt IS NULL";
     private const string Table = "BibDedupe.DecisionBatches";
-    private const string Fields = "BatchId, JobId, StartedAt, DispatchStartedAt, ExecutionStartedAt, ProcessingFinishedAt, CompletedAt, FailedAt, FailureMessage";
+    private const string Fields = "BatchId, JobId, StartedAt, DispatchStartedAt, ExecutionStartedAt, ExecutionClaimAttemptId, ProcessingStartedAt, ProcessingFinishedAt, CompletedAt, FailedAt, FailureMessage";
     private static readonly string InsertedFields = "inserted." + Fields.Replace(", ", ", inserted.");
     private const string ActiveIndex = "UX_DecisionBatches_ActivePerUser";
     internal const string SetOptions = """
@@ -117,10 +117,10 @@ public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
             new { BatchId = batchId, FailureMessage = failureMessage, BatchTimeZone },
             commandType: CommandType.StoredProcedure) == 1;
 
-    public Task<bool> TryClaimAsync(int batchId, string userEmail, DateTimeOffset executionStartedAt) =>
-        UpdateAsync("ExecutionStartedAt = @ExecutionStartedAt",
+    public Task<bool> TryClaimAsync(int batchId, string userEmail, Guid claimAttemptId, DateTimeOffset executionStartedAt) =>
+        UpdateAsync("ExecutionStartedAt = @ExecutionStartedAt, ExecutionClaimAttemptId = @ClaimAttemptId",
             "UserEmail = @UserEmail AND DispatchStartedAt IS NOT NULL AND ExecutionStartedAt IS NULL",
-            new { BatchId = batchId, UserEmail = userEmail, ExecutionStartedAt = executionStartedAt.LocalDateTime });
+            new { BatchId = batchId, UserEmail = userEmail, ClaimAttemptId = claimAttemptId, ExecutionStartedAt = executionStartedAt.LocalDateTime });
 
     public Task<bool> CompleteAsync(int batchId, DateTimeOffset completedAt) =>
         UpdateAsync("CompletedAt = @CompletedAt", "ProcessingFinishedAt IS NOT NULL AND ProcessingSucceeded = 1",
@@ -131,15 +131,19 @@ public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
             "ProcessingFinishedAt IS NOT NULL AND ProcessingSucceeded = 0",
             new { BatchId = batchId, FailedAt = failedAt.LocalDateTime, FailureMessage = errorMessage });
 
-    public Task<bool> TryRecordRecoveryDiagnosticAsync(int batchId, string diagnostic)
+    public Task<bool> TryRecordRecoveryDiagnosticAsync(int batchId, Guid claimAttemptId, string diagnostic)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(diagnostic);
         // Match the whitespace that the recovery views treat as a missing diagnostic.
         const string nonWhitespace = "%[^\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]%";
         return UpdateAsync("FailureMessage = @Diagnostic", """
-            ExecutionStartedAt IS NOT NULL
+            ExecutionStartedAt IS NOT NULL AND ExecutionClaimAttemptId = @ClaimAttemptId
             AND (FailureMessage IS NULL OR FailureMessage COLLATE Latin1_General_100_BIN2 NOT LIKE @NonWhitespace)
-            """, new { BatchId = batchId, NonWhitespace = nonWhitespace, Diagnostic = DecisionBatchStatus.LimitFailureMessage(diagnostic) });
+            """, new
+            {
+                BatchId = batchId, ClaimAttemptId = claimAttemptId, NonWhitespace = nonWhitespace,
+                Diagnostic = DecisionBatchStatus.LimitFailureMessage(diagnostic)
+            });
     }
 
     private async Task<bool> UpdateAsync(string update, string condition, object parameters) =>
@@ -156,6 +160,8 @@ public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
         public DateTime StartedAt { get; init; }
         public DateTime? DispatchStartedAt { get; init; }
         public DateTime? ExecutionStartedAt { get; init; }
+        public Guid? ExecutionClaimAttemptId { get; init; }
+        public DateTime? ProcessingStartedAt { get; init; }
         public DateTime? ProcessingFinishedAt { get; init; }
         public DateTime? CompletedAt { get; init; }
         public DateTime? FailedAt { get; init; }
@@ -168,6 +174,8 @@ public class SqlDecisionBatchTracker(IDbConnection db) : IDecisionBatchTracker
             StartedAt = AsLocal(StartedAt),
             DispatchStartedAt = AsLocalNullable(DispatchStartedAt),
             ExecutionStartedAt = AsLocalNullable(ExecutionStartedAt),
+            ExecutionClaimAttemptId = ExecutionClaimAttemptId,
+            ProcessingStartedAt = AsLocalNullable(ProcessingStartedAt),
             ProcessingFinishedAt = AsLocalNullable(ProcessingFinishedAt),
             CompletedAt = AsLocalNullable(CompletedAt),
             FailedAt = AsLocalNullable(FailedAt),

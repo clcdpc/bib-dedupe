@@ -41,7 +41,7 @@ else
                     : $"Completed {batch.TotalResults} {resultWord} with {batch.SuccessCount} {successWord}."
                 : $"Processing {batch.TotalResults} {resultWord} so far: {batch.SuccessCount} {successWord} and {batch.FailureCount} {failureWord}.";
         string? shortFailureMessage = null;
-        if (!string.IsNullOrWhiteSpace(batch.FailureMessage))
+        if (processingStopped && !string.IsNullOrWhiteSpace(batch.FailureMessage))
         {
             shortFailureMessage = batch.FailureMessage.Length > 160
                 ? batch.FailureMessage[..160] + "…"
@@ -82,7 +82,7 @@ else
                     <p class="batch-summary-text mb-0">@summaryText</p>
                     @if (batch.AwaitingRecovery)
                     {
-                        <p class="mb-0">Recovery is required before you can submit another batch.</p>
+                        <p class="mb-0">Recovery is required before you can submit another batch. Open View details and share the batch number and diagnostic with your administrator.</p>
                     }
                     @if (!string.IsNullOrWhiteSpace(shortFailureMessage))
                     {
@@ -99,7 +99,7 @@ else
                     @if (batch.HasFailed || batch.HasDiagnostic || !batch.HasResults)
                     {
                         <div class="batch-details-section">
-                            @if (batch.HasFailed || batch.HasDiagnostic)
+                            @if (processingStopped)
                             {
                                 <div class="alert @(batch.AwaitingRecovery ? "alert-warning" : "alert-danger") batch-failure-alert" role="alert">
                                     @if (batch.FailedAt is not null)
@@ -116,6 +116,10 @@ else
                                         <span class="d-block mt-2">An unexpected error occurred while running this batch.</span>
                                     }
                                 </div>
+                            }
+                            else if (batch.HasDiagnostic)
+                            {
+                                <p class="mb-0"><strong>Recovery note</strong><span class="d-block text-break">@batch.FailureMessage</span></p>
                             }
 
                             @if (!batch.HasResults)

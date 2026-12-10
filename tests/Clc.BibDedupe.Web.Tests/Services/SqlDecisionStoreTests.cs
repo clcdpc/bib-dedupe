@@ -50,6 +50,7 @@ public class SqlDecisionStoreTests
                 FailureMessage NVARCHAR(1024) NULL,
                 DispatchStartedAt DATETIME2 NULL,
                 ExecutionStartedAt DATETIME2 NULL,
+                ExecutionClaimAttemptId UNIQUEIDENTIFIER NULL,
                 ProcessingStartedAt DATETIME2 NULL,
                 ProcessingFinishedAt DATETIME2 NULL,
                 ProcessingSucceeded BIT NULL
@@ -166,7 +167,7 @@ public class SqlDecisionStoreTests
         await FluentActions.Awaiting(() => _store.AddAsync(UserEmail, CreateDecision(30, 40, BibDupePairAction.Skip)))
             .Should().ThrowAsync<ActiveDecisionBatchExistsException>();
         (await tracker.TryBeginDispatchAsync(batch.BatchId, DateTimeOffset.Now)).Should().BeTrue();
-        (await tracker.TryClaimAsync(batch.BatchId, UserEmail, DateTimeOffset.Now)).Should().BeTrue();
+        (await tracker.TryClaimAsync(batch.BatchId, UserEmail, Guid.NewGuid(), DateTimeOffset.Now)).Should().BeTrue();
         var reviewerVersion = await ReadVersionAsync(UserEmail, 10, 20);
         await FluentActions.Awaiting(() => _store.UpdateAsync(UserEmail.ToUpperInvariant(),
                 CreateDecision(10, 20, BibDupePairAction.KeepRight), reviewerVersion))

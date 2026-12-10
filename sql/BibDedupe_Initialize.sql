@@ -251,6 +251,7 @@ BEGIN TRY
             FailureMessage NVARCHAR(1024) NULL,
             DispatchStartedAt DATETIME2 NULL,
             ExecutionStartedAt DATETIME2 NULL,
+            ExecutionClaimAttemptId UNIQUEIDENTIFIER NULL,
             ProcessingStartedAt DATETIME2 NULL,
             ProcessingFinishedAt DATETIME2 NULL,
             ProcessingSucceeded BIT NULL,
@@ -295,6 +296,9 @@ BEGIN TRY
             IF COL_LENGTH('BibDedupe.DecisionBatches', 'ProcessingPairHighBibId') IS NULL
                 ALTER TABLE BibDedupe.DecisionBatches ADD ProcessingPairHighBibId INT NULL;
         END
+
+        IF COL_LENGTH('BibDedupe.DecisionBatches', 'ExecutionClaimAttemptId') IS NULL
+            ALTER TABLE BibDedupe.DecisionBatches ADD ExecutionClaimAttemptId UNIQUEIDENTIFIER NULL;
     END
 
     IF COL_LENGTH('BibDedupe.DecisionQueue', 'QueueVersion') IS NULL

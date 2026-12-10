@@ -80,10 +80,10 @@ public class InMemoryDecisionBatchTracker(IDecisionStore store) : IDecisionBatch
         Transition(batchId, batch => batch.ExecutionStartedAt is null,
             batch => batch with { FailedAt = DateTimeOffset.Now, FailureMessage = failureMessage });
 
-    public Task<bool> TryClaimAsync(int batchId, string userEmail, DateTimeOffset executionStartedAt) =>
+    public Task<bool> TryClaimAsync(int batchId, string userEmail, Guid claimAttemptId, DateTimeOffset executionStartedAt) =>
         Transition(batchId, batch => batch.DispatchStartedAt is not null && batch.ExecutionStartedAt is null &&
             StringComparer.OrdinalIgnoreCase.Equals(reviewers[batchId], userEmail),
-            batch => batch with { ExecutionStartedAt = executionStartedAt });
+            batch => batch with { ExecutionStartedAt = executionStartedAt, ExecutionClaimAttemptId = claimAttemptId });
 
     public Task<bool> CompleteAsync(int batchId, DateTimeOffset completedAt) =>
         Transition(batchId, batch => batch.ExecutionStartedAt is not null,
@@ -93,10 +93,10 @@ public class InMemoryDecisionBatchTracker(IDecisionStore store) : IDecisionBatch
         Transition(batchId, batch => batch.ExecutionStartedAt is not null,
             batch => batch with { FailedAt = failedAt, ProcessingFinishedAt = failedAt, FailureMessage = errorMessage });
 
-    public Task<bool> TryRecordRecoveryDiagnosticAsync(int batchId, string diagnostic)
+    public Task<bool> TryRecordRecoveryDiagnosticAsync(int batchId, Guid claimAttemptId, string diagnostic)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(diagnostic);
-        return Transition(batchId, batch => batch.ExecutionStartedAt is not null && string.IsNullOrWhiteSpace(batch.FailureMessage),
+        return Transition(batchId, batch => batch.ExecutionClaimAttemptId == claimAttemptId && string.IsNullOrWhiteSpace(batch.FailureMessage),
             batch => batch with { FailureMessage = DecisionBatchStatus.LimitFailureMessage(diagnostic) });
     }
 

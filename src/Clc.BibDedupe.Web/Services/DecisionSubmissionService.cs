@@ -66,7 +66,8 @@ public class DecisionSubmissionService(
         }
 
         var batchId = reservation.BatchId;
-        string? jobId = null;
+        Job job;
+        EnqueuedState state;
         try
         {
             if (!await tracker.TryBeginDispatchAsync(batchId, DateTimeOffset.Now))
@@ -74,18 +75,31 @@ public class DecisionSubmissionService(
                 return DecisionSubmissionResult.ProcessingUnavailable();
             }
 
-            var job = Job.FromExpression<DecisionProcessingJob>(worker => worker.ExecuteAsync(batchId, userEmail, null));
-            jobId = backgroundJobs.Create(job, new EnqueuedState());
-            if (jobId is null)
-            {
-                await tracker.CancelUnclaimedAsync(batchId, "Hangfire canceled decision batch creation.");
-                return DecisionSubmissionResult.ProcessingUnavailable();
-            }
+            job = Job.FromExpression<DecisionProcessingJob>(worker => worker.ExecuteAsync(batchId, userEmail, null));
+            state = new EnqueuedState();
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Could not prepare dispatch for decision batch {BatchId}", batchId);
+            await TryCancelUnclaimedAsync(batchId, $"Dispatch failed before calling Hangfire. {ex}");
+            return DecisionSubmissionResult.ProcessingUnavailable();
+        }
+
+        string? jobId;
+        try
+        {
+            jobId = backgroundJobs.Create(job, state);
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "Could not confirm dispatch for decision batch {BatchId}", batchId);
             return await ReconcileAsync(batchId, expectedJobId: null);
+        }
+
+        if (jobId is null)
+        {
+            await TryCancelUnclaimedAsync(batchId, "Hangfire canceled decision batch creation.");
+            return DecisionSubmissionResult.ProcessingUnavailable();
         }
 
         for (var attempt = 0; attempt < 2; attempt++)
@@ -103,6 +117,21 @@ public class DecisionSubmissionService(
         }
 
         return await ReconcileAsync(batchId, jobId);
+    }
+
+    private async Task TryCancelUnclaimedAsync(int batchId, string diagnostic)
+    {
+        try
+        {
+            if (!await tracker.CancelUnclaimedAsync(batchId, DecisionBatchStatus.LimitFailureMessage(diagnostic)))
+            {
+                logger.LogWarning("Could not cancel the unclaimed reservation for decision batch {BatchId}", batchId);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Could not persist cancellation for decision batch {BatchId}", batchId);
+        }
     }
 
     private async Task<DecisionSubmissionResult> ReconcileAsync(int batchId, string? expectedJobId)

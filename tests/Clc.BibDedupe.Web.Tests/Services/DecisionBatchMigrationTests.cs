@@ -63,7 +63,7 @@ public class DecisionBatchMigrationTests
             DROP INDEX UX_DecisionBatches_ActivePerUser ON BibDedupe.DecisionBatches;
             DROP INDEX UX_DecisionBatches_ProcessingPair ON BibDedupe.DecisionBatches;
             ALTER TABLE BibDedupe.DecisionBatches
-                DROP COLUMN DispatchStartedAt, ExecutionStartedAt, ProcessingStartedAt,
+                DROP COLUMN DispatchStartedAt, ExecutionStartedAt, ExecutionClaimAttemptId, ProcessingStartedAt,
                             ProcessingFinishedAt, ProcessingSucceeded, ProcessingPairLowBibId, ProcessingPairHighBibId;
             ALTER TABLE BibDedupe.DecisionQueue DROP COLUMN QueueVersion;
             DROP PROCEDURE BibDedupe.CancelUnclaimedDecisionBatch;
@@ -122,6 +122,8 @@ public class DecisionBatchMigrationTests
             SELECT COUNT(*) FROM BibDedupe.DecisionBatches WHERE FailureMessage = N'Reconciled';
             """));
         Assert.AreEqual(1, await CountPreservedResultAsync(db));
+        Assert.AreEqual(3, await db.ExecuteScalarAsync<int>(
+            "SELECT COUNT(*) FROM BibDedupe.DecisionBatches WHERE ExecutionClaimAttemptId IS NULL;"));
     }
 
     private static async Task AssertNoLifecycleChangesAsync(SqlConnection db)
@@ -131,6 +133,7 @@ public class DecisionBatchMigrationTests
             """));
         Assert.IsNull(await db.ExecuteScalarAsync<int?>("SELECT COL_LENGTH('BibDedupe.DecisionQueue', 'QueueVersion');"));
         Assert.IsNull(await db.ExecuteScalarAsync<int?>("SELECT COL_LENGTH('BibDedupe.DecisionBatches', 'ProcessingPairLowBibId');"));
+        Assert.IsNull(await db.ExecuteScalarAsync<int?>("SELECT COL_LENGTH('BibDedupe.DecisionBatches', 'ExecutionClaimAttemptId');"));
         Assert.IsNull(await db.ExecuteScalarAsync<int?>("SELECT OBJECT_ID('BibDedupe.CancelUnclaimedDecisionBatch');"));
         Assert.AreEqual(1, await CountPreservedResultAsync(db));
     }

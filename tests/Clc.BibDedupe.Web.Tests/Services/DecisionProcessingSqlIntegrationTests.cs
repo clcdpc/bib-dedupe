@@ -82,6 +82,90 @@ public class DecisionProcessingSqlIntegrationTests
     }
 
     [DataTestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task Pre_Enqueue_Dispatch_Failures_Cancel_An_Unclaimed_Batch_And_Preserve_The_Queue(
+        bool commitDispatch, bool failCancellation)
+    {
+        await using var database = await SqlTestDatabase.CreateAsync();
+        await using var db = database.CreateConnection();
+        await CreateSchemaAsync(db);
+        var store = new SqlDecisionStore(db);
+        await store.AddAsync(Reviewer, CreateDecision(10, 20, BibDupePairAction.Skip));
+        var snapshot = await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer);
+        var tracker = new SqlDecisionBatchTracker(db);
+        if (!commitDispatch || failCancellation)
+        {
+            var rejectedColumn = commitDispatch ? "FailedAt" : "DispatchStartedAt";
+            await db.ExecuteAsync($"""
+                CREATE TRIGGER BibDedupe.RejectBatchUpdate ON BibDedupe.DecisionBatches AFTER UPDATE AS
+                BEGIN
+                    IF UPDATE({rejectedColumn})
+                        THROW 51105, 'Synthetic failure writing {rejectedColumn}.', 1;
+                END;
+                """);
+        }
+
+        var interrupted = new Mock<IDecisionBatchTracker>(MockBehavior.Strict);
+        interrupted.Setup(t => t.GetCurrentAsync(Reviewer)).Returns(() => tracker.GetCurrentAsync(Reviewer));
+        interrupted.Setup(t => t.StartAsync(Reviewer, It.IsAny<DateTimeOffset>(), snapshot))
+            .Returns<string, DateTimeOffset, IReadOnlySet<string>>(tracker.StartAsync);
+        const string lostAcknowledgement = "Dispatch marker acknowledgement lost.";
+        interrupted.Setup(t => t.TryBeginDispatchAsync(It.IsAny<int>(), It.IsAny<DateTimeOffset>()))
+            .Returns(async (int batchId, DateTimeOffset at) =>
+            {
+                (await tracker.TryBeginDispatchAsync(batchId, at)).Should().BeTrue();
+                throw new InvalidOperationException(lostAcknowledgement);
+            });
+        interrupted.Setup(t => t.CancelUnclaimedAsync(It.IsAny<int>(), It.IsAny<string>()))
+            .Returns<int, string>(tracker.CancelUnclaimedAsync);
+        interrupted.Setup(t => t.GetByBatchIdAsync(It.IsAny<int>())).Returns<int>(tracker.GetByBatchIdAsync);
+        var jobs = new Mock<IBackgroundJobClient>(MockBehavior.Strict);
+        var executor = new SqlDecisionProcessingExecutor(db);
+        var logger = new TestLogger<DecisionSubmissionService>();
+        var service = new DecisionSubmissionService(interrupted.Object, executor, jobs.Object, logger);
+
+        (await service.SubmitAsync(Reviewer, snapshot)).Should().BeEquivalentTo(DecisionSubmissionResult.ProcessingUnavailable());
+        jobs.VerifyNoOtherCalls();
+        (await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer)).Should().BeEquivalentTo(snapshot);
+        var id = await db.QuerySingleAsync<int>("SELECT BatchId FROM BibDedupe.DecisionBatches");
+        var batch = (await tracker.GetByBatchIdAsync(id))!;
+        batch.JobId.Should().BeEmpty();
+        batch.ExecutionStartedAt.Should().BeNull();
+        batch.DispatchStartedAt.HasValue.Should().Be(commitDispatch);
+
+        var retry = new DecisionSubmissionService(tracker, executor, jobs.Object, logger);
+        if (failCancellation)
+        {
+            batch.FailedAt.Should().BeNull();
+            logger.Entries.Should().Contain(entry => entry.Message.Contains("Could not persist cancellation"));
+            (await retry.SubmitAsync(Reviewer, snapshot)).Should().BeEquivalentTo(DecisionSubmissionResult.AlreadyInProgress(batch));
+            jobs.VerifyNoOtherCalls();
+        }
+        else
+        {
+            batch.FailedAt.Should().NotBeNull();
+            batch.FailureMessage.Should().Contain("before calling Hangfire")
+                .And.Contain(commitDispatch ? lostAcknowledgement : "Synthetic failure writing DispatchStartedAt.");
+            (await tracker.GetCurrentAsync(Reviewer)).Should().BeNull();
+
+            await db.ExecuteAsync("DROP TRIGGER IF EXISTS BibDedupe.RejectBatchUpdate;");
+            var version = await db.QuerySingleAsync<byte[]>("SELECT QueueVersion FROM BibDedupe.DecisionQueue");
+            (await store.UpdateAsync(Reviewer, CreateDecision(10, 20, BibDupePairAction.NotDuplicate), version))
+                .Should().BeTrue();
+            jobs.Setup(j => j.Create(It.IsAny<Job>(), It.IsAny<EnqueuedState>())).Returns("retry-job");
+            var resubmitted = await retry.SubmitAsync(Reviewer, await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer));
+            resubmitted.Success.Should().BeTrue();
+            resubmitted.BatchStatus!.BatchId.Should().NotBe(id);
+            resubmitted.BatchStatus.JobId.Should().Be("retry-job");
+        }
+
+        interrupted.Verify(t => t.CancelUnclaimedAsync(id, It.IsAny<string>()), Times.Once);
+        interrupted.Verify(t => t.GetByBatchIdAsync(It.IsAny<int>()), Times.Never);
+    }
+
+    [DataTestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Hangfire_Accepts_An_Untracked_Job_And_Delayed_Delivery_Cannot_Touch_The_Next_Batch(bool loseAcknowledgement)
@@ -193,6 +277,7 @@ public class DecisionProcessingSqlIntegrationTests
         unaffected.ExecutionStartedAt.Should().BeNull();
         unaffected.IsTerminal.Should().BeFalse();
         (await tracker.CompleteAsync(batchA.BatchId, DateTimeOffset.Now)).Should().BeFalse();
+        (await tracker.TryClaimAsync(batchA.BatchId, Reviewer, Guid.NewGuid(), DateTimeOffset.Now)).Should().BeFalse();
         (await tracker.FailAsync(batchA.BatchId, DateTimeOffset.Now, "Late failure")).Should().BeFalse();
         (await db.ExecuteScalarAsync<int>(
             "SELECT COUNT(*) FROM BibDedupe.DecisionBatchResults WHERE BatchId = @BatchId", new { batchB.BatchId }))
@@ -200,11 +285,12 @@ public class DecisionProcessingSqlIntegrationTests
         (await db.QueryAsync<int>("SELECT LeftBibId FROM BibDedupe.DecisionQueue ORDER BY LeftBibId"))
             .Should().Equal(50, 90);
         (await tracker.TryBeginDispatchAsync(batchB.BatchId, DateTimeOffset.Now)).Should().BeTrue();
-        (await tracker.TryClaimAsync(batchB.BatchId, Reviewer, DateTimeOffset.Now)).Should().BeTrue();
+        (await tracker.TryClaimAsync(batchB.BatchId, Reviewer, Guid.NewGuid(), DateTimeOffset.Now)).Should().BeTrue();
         await executor.ExecuteAsync(batchB.BatchId, Reviewer);
         (await tracker.CompleteAsync(batchA.BatchId, DateTimeOffset.Now)).Should().BeFalse();
         var oldBatch = await tracker.GetByBatchIdAsync(batchA.BatchId);
-        (await tracker.TryRecordRecoveryDiagnosticAsync(batchA.BatchId, "Late recovery")).Should().BeFalse();
+        (await tracker.TryRecordRecoveryDiagnosticAsync(batchA.BatchId,
+            oldBatch?.ExecutionClaimAttemptId ?? Guid.NewGuid(), "Late recovery")).Should().BeFalse();
         (await tracker.GetByBatchIdAsync(batchA.BatchId)).Should().Be(oldBatch);
         var current = (await tracker.GetCurrentAsync(Reviewer))!;
         current.BatchId.Should().Be(batchB.BatchId);
@@ -213,6 +299,166 @@ public class DecisionProcessingSqlIntegrationTests
         notifications.Verify(n => n.NotifyCompletedAsync(Reviewer,
             It.IsAny<DecisionProcessingSummary>(), It.IsAny<DateTimeOffset>()), loseAcknowledgement ? Times.Once() : Times.Never());
         notifications.VerifyNoOtherCalls();
+    }
+
+    [TestMethod]
+    public async Task Lost_Claim_Acknowledgement_Processes_Only_Once_And_Duplicate_Delivery_Cannot_Adopt_It()
+    {
+        await using var database = await SqlTestDatabase.CreateAsync();
+        await using var db = database.CreateConnection();
+        await CreateSchemaAsync(db);
+        await new SqlDecisionStore(db).AddAsync(Reviewer, CreateDecision(10, 20, BibDupePairAction.Skip));
+        var tracker = new SqlDecisionBatchTracker(db);
+        var batch = (await tracker.StartAsync(Reviewer, DateTimeOffset.Now, await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer)))!;
+        (await tracker.TryBeginDispatchAsync(batch.BatchId, DateTimeOffset.Now)).Should().BeTrue();
+        const string jobId = "same-job";
+        await tracker.SetJobIdAsync(batch.BatchId, jobId);
+        var job = Job.FromExpression<DecisionProcessingJob>(worker => worker.ExecuteAsync(batch.BatchId, Reviewer, null));
+        var context = new PerformContext(Mock.Of<JobStorage>(), Mock.Of<Hangfire.Storage.IStorageConnection>(),
+            new BackgroundJob(jobId, job, DateTime.UtcNow), Mock.Of<IJobCancellationToken>());
+
+        var claimCommitted = new TaskCompletionSource<Guid>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var duplicateError = new InvalidOperationException("Duplicate claim acknowledgement lost.");
+        Guid duplicateClaimAttemptId = default;
+        var interrupted = new Mock<IDecisionBatchTracker>(MockBehavior.Strict);
+        interrupted.Setup(t => t.TryClaimAsync(batch.BatchId, Reviewer, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()))
+            .Returns(async (int id, string reviewer, Guid claimAttemptId, DateTimeOffset at) =>
+            {
+                if (!await tracker.TryClaimAsync(id, reviewer, claimAttemptId, at))
+                {
+                    duplicateClaimAttemptId = claimAttemptId;
+                    throw duplicateError;
+                }
+
+                claimCommitted.SetResult(claimAttemptId);
+                await releaseClaim.Task.WaitAsync(TestTimeout);
+                throw new InvalidOperationException("Original claim acknowledgement lost after SQL committed.");
+            });
+        interrupted.Setup(t => t.GetCurrentAsync(Reviewer)).Returns(() => tracker.GetCurrentAsync(Reviewer));
+        interrupted.Setup(t => t.SetJobIdAsync(batch.BatchId, jobId)).Returns(() => tracker.SetJobIdAsync(batch.BatchId, jobId));
+        interrupted.Setup(t => t.CompleteAsync(batch.BatchId, It.IsAny<DateTimeOffset>()))
+            .Returns<int, DateTimeOffset>(tracker.CompleteAsync);
+        interrupted.Setup(t => t.TryRecordRecoveryDiagnosticAsync(batch.BatchId, It.IsAny<Guid>(), It.IsAny<string>()))
+            .Returns<int, Guid, string>(tracker.TryRecordRecoveryDiagnosticAsync);
+        var notifications = new Mock<IDecisionBatchNotificationService>();
+        var worker = new DecisionProcessingJob(new SqlDecisionProcessingExecutor(db), interrupted.Object,
+            notifications.Object, NullLogger<DecisionProcessingJob>.Instance);
+
+        var original = worker.ExecuteAsync(batch.BatchId, Reviewer, context);
+        Guid originalClaimAttemptId;
+        try
+        {
+            originalClaimAttemptId = await claimCommitted.Task.WaitAsync(TestTimeout);
+            originalClaimAttemptId.Should().NotBeEmpty();
+            var claimed = (await tracker.GetCurrentAsync(Reviewer))!;
+            claimed.ExecutionClaimAttemptId.Should().Be(originalClaimAttemptId);
+            claimed.ExecutionStartedAt.Should().NotBeNull();
+            claimed.ProcessingStartedAt.Should().BeNull();
+
+            (await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer, context)))
+                .Should().BeSameAs(duplicateError);
+            duplicateClaimAttemptId.Should().NotBeEmpty().And.NotBe(originalClaimAttemptId);
+            (await tracker.GetCurrentAsync(Reviewer)).Should().Be(claimed);
+        }
+        finally
+        {
+            releaseClaim.SetResult();
+            await original.WaitAsync(TestTimeout);
+        }
+
+        var completed = (await tracker.GetByBatchIdAsync(batch.BatchId))!;
+        completed.ExecutionClaimAttemptId.Should().Be(originalClaimAttemptId);
+        completed.ProcessingStartedAt.Should().NotBeNull();
+        completed.CompletedAt.Should().NotBeNull();
+        completed.FailureMessage.Should().BeNull();
+        (await db.QuerySingleAsync<int>("SELECT COUNT(*) FROM BibDedupe.DecisionBatchResults")).Should().Be(1);
+        (await new SqlDecisionStore(db).CountAsync(Reviewer)).Should().Be(0);
+        notifications.Verify(n => n.NotifyCompletedAsync(Reviewer, It.IsAny<DecisionProcessingSummary>(),
+            It.IsAny<DateTimeOffset>()), Times.Once);
+        notifications.VerifyNoOtherCalls();
+    }
+
+    [DataTestMethod]
+    [DataRow("before commit")]
+    [DataRow("reconciliation read")]
+    [DataRow("diagnostic write")]
+    [DataRow("processing already started")]
+    public async Task An_Unconfirmed_Or_Started_Claim_Does_Not_Enter_Processing(string fault)
+    {
+        await using var database = await SqlTestDatabase.CreateAsync();
+        await using var db = database.CreateConnection();
+        await CreateSchemaAsync(db);
+        await new SqlDecisionStore(db).AddAsync(Reviewer, CreateDecision(10, 20, BibDupePairAction.Skip));
+        var snapshot = await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer);
+        var tracker = new SqlDecisionBatchTracker(db);
+        var batch = (await tracker.StartAsync(Reviewer, DateTimeOffset.Now, snapshot))!;
+        (await tracker.TryBeginDispatchAsync(batch.BatchId, DateTimeOffset.Now)).Should().BeTrue();
+
+        var original = new InvalidOperationException("Synthetic claim error.");
+        Guid? persistedClaim = null;
+        var interrupted = new Mock<IDecisionBatchTracker>(MockBehavior.Strict);
+        interrupted.Setup(t => t.TryClaimAsync(batch.BatchId, Reviewer, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()))
+            .Returns(async (int id, string reviewer, Guid claimAttemptId, DateTimeOffset at) =>
+            {
+                if (fault != "before commit")
+                {
+                    (await tracker.TryClaimAsync(id, reviewer, claimAttemptId, at)).Should().BeTrue();
+                    persistedClaim = claimAttemptId;
+                }
+
+                if (fault == "processing already started")
+                {
+                    await db.ExecuteAsync("""
+                        UPDATE BibDedupe.DecisionBatches SET ProcessingStartedAt = ExecutionStartedAt WHERE BatchId = @id;
+                        """, new { id });
+                }
+
+                throw original;
+            });
+        var read = interrupted.Setup(t => t.GetCurrentAsync(Reviewer));
+        if (fault is "reconciliation read" or "diagnostic write")
+        {
+            read.ThrowsAsync(new IOException("Synthetic reconciliation read failure."));
+        }
+        else
+        {
+            read.Returns(() => tracker.GetCurrentAsync(Reviewer));
+        }
+
+        var diagnostic = interrupted.Setup(t =>
+            t.TryRecordRecoveryDiagnosticAsync(batch.BatchId, It.IsAny<Guid>(), It.IsAny<string>()));
+        if (fault == "diagnostic write")
+        {
+            diagnostic.ThrowsAsync(new IOException("Synthetic diagnostic write failure."));
+        }
+        else
+        {
+            diagnostic.Returns<int, Guid, string>(tracker.TryRecordRecoveryDiagnosticAsync);
+        }
+
+        var executor = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
+        var notifications = new Mock<IDecisionBatchNotificationService>(MockBehavior.Strict);
+        var worker = new DecisionProcessingJob(executor.Object, interrupted.Object, notifications.Object, NullLogger<DecisionProcessingJob>.Instance);
+
+        (await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer)))
+            .Should().BeSameAs(original);
+        executor.VerifyNoOtherCalls();
+        notifications.VerifyNoOtherCalls();
+        var active = (await tracker.GetCurrentAsync(Reviewer))!;
+        active.ExecutionClaimAttemptId.Should().Be(persistedClaim);
+        active.ExecutionStartedAt.HasValue.Should().Be(persistedClaim.HasValue);
+        active.ProcessingStartedAt.HasValue.Should().Be(fault == "processing already started");
+        if (fault is "reconciliation read" or "processing already started")
+        {
+            active.FailureMessage.Should().Contain("execution claim could not be confirmed").And.Contain(original.Message);
+        }
+        else
+        {
+            active.FailureMessage.Should().BeNull();
+        }
+
+        (await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer)).Should().BeEquivalentTo(snapshot);
     }
 
     [TestMethod]
@@ -227,7 +473,7 @@ public class DecisionProcessingSqlIntegrationTests
         var batch = (await tracker.StartAsync(Reviewer, DateTimeOffset.Now, await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer)))!;
         var otherBatch = (await tracker.StartAsync(OtherReviewer, DateTimeOffset.Now, await SqlTestDatabase.ReadQueueSnapshotAsync(db, OtherReviewer)))!;
         (await tracker.TryBeginDispatchAsync(batch.BatchId, DateTimeOffset.Now)).Should().BeTrue();
-        (await tracker.TryClaimAsync(batch.BatchId, OtherReviewer, DateTimeOffset.Now)).Should().BeFalse();
+        (await tracker.TryClaimAsync(batch.BatchId, OtherReviewer, Guid.NewGuid(), DateTimeOffset.Now)).Should().BeFalse();
         (await FluentActions.Awaiting(() => executor.ExecuteAsync(batch.BatchId, Reviewer))
             .Should().ThrowAsync<SqlException>()).Which.Number.Should().Be(51002);
 
@@ -236,7 +482,7 @@ public class DecisionProcessingSqlIntegrationTests
         {
             await using var connection = database.CreateConnection();
             await start.Task;
-            return await new SqlDecisionBatchTracker(connection).TryClaimAsync(batch.BatchId, Reviewer, DateTimeOffset.Now);
+            return await new SqlDecisionBatchTracker(connection).TryClaimAsync(batch.BatchId, Reviewer, Guid.NewGuid(), DateTimeOffset.Now);
         }).ToArray();
         start.SetResult();
         (await Task.WhenAll(attempts).WaitAsync(TestTimeout)).Count(claimed => claimed).Should().Be(1);
@@ -692,7 +938,7 @@ public class DecisionProcessingSqlIntegrationTests
         var tracker = new SqlDecisionBatchTracker(db);
         var batch = (await tracker.StartAsync(Reviewer, DateTimeOffset.Now, await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer)))!;
         (await tracker.TryBeginDispatchAsync(batch.BatchId, DateTimeOffset.Now)).Should().BeTrue();
-        (await tracker.TryClaimAsync(batch.BatchId, Reviewer, DateTimeOffset.Now)).Should().BeTrue();
+        (await tracker.TryClaimAsync(batch.BatchId, Reviewer, Guid.NewGuid(), DateTimeOffset.Now)).Should().BeTrue();
 
         var summary = await new SqlDecisionProcessingExecutor(db).ExecuteAsync(batch.BatchId, Reviewer);
 
@@ -835,7 +1081,7 @@ public class DecisionProcessingSqlIntegrationTests
         batch.JobId.Should().Be("job-1");
         (await submission.SubmitAsync(Reviewer, await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer))).Success.Should().BeFalse();
         enqueued.Should().Be(1);
-        (await tracker.TryClaimAsync(batch.BatchId, OtherReviewer, DateTimeOffset.Now)).Should().BeFalse();
+        (await tracker.TryClaimAsync(batch.BatchId, OtherReviewer, Guid.NewGuid(), DateTimeOffset.Now)).Should().BeFalse();
 
         var notifications = new Mock<IDecisionBatchNotificationService>(MockBehavior.Strict);
         DecisionBatchStatus? notified = null;
@@ -890,15 +1136,17 @@ public class DecisionProcessingSqlIntegrationTests
         var snapshot = await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer);
         var batch = (await tracker.StartAsync(Reviewer, DateTimeOffset.Now, snapshot))!;
         (await tracker.TryBeginDispatchAsync(batch.BatchId, DateTimeOffset.Now)).Should().BeTrue();
-        (await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, "Unclaimed.")).Should().BeFalse();
-        (await tracker.TryClaimAsync(batch.BatchId, Reviewer, DateTimeOffset.Now)).Should().BeTrue();
+        var claimAttemptId = Guid.NewGuid();
+        (await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, claimAttemptId, "Unclaimed.")).Should().BeFalse();
+        (await tracker.TryClaimAsync(batch.BatchId, Reviewer, claimAttemptId, DateTimeOffset.Now)).Should().BeTrue();
         await db.ExecuteAsync("UPDATE BibDedupe.DecisionBatches SET FailureMessage = @existingMessage WHERE BatchId = @BatchId",
             new { existingMessage, batch.BatchId });
         var claimed = (await tracker.GetByBatchIdAsync(batch.BatchId))!;
         var diagnostic = "Processing requires reconciliation. " + new string('a', 1100);
 
-        (await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, diagnostic)).Should().BeTrue();
-        (await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, "Overwriting diagnostic.")).Should().BeFalse();
+        (await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, Guid.NewGuid(), "Different claim.")).Should().BeFalse();
+        (await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, claimAttemptId, diagnostic)).Should().BeTrue();
+        (await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, claimAttemptId, "Overwriting diagnostic.")).Should().BeFalse();
         (await tracker.GetCurrentAsync(Reviewer)).Should().Be(claimed with { FailureMessage = diagnostic[..1024] });
     }
 
@@ -991,7 +1239,7 @@ public class DecisionProcessingSqlIntegrationTests
             var tracker = new SqlDecisionBatchTracker(workerDb);
             var batch = (await tracker.StartAsync(Reviewer, DateTimeOffset.Now, await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer)))!;
             (await tracker.TryBeginDispatchAsync(batch.BatchId, DateTimeOffset.Now)).Should().BeTrue();
-            (await tracker.TryClaimAsync(batch.BatchId, Reviewer, DateTimeOffset.Now)).Should().BeTrue();
+            (await tracker.TryClaimAsync(batch.BatchId, Reviewer, Guid.NewGuid(), DateTimeOffset.Now)).Should().BeTrue();
             if (finishBatch)
             {
                 await new SqlDecisionProcessingExecutor(workerDb).ExecuteAsync(batch.BatchId, Reviewer);
@@ -1427,7 +1675,7 @@ public class DecisionProcessingSqlIntegrationTests
         var tracker = new SqlDecisionBatchTracker(db);
         var batch = (await tracker.StartAsync(reviewer, DateTimeOffset.Now, await SqlTestDatabase.ReadQueueSnapshotAsync(db, reviewer)))!;
         (await tracker.TryBeginDispatchAsync(batch.BatchId, DateTimeOffset.Now)).Should().BeTrue();
-        (await tracker.TryClaimAsync(batch.BatchId, reviewer, DateTimeOffset.Now)).Should().BeTrue();
+        (await tracker.TryClaimAsync(batch.BatchId, reviewer, Guid.NewGuid(), DateTimeOffset.Now)).Should().BeTrue();
         return batch.BatchId;
     }
 
@@ -1454,7 +1702,7 @@ public class DecisionProcessingSqlIntegrationTests
         (await tracker.CancelUnclaimedAsync(canceled.BatchId, "Synthetic cancellation")).Should().BeTrue();
         var recovered = (await tracker.StartAsync(Reviewer, DateTimeOffset.Now, await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer)))!;
         (await tracker.TryBeginDispatchAsync(recovered.BatchId, DateTimeOffset.Now)).Should().BeTrue();
-        (await tracker.TryClaimAsync(recovered.BatchId, Reviewer, DateTimeOffset.Now)).Should().BeTrue();
+        (await tracker.TryClaimAsync(recovered.BatchId, Reviewer, Guid.NewGuid(), DateTimeOffset.Now)).Should().BeTrue();
         var executor = new SqlDecisionProcessingExecutor(db);
         if (failed)
         {

@@ -7,6 +7,8 @@ public record DecisionBatchStatus
     public required DateTimeOffset StartedAt { get; init; }
     public DateTimeOffset? DispatchStartedAt { get; init; }
     public DateTimeOffset? ExecutionStartedAt { get; init; }
+    public Guid? ExecutionClaimAttemptId { get; init; }
+    public DateTimeOffset? ProcessingStartedAt { get; init; }
     public DateTimeOffset? ProcessingFinishedAt { get; init; }
     public DateTimeOffset? CompletedAt { get; init; }
     public DateTimeOffset? FailedAt { get; init; }

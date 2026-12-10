@@ -58,7 +58,7 @@ public class DecisionProcessingJobTests
         completedAt.Offset.Should().Be(TimeZoneInfo.Local.GetUtcOffset(completedAt));
         executorMock.Verify(e => e.ExecuteAsync(BatchId, UserEmail, default), Times.Once);
         trackerMock.Verify(t => t.CompleteAsync(BatchId, It.IsAny<DateTimeOffset>()), Times.Once);
-        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
+        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()), Times.Once);
         trackerMock.VerifyNoOtherCalls();
         notificationMock.Verify(n => n.NotifyCompletedAsync(UserEmail,
             It.Is<DecisionProcessingSummary>(s => s.TotalDecisions == 10 && s.SucceededCount == 8 && s.FailedCount == 2),
@@ -116,7 +116,7 @@ public class DecisionProcessingJobTests
 
         executorMock.Verify(e => e.ExecuteAsync(BatchId, UserEmail, default), Times.Once);
         trackerMock.Verify(t => t.CompleteAsync(BatchId, It.IsAny<DateTimeOffset>()), Times.Once);
-        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
+        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()), Times.Once);
         trackerMock.VerifyNoOtherCalls();
         notificationMock.VerifyNoOtherCalls();
 
@@ -176,7 +176,7 @@ public class DecisionProcessingJobTests
         failure.Message.Should().Contain(exception.Message);
         executorMock.Verify(e => e.ExecuteAsync(BatchId, UserEmail, default), Times.Once);
         trackerMock.Verify(t => t.FailAsync(BatchId, It.IsAny<DateTimeOffset>(), failure.Message), Times.Once);
-        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
+        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()), Times.Once);
         trackerMock.VerifyNoOtherCalls();
         notificationMock.Verify(n => n.NotifyFailedAsync(UserEmail, null,
             It.Is<DateTimeOffset>(timestamp => timestamp.EqualsExact(failure.Timestamp)), failure.Message), Times.Once);
@@ -215,7 +215,7 @@ public class DecisionProcessingJobTests
         var expectedFailureMessage = exception.ToString()[..1024];
         executorMock.Verify(e => e.ExecuteAsync(BatchId, UserEmail, default), Times.Once);
         trackerMock.Verify(t => t.FailAsync(BatchId, It.IsAny<DateTimeOffset>(), expectedFailureMessage), Times.Once);
-        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
+        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()), Times.Once);
         trackerMock.VerifyNoOtherCalls();
         notificationMock.Verify(n => n.NotifyFailedAsync(UserEmail, null,
             It.Is<DateTimeOffset>(timestamp => timestamp.EqualsExact(failedAt)), expectedFailureMessage), Times.Once);
@@ -244,7 +244,7 @@ public class DecisionProcessingJobTests
         {
             persistence.ReturnsAsync(false);
         }
-        trackerMock.InSequence(sequence).Setup(t => t.TryRecordRecoveryDiagnosticAsync(BatchId, It.IsAny<string>()))
+        trackerMock.InSequence(sequence).Setup(t => t.TryRecordRecoveryDiagnosticAsync(BatchId, It.IsAny<Guid>(), It.IsAny<string>()))
             .ReturnsAsync(true);
 
         var job = new DecisionProcessingJob(executorMock.Object, trackerMock.Object, notificationMock.Object, logger);
@@ -262,8 +262,8 @@ public class DecisionProcessingJobTests
 
         executorMock.Verify(e => e.ExecuteAsync(BatchId, UserEmail, default), Times.Once);
         trackerMock.Verify(t => t.CompleteAsync(BatchId, It.IsAny<DateTimeOffset>()), Times.Once);
-        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
-        trackerMock.Verify(t => t.TryRecordRecoveryDiagnosticAsync(BatchId,
+        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()), Times.Once);
+        trackerMock.Verify(t => t.TryRecordRecoveryDiagnosticAsync(BatchId, It.IsAny<Guid>(),
             It.Is<string>(message => message.Contains("requires reconciliation") && message.Contains("Processing finished") &&
                 message.Contains(thrown.Which.Message))), Times.Once);
         trackerMock.VerifyNoOtherCalls();
@@ -324,7 +324,7 @@ public class DecisionProcessingJobTests
         failureMessage.Should().Contain(originalException.Message);
         executorMock.Verify(e => e.ExecuteAsync(BatchId, UserEmail, default), Times.Once);
         trackerMock.Verify(t => t.FailAsync(BatchId, It.IsAny<DateTimeOffset>(), failureMessage), Times.Once);
-        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
+        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()), Times.Once);
         trackerMock.VerifyNoOtherCalls();
         notificationMock.VerifyNoOtherCalls();
 
@@ -364,7 +364,7 @@ public class DecisionProcessingJobTests
         {
             persistence.ReturnsAsync(false);
         }
-        var recovery = trackerMock.InSequence(sequence).Setup(t => t.TryRecordRecoveryDiagnosticAsync(BatchId, It.IsAny<string>()));
+        var recovery = trackerMock.InSequence(sequence).Setup(t => t.TryRecordRecoveryDiagnosticAsync(BatchId, It.IsAny<Guid>(), It.IsAny<string>()));
         if (diagnosticThrows)
         {
             recovery.ThrowsAsync(diagnosticError);
@@ -379,10 +379,10 @@ public class DecisionProcessingJobTests
             .Should().ThrowAsync<InvalidOperationException>();
 
         thrown.Which.Should().BeSameAs(original);
-        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
+        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()), Times.Once);
         trackerMock.Verify(t => t.FailAsync(BatchId, It.IsAny<DateTimeOffset>(),
             It.Is<string>(message => message.Contains(original.Message))), Times.Once);
-        trackerMock.Verify(t => t.TryRecordRecoveryDiagnosticAsync(BatchId,
+        trackerMock.Verify(t => t.TryRecordRecoveryDiagnosticAsync(BatchId, It.IsAny<Guid>(),
             It.Is<string>(message => message.Contains("requires reconciliation") && message.Contains(original.Message))), Times.Once);
         trackerMock.VerifyNoOtherCalls();
         notificationMock.VerifyNoOtherCalls();
@@ -403,12 +403,12 @@ public class DecisionProcessingJobTests
         var trackerMock = new Mock<IDecisionBatchTracker>(MockBehavior.Strict);
         var notificationMock = new Mock<IDecisionBatchNotificationService>(MockBehavior.Strict);
         var logger = new TestLogger<DecisionProcessingJob>();
-        trackerMock.Setup(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<DateTimeOffset>())).ReturnsAsync(false);
+        trackerMock.Setup(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>())).ReturnsAsync(false);
         var job = new DecisionProcessingJob(executorMock.Object, trackerMock.Object, notificationMock.Object, logger);
 
         await job.ExecuteAsync(BatchId, UserEmail);
 
-        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<DateTimeOffset>()), Times.Once);
+        trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()), Times.Once);
         trackerMock.VerifyNoOtherCalls();
         executorMock.VerifyNoOtherCalls();
         notificationMock.VerifyNoOtherCalls();
@@ -436,7 +436,7 @@ public class DecisionProcessingJobTests
     private static Mock<IDecisionBatchTracker> CreateTrackerMock()
     {
         var trackerMock = new Mock<IDecisionBatchTracker>(MockBehavior.Strict);
-        trackerMock.Setup(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<DateTimeOffset>())).ReturnsAsync(true);
+        trackerMock.Setup(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>())).ReturnsAsync(true);
         return trackerMock;
     }
 

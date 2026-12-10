@@ -71,19 +71,19 @@ public class InMemoryDecisionBatchTrackerTests
     {
         var tracker = CreateTracker();
         var abandoned = (await tracker.StartAsync(Reviewer, Now.AddMinutes(-20), Snapshot))!;
-        Assert.IsFalse(await tracker.TryClaimAsync(abandoned.BatchId, Reviewer, Now));
+        Assert.IsFalse(await tracker.TryClaimAsync(abandoned.BatchId, Reviewer, Guid.NewGuid(), Now));
         Assert.IsTrue(await tracker.CancelUnclaimedAsync(abandoned.BatchId, "Abandoned before dispatch."));
         Assert.IsFalse(await tracker.TryBeginDispatchAsync(abandoned.BatchId, Now));
 
         var current = (await tracker.StartAsync(Reviewer, Now, Snapshot))!;
-        Assert.IsFalse(await tracker.TryClaimAsync(abandoned.BatchId, Reviewer, Now));
+        Assert.IsFalse(await tracker.TryClaimAsync(abandoned.BatchId, Reviewer, Guid.NewGuid(), Now));
         Assert.IsTrue(await tracker.TryBeginDispatchAsync(current.BatchId, Now));
         Assert.IsFalse(await tracker.TryBeginDispatchAsync(current.BatchId, Now));
-        Assert.IsFalse(await tracker.TryClaimAsync(current.BatchId, OtherReviewer, Now));
+        Assert.IsFalse(await tracker.TryClaimAsync(current.BatchId, OtherReviewer, Guid.NewGuid(), Now));
 
         var claims = await RaceAsync(
-            () => tracker.TryClaimAsync(current.BatchId, Reviewer, Now),
-            () => tracker.TryClaimAsync(current.BatchId, Reviewer, Now));
+            () => tracker.TryClaimAsync(current.BatchId, Reviewer, Guid.NewGuid(), Now),
+            () => tracker.TryClaimAsync(current.BatchId, Reviewer, Guid.NewGuid(), Now));
         Assert.AreEqual(1, claims.Count(claim => claim));
         Assert.IsFalse(await tracker.CancelUnclaimedAsync(current.BatchId, "Claimed execution must stay owned."));
         Assert.AreEqual(current.BatchId, (await tracker.GetCurrentAsync(Reviewer))!.BatchId);
@@ -96,7 +96,7 @@ public class InMemoryDecisionBatchTrackerTests
         var tracker = CreateTracker();
         var first = (await tracker.StartAsync(Reviewer, Now, Snapshot))!;
         await tracker.TryBeginDispatchAsync(first.BatchId, Now);
-        await tracker.TryClaimAsync(first.BatchId, Reviewer, Now);
+        await tracker.TryClaimAsync(first.BatchId, Reviewer, Guid.NewGuid(), Now);
 
         var outcomes = await RaceAsync(
             () => tracker.CompleteAsync(first.BatchId, Now.AddSeconds(1)),
@@ -112,7 +112,7 @@ public class InMemoryDecisionBatchTrackerTests
         var second = (await tracker.StartAsync(Reviewer, Now.AddSeconds(2), Snapshot))!;
         Assert.IsFalse(await tracker.CompleteAsync(first.BatchId, Now));
         Assert.IsFalse(await tracker.FailAsync(first.BatchId, Now, "Stale failure."));
-        Assert.IsFalse(await tracker.TryClaimAsync(first.BatchId, Reviewer, Now));
+        Assert.IsFalse(await tracker.TryClaimAsync(first.BatchId, Reviewer, Guid.NewGuid(), Now));
         Assert.AreEqual(finished, await tracker.SetJobIdAsync(first.BatchId, "job-1"));
         await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => tracker.SetJobIdAsync(first.BatchId, "conflict"));
         Assert.AreEqual(second, await tracker.GetCurrentAsync(Reviewer));
@@ -123,12 +123,13 @@ public class InMemoryDecisionBatchTrackerTests
     {
         var tracker = CreateTracker();
         var first = (await tracker.StartAsync(Reviewer, Now, Snapshot))!;
+        var claimAttemptId = Guid.NewGuid();
         await tracker.TryBeginDispatchAsync(first.BatchId, Now);
-        await tracker.TryClaimAsync(first.BatchId, Reviewer, Now);
+        await tracker.TryClaimAsync(first.BatchId, Reviewer, claimAttemptId, Now);
         Assert.IsTrue(await tracker.CompleteAsync(first.BatchId, Now));
         var second = (await tracker.StartAsync(Reviewer, Now, Snapshot))!;
 
-        Assert.IsFalse(await tracker.TryRecordRecoveryDiagnosticAsync(first.BatchId, "Late recovery."));
+        Assert.IsFalse(await tracker.TryRecordRecoveryDiagnosticAsync(first.BatchId, claimAttemptId, "Late recovery."));
         var attached = await tracker.SetJobIdAsync(first.BatchId, "late-job");
 
         Assert.AreEqual(first.BatchId, attached.BatchId);
@@ -143,14 +144,17 @@ public class InMemoryDecisionBatchTrackerTests
     {
         var tracker = CreateTracker();
         var batch = (await tracker.StartAsync(Reviewer, Now, Snapshot))!;
+        var claimAttemptId = Guid.NewGuid();
         await tracker.TryBeginDispatchAsync(batch.BatchId, Now);
-        Assert.IsFalse(await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, "Unclaimed."));
-        Assert.IsTrue(await tracker.TryClaimAsync(batch.BatchId, Reviewer, Now));
+        Assert.IsFalse(await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, claimAttemptId, "Unclaimed."));
+        Assert.IsTrue(await tracker.TryClaimAsync(batch.BatchId, Reviewer, claimAttemptId, Now));
         var claimed = (await tracker.GetByBatchIdAsync(batch.BatchId))!;
+        Assert.AreEqual(claimAttemptId, claimed.ExecutionClaimAttemptId);
         var diagnostic = "Processing requires reconciliation. " + new string('x', 1024);
 
-        Assert.IsTrue(await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, diagnostic));
-        Assert.IsFalse(await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, "Overwriting diagnostic."));
+        Assert.IsFalse(await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, Guid.NewGuid(), "Different claim."));
+        Assert.IsTrue(await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, claimAttemptId, diagnostic));
+        Assert.IsFalse(await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, claimAttemptId, "Overwriting diagnostic."));
         Assert.AreEqual(claimed with { FailureMessage = diagnostic[..1024] }, await tracker.GetCurrentAsync(Reviewer));
     }
 

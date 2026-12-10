@@ -21,9 +21,26 @@ public class DecisionProcessingJob(
     [AutomaticRetry(Attempts = 0)]
     public async Task ExecuteAsync(int batchId, string userEmail, PerformContext? context = null)
     {
-        if (!await tracker.TryClaimAsync(batchId, userEmail, DateTimeOffset.Now))
+        var claimAttemptId = Guid.NewGuid();
+        try
         {
-            return;
+            if (!await tracker.TryClaimAsync(batchId, userEmail, claimAttemptId, DateTimeOffset.Now))
+            {
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!await HasUnstartedClaimAsync(batchId, userEmail, claimAttemptId))
+            {
+                logger.LogError(ex, "Could not confirm execution claim {ClaimAttemptId} for decision batch {BatchId}",
+                    claimAttemptId, batchId);
+                await TryRecordRecoveryDiagnosticAsync(batchId, claimAttemptId, "The execution claim could not be confirmed.", ex);
+                throw;
+            }
+
+            logger.LogWarning(ex, "Recovered execution claim {ClaimAttemptId} for decision batch {BatchId} from durable state",
+                claimAttemptId, batchId);
         }
 
         if (context is not null)
@@ -71,7 +88,7 @@ public class DecisionProcessingJob(
             }
             else
             {
-                await TryRecordRecoveryDiagnosticAsync(batchId, "Processing stopped with an error.", ex);
+                await TryRecordRecoveryDiagnosticAsync(batchId, claimAttemptId, "Processing stopped with an error.", ex);
             }
 
             throw;
@@ -88,18 +105,35 @@ public class DecisionProcessingJob(
         catch (Exception ex)
         {
             logger.LogError(ex, "Failed to record completion for decision batch {BatchId}", batchId);
-            await TryRecordRecoveryDiagnosticAsync(batchId, "Processing finished, but the final status could not be confirmed.", ex);
+            await TryRecordRecoveryDiagnosticAsync(batchId, claimAttemptId,
+                "Processing finished, but the final status could not be confirmed.", ex);
             throw;
         }
 
         await TryNotifyCompletedAsync(userEmail, summary, completedAt);
     }
 
-    private async Task TryRecordRecoveryDiagnosticAsync(int batchId, string context, Exception exception)
+    private async Task<bool> HasUnstartedClaimAsync(int batchId, string userEmail, Guid claimAttemptId)
     {
         try
         {
-            await tracker.TryRecordRecoveryDiagnosticAsync(batchId, $"The batch outcome requires reconciliation. {context} {exception}");
+            var batch = await tracker.GetCurrentAsync(userEmail);
+            return batch is { IsTerminal: false, ProcessingStartedAt: null, ProcessingFinishedAt: null } &&
+                batch.BatchId == batchId && batch.ExecutionClaimAttemptId == claimAttemptId;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to read the execution claim for decision batch {BatchId}", batchId);
+            return false;
+        }
+    }
+
+    private async Task TryRecordRecoveryDiagnosticAsync(int batchId, Guid claimAttemptId, string context, Exception exception)
+    {
+        try
+        {
+            await tracker.TryRecordRecoveryDiagnosticAsync(batchId, claimAttemptId,
+                $"The batch outcome requires reconciliation. {context} {exception}");
         }
         catch (Exception ex)
         {

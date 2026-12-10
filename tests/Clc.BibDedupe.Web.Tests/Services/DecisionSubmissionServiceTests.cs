@@ -225,17 +225,19 @@ public class DecisionSubmissionServiceTests
     }
 
     [TestMethod]
-    public async Task Lost_Dispatch_Marker_Acknowledgement_Does_Not_Enqueue()
+    public async Task Lost_Dispatch_Marker_Acknowledgement_Cancels_Without_Enqueueing()
     {
         SetupReservation(Reserved);
         _tracker.Setup(t => t.TryBeginDispatchAsync(Reserved.BatchId, It.IsAny<DateTimeOffset>()))
-            .ThrowsAsync(new InvalidOperationException());
-        _tracker.Setup(t => t.GetByBatchIdAsync(Reserved.BatchId)).ThrowsAsync(new InvalidOperationException());
+            .ThrowsAsync(new InvalidOperationException("Dispatch marker acknowledgement lost."));
+        _tracker.Setup(t => t.CancelUnclaimedAsync(Reserved.BatchId, It.IsAny<string>())).ReturnsAsync(true);
 
         AssertUnavailable(await Service.SubmitAsync(UserEmail, Snapshot));
 
         _jobs.VerifyNoOtherCalls();
-        _tracker.Verify(t => t.CancelUnclaimedAsync(It.IsAny<int>(), It.IsAny<string>()), Times.Never);
+        _tracker.Verify(t => t.CancelUnclaimedAsync(Reserved.BatchId,
+            It.Is<string>(message => message.Contains("Dispatch marker acknowledgement lost."))), Times.Once);
+        _tracker.Verify(t => t.GetByBatchIdAsync(It.IsAny<int>()), Times.Never);
     }
 
     private void SetupReservation(DecisionBatchStatus? status)

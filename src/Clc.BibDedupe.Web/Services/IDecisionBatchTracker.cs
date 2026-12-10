@@ -10,8 +10,8 @@ public interface IDecisionBatchTracker
     Task<bool> TryBeginDispatchAsync(int batchId, DateTimeOffset dispatchStartedAt);
     Task<DecisionBatchStatus> SetJobIdAsync(int batchId, string jobId);
     Task<bool> CancelUnclaimedAsync(int batchId, string failureMessage);
-    Task<bool> TryClaimAsync(int batchId, string userEmail, DateTimeOffset executionStartedAt);
+    Task<bool> TryClaimAsync(int batchId, string userEmail, Guid claimAttemptId, DateTimeOffset executionStartedAt);
     Task<bool> CompleteAsync(int batchId, DateTimeOffset completedAt);
     Task<bool> FailAsync(int batchId, DateTimeOffset failedAt, string errorMessage);
-    Task<bool> TryRecordRecoveryDiagnosticAsync(int batchId, string diagnostic);
+    Task<bool> TryRecordRecoveryDiagnosticAsync(int batchId, Guid claimAttemptId, string diagnostic);
 }
