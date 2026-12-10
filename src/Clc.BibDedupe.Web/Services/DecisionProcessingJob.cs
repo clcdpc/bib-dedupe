@@ -132,17 +132,18 @@ public class DecisionProcessingJob(
             throw new InvalidOperationException($"Decision batch {batchId} is awaiting recovery. See Batch History for the saved diagnostic.");
         }
 
-        bool previouslyFailed;
+        bool earlierAttemptNeedsRecovery;
         try
         {
-            // The current state is Processing by the time a requeued job reaches this check.
+            // Hangfire writes the current Processing state before invoking the worker.
             var history = context.Storage?.GetMonitoringApi()?.JobDetails(jobId)?.History;
             if (history is not { Count: > 0 })
             {
                 throw new InvalidOperationException($"The state history of Hangfire job {jobId} is unavailable.");
             }
 
-            previouslyFailed = history.Any(state => state.StateName == FailedState.StateName);
+            earlierAttemptNeedsRecovery = history.Any(state => state.StateName == FailedState.StateName) ||
+                history.Count(state => state.StateName == ProcessingState.StateName) > 1;
         }
         catch (Exception ex)
         {
@@ -150,9 +151,9 @@ public class DecisionProcessingJob(
             throw;
         }
 
-        if (previouslyFailed)
+        if (earlierAttemptNeedsRecovery)
         {
-            throw new InvalidOperationException($"Decision batch {batchId} is awaiting recovery after an earlier Hangfire failure. See Batch History for its current status.");
+            throw new InvalidOperationException($"Decision batch {batchId} is awaiting recovery after a failed or interrupted Hangfire attempt. See Batch History for its current status.");
         }
     }
 

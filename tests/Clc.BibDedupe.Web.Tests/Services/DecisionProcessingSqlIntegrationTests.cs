@@ -33,6 +33,7 @@ public class DecisionProcessingSqlIntegrationTests
     private const string Reviewer = "reviewer@example.test";
     private const string OtherReviewer = "other@example.test";
     private const string ProcessingReplyLock = "test-pause-processing-reply";
+    private const string CrashWorkerConnectionVariable = "BIB_DEDUPE_TEST_CRASH_WORKER_CONNECTION";
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30);
 
     [TestMethod]
@@ -636,6 +637,115 @@ public class DecisionProcessingSqlIntegrationTests
             terminalFailure ? Times.Once() : Times.Never());
         notifications.VerifyNoOtherCalls();
     }
+
+    [TestMethod]
+    public async Task Hangfire_Redelivery_After_Worker_Crash_Requires_Reconciliation()
+    {
+        // The same test runs the first worker in a separate process so it can be killed after SQL commits.
+        var childConnection = Environment.GetEnvironmentVariable(CrashWorkerConnectionVariable);
+        if (childConnection is not null)
+        {
+            await using var processingDb = new SqlConnection(childConnection);
+            await using var trackingDb = new SqlConnection(childConnection);
+            var childWorker = new DecisionProcessingJob(new SqlDecisionProcessingExecutor(processingDb),
+                new SqlDecisionBatchTracker(trackingDb), Mock.Of<IDecisionBatchNotificationService>(),
+                NullLogger<DecisionProcessingJob>.Instance);
+            using var server = StartWorker(CreateCrashTestStorage(childConnection), childWorker, new PerformedJobs());
+            await Task.Delay(TestTimeout * 2);
+            Assert.Fail("The test did not stop the worker process.");
+        }
+
+        await using var database = await SqlTestDatabase.CreateAsync();
+        await using var db = database.CreateConnection();
+        await CreateSchemaAsync(db, "none", pauseProcessingReply: true);
+        await db.ExecuteAsync("""
+            INSERT INTO Polaris.PolarisUsers VALUES (1, @Reviewer, 1);
+            INSERT INTO BibDedupe.DecisionQueue (UserEmail, LeftBibId, RightBibId, ActionId)
+            VALUES (@Reviewer, 10, 20, 1);
+            """, new { Reviewer });
+        var storage = CreateCrashTestStorage(database.ConnectionString);
+        var client = new BackgroundJobClient(storage);
+        var tracker = new SqlDecisionBatchTracker(db);
+        var submission = new DecisionSubmissionService(tracker, new SqlDecisionProcessingExecutor(db), client,
+            NullLogger<DecisionSubmissionService>.Instance);
+        var started = await submission.SubmitAsync(Reviewer, await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer));
+        started.Success.Should().BeTrue();
+        var batch = started.BatchStatus!;
+
+        await using (var blocker = database.CreateConnection())
+        {
+            await blocker.OpenAsync();
+            (await blocker.QuerySingleAsync<int>("""
+                DECLARE @Result int;
+                EXEC @Result = sys.sp_getapplock @Resource = @Resource, @LockMode = 'Exclusive', @LockOwner = 'Session';
+                SELECT @Result;
+                """, new { Resource = ProcessingReplyLock })).Should().BeGreaterThanOrEqualTo(0);
+            await StopWorkerAfterProcessingAsync(database.ConnectionString, tracker, batch.BatchId);
+        }
+
+        var monitoring = storage.GetMonitoringApi();
+        monitoring.JobDetails(batch.JobId).History.Select(state => state.StateName)
+            .Should().Equal(ProcessingState.StateName, EnqueuedState.StateName);
+        var interrupted = (await tracker.GetByBatchIdAsync(batch.BatchId))!;
+        interrupted.JobId.Should().Be(batch.JobId);
+        interrupted.IsTerminal.Should().BeFalse();
+        interrupted.FailureMessage.Should().BeNull();
+        interrupted.ExecutionClaimAttemptId.Should().NotBeNull();
+        var claimId = interrupted.ExecutionClaimAttemptId!.Value;
+        const string resultQuery = """
+            SELECT ResultId, LeftBibId, RightBibId, ActionId, Succeeded, ProcessedAt
+            FROM BibDedupe.DecisionBatchResults WHERE BatchId = @BatchId ORDER BY ResultId;
+            """;
+        var results = await db.QueryAsync<(int Id, int Left, int Right, int Action, bool Succeeded, DateTime ProcessedAt)>(
+            resultQuery, new { batch.BatchId });
+        var result = results.Should().ContainSingle().Which;
+        (result.Left, result.Right, result.Action, result.Succeeded).Should().Be((10, 20, 1, true));
+        var processing = await tracker.GetSuccessfulProcessingAsync(batch.BatchId, Reviewer, claimId);
+        processing.Should().BeEquivalentTo(new DecisionProcessingSummary { TotalDecisions = 1, SucceededCount = 1, FailedCount = 0 });
+        var queue = await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer);
+        queue.Should().BeEmpty();
+
+        await using var retryDb = database.CreateConnection();
+        var executor = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
+        var notifications = new Mock<IDecisionBatchNotificationService>(MockBehavior.Strict);
+        var worker = new DecisionProcessingJob(executor.Object, new SqlDecisionBatchTracker(retryDb), notifications.Object,
+            NullLogger<DecisionProcessingJob>.Instance);
+
+        async Task<Exception?> RunJobAsync(string expectedState)
+        {
+            var observer = new PerformedJobs();
+            using var server = StartWorker(storage, worker, observer);
+            var error = await observer.WaitAsync(batch.JobId);
+            (await ReadFinalHangfireStateAsync(storage, batch.JobId)).Should().Be(expectedState);
+            return error?.GetBaseException();
+        }
+
+        var retryError = await RunJobAsync(FailedState.StateName);
+        retryError.Should().BeOfType<InvalidOperationException>().Which.Message
+            .Should().Contain($"Decision batch {batch.BatchId}").And.Contain("failed or interrupted");
+        monitoring.JobDetails(batch.JobId).History.Select(state => state.StateName)
+            .Should().Equal(FailedState.StateName, ProcessingState.StateName, ProcessingState.StateName, EnqueuedState.StateName);
+        (await tracker.GetByBatchIdAsync(batch.BatchId)).Should().Be(interrupted);
+        (await submission.SubmitAsync(Reviewer, queue)).Should().BeEquivalentTo(DecisionSubmissionResult.AlreadyInProgress(interrupted));
+
+        (await tracker.CompleteAsync(batch.BatchId, interrupted.ProcessingFinishedAt!.Value)).Should().BeTrue();
+        var reconciled = (await tracker.GetByBatchIdAsync(batch.BatchId))!;
+        reconciled.CompletedAt.Should().Be(interrupted.ProcessingFinishedAt);
+        (await tracker.GetCurrentAsync(Reviewer)).Should().BeNull();
+        client.Requeue(batch.JobId, FailedState.StateName).Should().BeTrue();
+        (await RunJobAsync(SucceededState.StateName)).Should().BeNull();
+        (await tracker.GetByBatchIdAsync(batch.BatchId)).Should().Be(reconciled);
+
+        (await tracker.GetSuccessfulProcessingAsync(batch.BatchId, Reviewer, claimId)).Should().BeEquivalentTo(processing);
+        (await db.QueryAsync<(int Id, int Left, int Right, int Action, bool Succeeded, DateTime ProcessedAt)>(
+            resultQuery, new { batch.BatchId })).Should().Equal(results);
+        (await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer)).Should().BeEmpty();
+        (await db.QueryAsync<string>("SELECT Operation FROM Polaris.CatalogEffects ORDER BY Id"))
+            .Should().Equal("UnIndexBib", "Cat_ReassignBibRecordLinks", "IndexBib");
+        executor.VerifyNoOtherCalls();
+        notifications.VerifyNoOtherCalls();
+    }
+
 
     [DataTestMethod]
     [DataRow(true, "2026-11-01T01:30:00.0012345-04:00", false, DisplayName = "Lost completion acknowledgement preserves the first fall-back instant")]
@@ -2918,6 +3028,56 @@ public class DecisionProcessingSqlIntegrationTests
             WorkerCount = 1,
             IsLightweightServer = true
         }, storage);
+
+    private static SqlServerStorage CreateCrashTestStorage(string connectionString) => new(connectionString, new SqlServerStorageOptions
+    {
+        PrepareSchemaIfNecessary = true,
+        TryAutoDetectSchemaDependentOptions = false,
+        SlidingInvisibilityTimeout = TimeSpan.FromSeconds(6),
+        QueuePollInterval = TimeSpan.Zero
+    });
+
+    private static async Task StopWorkerAfterProcessingAsync(string connectionString, SqlDecisionBatchTracker tracker, int batchId)
+    {
+        var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        var testType = typeof(DecisionProcessingSqlIntegrationTests);
+        start.ArgumentList.Add("vstest");
+        start.ArgumentList.Add(testType.Assembly.Location);
+        start.ArgumentList.Add($"--TestCaseFilter:FullyQualifiedName={testType.FullName}.{nameof(Hangfire_Redelivery_After_Worker_Crash_Requires_Reconciliation)}");
+        start.Environment[CrashWorkerConnectionVariable] = connectionString;
+
+        using var process = Process.Start(start)!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        var errors = process.StandardError.ReadToEndAsync();
+        try
+        {
+            using var timeout = new CancellationTokenSource(TestTimeout);
+            while ((await tracker.GetByBatchIdAsync(batchId))!.ProcessingFinishedAt is null)
+            {
+                if (process.HasExited)
+                {
+                    Assert.Fail($"The isolated worker exited before SQL finished. {await output} {await errors}");
+                }
+
+                await Task.Delay(50, timeout.Token);
+            }
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync();
+            }
+        }
+    }
+
 
     private static async Task<string> ReadFinalHangfireStateAsync(SqlServerStorage storage, string jobId)
     {
