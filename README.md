@@ -150,6 +150,8 @@ Decision batch timestamps and new result timestamps use the app and worker hosts
 
 An explicit reviewer validation error before catalog work is an ordinary item failure, so the batch can proceed to the next decision. An unexpected merge error requires reconciliation once catalog work may have started. This includes unindexing, reindexing after a commit, and failures to persist merge history or results. The worker stops at that decision and retains the claim. A transaction rollback alone cannot confirm the effects of the catalog calls.
 
+Polaris can remove a bibliographic record immediately or retain it in Deleted status until purging. The merge verifies the losing record before committing. It accepts `(recordDeleted, recordMarkedForDeletion)` of `(1, 0)` when the row is absent, or `(0, 1)` when the row has `RecordStatusID = 4` (Deleted). Every other flag combination or disagreement with the catalog stops the batch for reconciliation. The public guides describe the catalog states and status column. Confirm the procedure's outputs for the installed Polaris build and retention settings on an authorized nonproduction instance before deployment. [Polaris cataloging guide](https://documentation.iii.com/polaris/6.7/PolarisStaffHelp/Cataloging/PKmanaging/Cleaning_Up_the_Catalog.htm), [Polaris database columns](https://documentation.iii.com/polaris/SimplyReports/7.3/Content/SimplyReportsHelp/DataCol.htm)
+
 Inspect the exact batch and its result rows before any recovery write. The SQL examples assume a privileged operator connected to the application database.
 
 ```sql

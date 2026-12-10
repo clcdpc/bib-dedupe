@@ -10,7 +10,13 @@ namespace Clc.BibDedupe.Web.Services;
 
 public class SqlDecisionStore(IDbConnection db) : IDecisionStore
 {
-    public Task AddAsync(string userId, PairDecision decision) => SaveAsync(userId, decision, updateOnly: false);
+    public async Task AddAsync(string userId, PairDecision decision)
+    {
+        if (!await SaveAsync(userId, decision, updateOnly: false))
+        {
+            throw new DecisionConflictException(decision.Pair.LeftBibId, "This pair has already been processed. Refresh the review page.");
+        }
+    }
 
     public Task<bool> UpdateAsync(string userId, PairDecision decision) => SaveAsync(userId, decision, updateOnly: true);
 
@@ -68,7 +74,12 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
             IF @Changed = 0 AND @UpdateOnly = 0
             BEGIN
                 INSERT INTO BibDedupe.DecisionQueue (UserEmail, LeftBibId, RightBibId, ActionId)
-                VALUES (@UserEmail, @LeftBibId, @RightBibId, @ActionId);
+                SELECT @UserEmail, @LeftBibId, @RightBibId, @ActionId
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM BibDedupe.PairDecisions
+                    WHERE (KeptBibId = @LeftBibId AND DeletedBibId = @RightBibId)
+                       OR (KeptBibId = @RightBibId AND DeletedBibId = @LeftBibId)
+                );
                 SET @Changed = @@ROWCOUNT;
             END;
             SELECT @Changed;

@@ -32,6 +32,13 @@ public class SqlDecisionStoreTests
                 PRIMARY KEY (UserEmail, LeftBibId, RightBibId)
             );
 
+            CREATE TABLE BibDedupe.PairDecisions (
+                UserEmail NVARCHAR(256) NOT NULL,
+                KeptBibId INT NOT NULL,
+                DeletedBibId INT NULL,
+                ActionId INT NOT NULL
+            );
+
             CREATE TABLE BibDedupe.DecisionBatches (
                 BatchId INT IDENTITY PRIMARY KEY,
                 UserEmail NVARCHAR(256) NOT NULL,
@@ -95,6 +102,31 @@ public class SqlDecisionStoreTests
             new QueueEntry(OtherEmail, 40, 20, (int)BibDupePairAction.KeepLeft),
             new QueueEntry(UserEmail, 50, 20, (int)BibDupePairAction.KeepLeft)
         });
+    }
+
+    [DataTestMethod]
+    [DataRow(BibDupePairAction.KeepLeft, 10, 20, true)]
+    [DataRow(BibDupePairAction.KeepRight, 20, 10, false)]
+    [DataRow(BibDupePairAction.NotDuplicate, 10, 20, false)]
+    [DataRow(BibDupePairAction.Skip, 10, 20, true)]
+    public async Task AddAsync_Blocks_Inserts_For_Global_History_And_Preserves_Queued_Updates(
+        BibDupePairAction action, int keptBibId, int deletedBibId, bool noCount)
+    {
+        await _connection.ExecuteAsync(noCount ? "SET NOCOUNT ON;" : "SET NOCOUNT OFF;");
+        await _store.AddAsync(OtherEmail, CreateDecision(10, 20, BibDupePairAction.Skip));
+        await _connection.ExecuteAsync("""
+            INSERT INTO BibDedupe.PairDecisions (UserEmail, KeptBibId, DeletedBibId, ActionId)
+            VALUES (@OtherEmail, @KeptBibId, @DeletedBibId, @ActionId);
+            """, new { OtherEmail, KeptBibId = keptBibId, DeletedBibId = deletedBibId, ActionId = (int)action });
+
+        var conflict = await Assert.ThrowsExceptionAsync<DecisionConflictException>(() =>
+            _store.AddAsync(UserEmail, CreateDecision(10, 20, BibDupePairAction.KeepRight)));
+        conflict.Message.Should().Contain("already been processed");
+        (await _store.CountAsync(UserEmail)).Should().Be(0);
+
+        (await _store.UpdateAsync(OtherEmail, CreateDecision(10, 20, BibDupePairAction.NotDuplicate))).Should().BeTrue();
+        await _store.AddAsync(UserEmail, CreateDecision(30, 40, BibDupePairAction.Skip));
+        (await _store.CountAsync(UserEmail)).Should().Be(1);
     }
 
     [TestMethod]

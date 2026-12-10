@@ -142,7 +142,7 @@ public class DecisionBatchMigrationTests
             await admin.ExecuteAsync($"""
                 USE [{polarisDatabase}];
                 CREATE TABLE Polaris.BibliographicRecords
-                    (BibliographicRecordID int PRIMARY KEY, BrowseTitle nvarchar(100), BrowseAuthor nvarchar(100));
+                    (BibliographicRecordID int PRIMARY KEY, BrowseTitle nvarchar(100), BrowseAuthor nvarchar(100), RecordStatusID int);
                 CREATE TABLE Polaris.MARCTypeOfMaterial (MARCTypeOfMaterialID int PRIMARY KEY, Description nvarchar(100));
                 CREATE TABLE Polaris.SysHoldRequests (BibliographicRecordID int, SysHoldStatusID int);
                 """);

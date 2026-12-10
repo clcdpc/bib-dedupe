@@ -77,7 +77,7 @@ public class ReviewControllerTests
             reviewPageServiceMock,
             navigationServiceMock);
 
-        var result = await controller.Resolve("InvalidAction", 10, 20);
+        var result = await controller.Resolve("InvalidAction", 10, 20, false);
 
         result.Should().BeOfType<BadRequestResult>();
     }
@@ -100,9 +100,32 @@ public class ReviewControllerTests
             reviewPageServiceMock,
             navigationServiceMock);
 
-        var result = await controller.Resolve("999", 10, 20);
+        var result = await controller.Resolve("999", 10, 20, false);
 
         result.Should().BeOfType<BadRequestResult>();
+    }
+
+    [DataTestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Resolve_Requires_A_Valid_Review_Mode(bool malformed)
+    {
+        var controller = CreateController(
+            new Mock<IBibDupePairRepository>(MockBehavior.Strict),
+            new Mock<IDecisionStore>(MockBehavior.Strict),
+            new Mock<ICurrentPairStore>(MockBehavior.Strict),
+            new Mock<IPairAssignmentStore>(MockBehavior.Strict),
+            new Mock<IReviewPageService>(MockBehavior.Strict),
+            new Mock<IPostDecisionNavigationService>(MockBehavior.Strict));
+        if (malformed)
+        {
+            controller.ModelState.AddModelError("isReReview", "The value is invalid.");
+        }
+
+        var result = await controller.Resolve("KeepLeft", 10, 20, malformed ? false : null);
+
+        var badRequest = result.Should().BeOfType<BadRequestObjectResult>().Subject;
+        ToDictionary(badRequest.Value!)["error"].Should().Be("Refresh the review page and try again.");
     }
 
     [TestMethod]
@@ -146,7 +169,7 @@ public class ReviewControllerTests
             reviewPageServiceMock,
             navigationServiceMock);
 
-        var result = await controller.Resolve("KeepLeft", 10, 20);
+        var result = await controller.Resolve("KeepLeft", 10, 20, false);
 
         var ok = result.Should().BeOfType<OkObjectResult>().Subject;
         var payload = ToDictionary(ok.Value!);
@@ -173,9 +196,6 @@ public class ReviewControllerTests
         var reviewPageServiceMock = new Mock<IReviewPageService>(MockBehavior.Strict);
         var navigationServiceMock = new Mock<IPostDecisionNavigationService>(MockBehavior.Strict);
 
-        repositoryMock
-            .Setup(r => r.GetByBibIdsAsync(10, 20, UserEmail, true))
-            .ReturnsAsync((BibDupePair?)null);
         decisionStoreMock
             .Setup(s => s.GetAsync(UserEmail, 10, 20))
             .ReturnsAsync(new PairDecision { Pair = new BibDupePair { LeftBibId = 10, RightBibId = 20 }, Action = BibDupePairAction.Skip });
@@ -209,7 +229,7 @@ public class ReviewControllerTests
             reviewPageServiceMock,
             navigationServiceMock);
 
-        var result = await controller.Resolve("KeepLeft", 10, 20);
+        var result = await controller.Resolve("KeepLeft", 10, 20, true);
 
         var ok = result.Should().BeOfType<OkObjectResult>().Subject;
         var payload = ToDictionary(ok.Value!);
@@ -220,6 +240,8 @@ public class ReviewControllerTests
         pairAssignmentStoreMock.VerifyAll();
         currentPairStoreMock.VerifyAll();
         decisionStoreMock.VerifyAll();
+        navigationServiceMock.VerifyAll();
+        repositoryMock.VerifyNoOtherCalls();
     }
 
     [DataTestMethod]
@@ -255,7 +277,7 @@ public class ReviewControllerTests
             reviewPageServiceMock,
             navigationServiceMock);
 
-        var result = await controller.Resolve("KeepLeft", 10, 20);
+        var result = await controller.Resolve("KeepLeft", 10, 20, false);
 
         var conflict = result.Should().BeOfType<ConflictObjectResult>().Subject;
         conflict.StatusCode.Should().Be(StatusCodes.Status409Conflict);

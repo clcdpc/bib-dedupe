@@ -49,35 +49,44 @@ public class ReviewController(
     public async Task<IActionResult> Resolve(
         [FromForm] string action,
         [FromForm] int leftBibId,
-        [FromForm] int rightBibId)
+        [FromForm] int rightBibId,
+        [FromForm] bool? isReReview)
     {
+        if (isReReview is not bool reReview || !ModelState.IsValid)
+        {
+            return BadRequest(new { error = "Refresh the review page and try again." });
+        }
+
         if (!Enum.TryParse(action, out BibDupePairAction parsed) || !Enum.IsDefined(parsed))
         {
             return BadRequest();
         }
 
         var userEmail = User.GetEmail();
-        var pair = await repository.GetByBibIdsAsync(leftBibId, rightBibId, userEmail);
-        var decision = pair is not null
-            ? CreateDecisionFromPair(pair, parsed)
-            : await decisionStore.GetAsync(userEmail, leftBibId, rightBibId);
-
-        var isReReview = pair is null;
         try
         {
-            if (decision is null)
+            if (reReview)
             {
-                return Conflict(new { error = "Pair is not available for this user." });
-            }
+                var decision = await decisionStore.GetAsync(userEmail, leftBibId, rightBibId);
+                if (decision is not null)
+                {
+                    decision.Action = parsed;
+                }
 
-            decision.Action = parsed;
-            if (!isReReview)
-            {
-                await decisionStore.AddAsync(userEmail, decision);
+                if (decision is null || !await decisionStore.UpdateAsync(userEmail, decision))
+                {
+                    return Conflict(new { error = "Pair is no longer in your decision queue." });
+                }
             }
-            else if (!await decisionStore.UpdateAsync(userEmail, decision))
+            else
             {
-                return Conflict(new { error = "Pair is no longer in your decision queue." });
+                var pair = await repository.GetByBibIdsAsync(leftBibId, rightBibId, userEmail);
+                if (pair is null)
+                {
+                    return Conflict(new { error = "Pair is not available for this user." });
+                }
+
+                await decisionStore.AddAsync(userEmail, CreateDecisionFromPair(pair, parsed));
             }
         }
         catch (ActiveDecisionBatchExistsException)
@@ -96,7 +105,7 @@ public class ReviewController(
 
         var navigation = await postDecisionNavigationService.GetNavigationAsync(
             userEmail,
-            isReReview,
+            reReview,
             (leftBibId, rightBibId),
             (nextLeftBibId, nextRightBibId) => Url.Action(nameof(Index), new { leftBibId = nextLeftBibId, rightBibId = nextRightBibId }),
             () => Url.Action(nameof(Index)),

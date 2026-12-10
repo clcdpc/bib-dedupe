@@ -757,6 +757,28 @@ BEGIN
             @recordMarkedForDeletion = @recordMarkedForDeletion OUTPUT,
             @widowList = @widowList OUTPUT;
 
+        DECLARE @deleteRecordExists BIT = 0;
+        DECLARE @deleteRecordStatusId INT;
+        SELECT @deleteRecordExists = 1, @deleteRecordStatusId = RecordStatusID
+        FROM Polaris.Polaris.BibliographicRecords
+        WHERE BibliographicRecordID = @DeleteBibId;
+
+        -- Polaris can retain a deleted bib. Require the catalog row to corroborate either outcome.
+        IF CASE
+            WHEN @recordDeleted = 1 AND @recordMarkedForDeletion = 0 AND @deleteRecordExists = 0 THEN 1
+            WHEN @recordDeleted = 0 AND @recordMarkedForDeletion = 1 AND @deleteRecordStatusId = 4 THEN 1
+            ELSE 0
+        END = 0
+        BEGIN
+            DECLARE @deletionError NVARCHAR(2048) = CONCAT(
+                N'Unconfirmed deletion of bib ', @DeleteBibId, N' while keeping bib ', @KeepBibId,
+                N' (recordDeleted=', COALESCE(CONVERT(NVARCHAR(1), @recordDeleted), N'NULL'),
+                N', recordMarkedForDeletion=', COALESCE(CONVERT(NVARCHAR(1), @recordMarkedForDeletion), N'NULL'),
+                N', catalogRowExists=', @deleteRecordExists,
+                N', RecordStatusID=', COALESCE(CONVERT(NVARCHAR(12), @deleteRecordStatusId), N'NULL'), N').');
+            THROW 51006, @deletionError, 1;
+        END;
+
         COMMIT TRANSACTION;
     END TRY
     BEGIN CATCH
