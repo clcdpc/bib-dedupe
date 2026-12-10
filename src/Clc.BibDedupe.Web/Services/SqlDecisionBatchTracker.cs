@@ -203,19 +203,34 @@ public class SqlDecisionBatchTracker(IDbConnection db, ILogger<SqlDecisionBatchT
             new { BatchId = batchId, FailureMessage = failureMessage, BatchTimeZone },
             transaction, commandType: CommandType.StoredProcedure) == 1;
 
-    public Task<bool> TryClaimAsync(int batchId, string userEmail, Guid claimAttemptId, DateTimeOffset executionStartedAt) =>
-        UpdateAsync("ExecutionStartedAt = @ExecutionStartedAt, ExecutionClaimAttemptId = @ClaimAttemptId",
-            "UserEmail = @UserEmail AND DispatchStartedAt IS NOT NULL AND ExecutionStartedAt IS NULL",
-            new { BatchId = batchId, UserEmail = userEmail, ClaimAttemptId = claimAttemptId, ExecutionStartedAt = executionStartedAt.LocalDateTime });
+    public Task<bool> TryClaimAsync(int batchId, string userEmail, Guid claimAttemptId, DateTimeOffset executionStartedAt, string? jobId = null) =>
+        UpdateAsync("""
+            ExecutionStartedAt = @ExecutionStartedAt, ExecutionClaimAttemptId = @ClaimAttemptId,
+            JobId = CASE WHEN JobId = '' THEN COALESCE(@JobId, JobId) ELSE JobId END
+            """, """
+            UserEmail = @UserEmail AND DispatchStartedAt IS NOT NULL AND ExecutionStartedAt IS NULL
+            AND (@JobId IS NULL OR JobId = '' OR
+                (JobId COLLATE Latin1_General_100_BIN2 = @JobId AND DATALENGTH(JobId) = DATALENGTH(@JobId)))
+            """, new
+            {
+                BatchId = batchId, UserEmail = userEmail, ClaimAttemptId = claimAttemptId,
+                ExecutionStartedAt = executionStartedAt.LocalDateTime, JobId = jobId
+            });
 
-    public Task<bool> CompleteAsync(int batchId, DateTimeOffset completedAt) =>
-        UpdateAsync("CompletedAt = @CompletedAt", "ProcessingFinishedAt IS NOT NULL AND ProcessingSucceeded = 1",
-            new { BatchId = batchId, CompletedAt = completedAt.LocalDateTime });
+    public Task<bool> CompleteAsync(int batchId, DateTimeOffset completedAt)
+    {
+        var parameters = new DynamicParameters(new { BatchId = batchId });
+        parameters.Add("CompletedAt", completedAt.LocalDateTime, DbType.DateTime2);
+        return UpdateAsync("CompletedAt = @CompletedAt", "ProcessingFinishedAt IS NOT NULL AND ProcessingSucceeded = 1", parameters);
+    }
 
-    public Task<bool> FailAsync(int batchId, DateTimeOffset failedAt, string errorMessage) =>
-        UpdateAsync("FailedAt = @FailedAt, FailureMessage = @FailureMessage",
-            "ProcessingFinishedAt IS NOT NULL AND ProcessingSucceeded = 0",
-            new { BatchId = batchId, FailedAt = failedAt.LocalDateTime, FailureMessage = errorMessage });
+    public Task<bool> FailAsync(int batchId, DateTimeOffset failedAt, string errorMessage)
+    {
+        var parameters = new DynamicParameters(new { BatchId = batchId, FailureMessage = errorMessage });
+        parameters.Add("FailedAt", failedAt.LocalDateTime, DbType.DateTime2);
+        return UpdateAsync("FailedAt = @FailedAt, FailureMessage = @FailureMessage",
+            "ProcessingFinishedAt IS NOT NULL AND ProcessingSucceeded = 0", parameters);
+    }
 
     public Task<bool> TryRecordRecoveryDiagnosticAsync(int batchId, Guid claimAttemptId, string diagnostic)
     {

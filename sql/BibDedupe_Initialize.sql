@@ -317,12 +317,23 @@ BEGIN TRY
             ON BibDedupe.DecisionBatches (UserEmail, StartedAt DESC)
             INCLUDE (CompletedAt, FailedAt, FailureMessage);';
 
-    IF NOT EXISTS (
-        SELECT 1 FROM sys.indexes WHERE name = 'UX_DecisionBatches_ActivePerUser' AND object_id = OBJECT_ID('BibDedupe.DecisionBatches')
-    )
+    DECLARE @ActiveReviewerIndexId INT = (
+        SELECT index_id FROM sys.indexes
+        WHERE name = 'UX_DecisionBatches_ActivePerUser' AND object_id = OBJECT_ID('BibDedupe.DecisionBatches')
+    );
+    IF @ActiveReviewerIndexId IS NULL OR (
+        SELECT COUNT(*) FROM sys.index_columns
+        WHERE object_id = OBJECT_ID('BibDedupe.DecisionBatches') AND index_id = @ActiveReviewerIndexId
+          AND is_included_column = 1 AND COL_NAME(object_id, column_id) IN ('CompletedAt', 'FailedAt')
+    ) <> 2
+    BEGIN
+        IF @ActiveReviewerIndexId IS NOT NULL
+            DROP INDEX UX_DecisionBatches_ActivePerUser ON BibDedupe.DecisionBatches;
+
         EXEC sys.sp_executesql N'CREATE UNIQUE NONCLUSTERED INDEX UX_DecisionBatches_ActivePerUser
-            ON BibDedupe.DecisionBatches (UserEmail)
+            ON BibDedupe.DecisionBatches (UserEmail) INCLUDE (CompletedAt, FailedAt)
             WHERE CompletedAt IS NULL AND FailedAt IS NULL;';
+    END;
 
     IF NOT EXISTS (
         SELECT 1 FROM sys.indexes WHERE name = 'UX_DecisionBatches_ProcessingPair' AND object_id = OBJECT_ID('BibDedupe.DecisionBatches')

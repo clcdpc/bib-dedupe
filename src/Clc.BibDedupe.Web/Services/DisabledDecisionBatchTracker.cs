@@ -21,7 +21,7 @@ public sealed class DisabledDecisionBatchTracker : IDecisionBatchTracker
 
     public Task<bool> CancelUnclaimedAsync(int batchId, string failureMessage) => Task.FromResult(false);
 
-    public Task<bool> TryClaimAsync(int batchId, string userEmail, Guid claimAttemptId, DateTimeOffset executionStartedAt) =>
+    public Task<bool> TryClaimAsync(int batchId, string userEmail, Guid claimAttemptId, DateTimeOffset executionStartedAt, string? jobId = null) =>
         Task.FromResult(false);
 
     public Task<bool> CompleteAsync(int batchId, DateTimeOffset completedAt) => Task.FromResult(false);

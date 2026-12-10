@@ -1,6 +1,7 @@
 using Clc.BibDedupe.Web.Models;
 using Hangfire;
 using Hangfire.Server;
+using Hangfire.States;
 using Microsoft.Extensions.Logging;
 
 namespace Clc.BibDedupe.Web.Services;
@@ -24,15 +25,16 @@ public class DecisionProcessingJob(
     [AutomaticRetry(Attempts = 0)]
     public async Task ExecuteAsync(int batchId, string userEmail, PerformContext? context = null)
     {
+        var jobId = context?.BackgroundJob.Id;
         var claimAttemptId = Guid.NewGuid();
         bool claimed;
         try
         {
-            claimed = await tracker.TryClaimAsync(batchId, userEmail, claimAttemptId, DateTimeOffset.Now);
+            claimed = await tracker.TryClaimAsync(batchId, userEmail, claimAttemptId, DateTimeOffset.Now, jobId);
         }
         catch (Exception ex)
         {
-            if (!await HasUnstartedClaimAsync(batchId, userEmail, claimAttemptId))
+            if (!await HasUnstartedClaimAsync(batchId, userEmail, claimAttemptId, jobId))
             {
                 logger.LogError(ex, "Could not confirm execution claim {ClaimAttemptId} for decision batch {BatchId}",
                     claimAttemptId, batchId);
@@ -49,22 +51,9 @@ public class DecisionProcessingJob(
         {
             if (context is not null)
             {
-                await CheckRejectedClaimOutcomeAsync(batchId, context.BackgroundJob.Id);
+                await CheckRejectedClaimOutcomeAsync(batchId, context);
             }
             return;
-        }
-
-        if (context is not null)
-        {
-            try
-            {
-                await tracker.SetJobIdAsync(batchId, context.BackgroundJob.Id);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "Failed to record Hangfire job {JobId} for decision batch {BatchId}",
-                    context.BackgroundJob.Id, batchId);
-            }
         }
 
         DecisionProcessingSummary summary;
@@ -113,8 +102,9 @@ public class DecisionProcessingJob(
         await TryNotifyCompletedAsync(userEmail, summary, completedAt);
     }
 
-    private async Task CheckRejectedClaimOutcomeAsync(int batchId, string jobId)
+    private async Task CheckRejectedClaimOutcomeAsync(int batchId, PerformContext context)
     {
+        var jobId = context.BackgroundJob.Id;
         DecisionBatchStatus? batch;
         try
         {
@@ -141,15 +131,39 @@ public class DecisionProcessingJob(
         {
             throw new InvalidOperationException($"Decision batch {batchId} is awaiting recovery. See Batch History for the saved diagnostic.");
         }
+
+        bool previouslyFailed;
+        try
+        {
+            // The current state is Processing by the time a requeued job reaches this check.
+            var history = context.Storage?.GetMonitoringApi()?.JobDetails(jobId)?.History;
+            if (history is not { Count: > 0 })
+            {
+                throw new InvalidOperationException($"The state history of Hangfire job {jobId} is unavailable.");
+            }
+
+            previouslyFailed = history.Any(state => state.StateName == FailedState.StateName);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Could not confirm the state history of Hangfire job {JobId} for decision batch {BatchId}", jobId, batchId);
+            throw;
+        }
+
+        if (previouslyFailed)
+        {
+            throw new InvalidOperationException($"Decision batch {batchId} is awaiting recovery after an earlier Hangfire failure. See Batch History for its current status.");
+        }
     }
 
-    private async Task<bool> HasUnstartedClaimAsync(int batchId, string userEmail, Guid claimAttemptId)
+    private async Task<bool> HasUnstartedClaimAsync(int batchId, string userEmail, Guid claimAttemptId, string? jobId)
     {
         try
         {
             var batch = await tracker.GetCurrentAsync(userEmail);
             return batch is { IsTerminal: false, ProcessingStartedAt: null, ProcessingFinishedAt: null } &&
-                batch.BatchId == batchId && batch.ExecutionClaimAttemptId == claimAttemptId;
+                batch.BatchId == batchId && batch.ExecutionClaimAttemptId == claimAttemptId &&
+                (jobId is null || string.Equals(batch.JobId, jobId, StringComparison.Ordinal));
         }
         catch (Exception ex)
         {

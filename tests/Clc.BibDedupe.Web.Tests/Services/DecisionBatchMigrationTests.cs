@@ -12,6 +12,13 @@ namespace Clc.BibDedupe.Web.Tests.Services;
 public class DecisionBatchMigrationTests
 {
     private const string Reviewer = "migration@example.com";
+    private const string RejectActiveIndexCreation = """
+        CREATE TRIGGER InjectFilteredIndexFailure ON DATABASE FOR CREATE_INDEX AS
+        BEGIN
+            IF EVENTDATA().value('(/EVENT_INSTANCE/ObjectName)[1]', 'sysname') = N'UX_DecisionBatches_ActivePerUser'
+                THROW 51012, 'Synthetic filtered index creation failure.', 1;
+        END;
+        """;
 
     [TestMethod]
     public async Task Sqlcmd_Initializes_An_Empty_Database_Twice_And_Application_Writes_Work()
@@ -26,6 +33,7 @@ public class DecisionBatchMigrationTests
 
         await using var db = database.CreateConnection();
         await db.OpenAsync();
+        (await ReadActiveIndexIncludesAsync(db)).Should().Equal("CompletedAt", "FailedAt");
         await db.ExecuteAsync("SET QUOTED_IDENTIFIER OFF;");
         var store = new SqlDecisionStore(db);
         var pair = new BibDupePair { LeftBibId = 100, RightBibId = 200 };
@@ -50,6 +58,53 @@ public class DecisionBatchMigrationTests
         var currentVersion = await db.ExecuteScalarAsync<byte[]>("SELECT QueueVersion FROM BibDedupe.DecisionQueue");
         Assert.IsTrue(await store.RemoveAsync(Reviewer, 100, 200, currentVersion!));
         Assert.AreEqual(0, await store.CountAsync(Reviewer));
+    }
+
+    [TestMethod]
+    public async Task Sqlcmd_Replaces_The_Old_Active_Index_Once_And_Preserves_Batch_History()
+    {
+        await using var database = await SqlTestDatabase.CreateAsync();
+        var migration = await RunMigrationAsync(database);
+        Assert.AreEqual(0, migration.ExitCode, migration.Output);
+        await using var db = database.CreateConnection();
+        await db.ExecuteAsync("""
+            DROP INDEX UX_DecisionBatches_ActivePerUser ON BibDedupe.DecisionBatches;
+            CREATE UNIQUE NONCLUSTERED INDEX UX_DecisionBatches_ActivePerUser
+                ON BibDedupe.DecisionBatches (UserEmail)
+                WHERE CompletedAt IS NULL AND FailedAt IS NULL;
+            INSERT INTO BibDedupe.DecisionBatches (UserEmail, JobId, StartedAt, CompletedAt, FailedAt)
+            VALUES (@Reviewer, 'active', '2026-01-01', NULL, NULL),
+                   (@Reviewer, 'completed', '2026-01-02', '2026-01-02T01:00:00', NULL),
+                   ('terminal@example.com', 'failed', '2026-01-03', NULL, '2026-01-03T01:00:00');
+            """, new { Reviewer });
+        const string historyQuery = """
+            SELECT BatchId, JobId, StartedAt, CompletedAt, FailedAt FROM BibDedupe.DecisionBatches ORDER BY BatchId;
+            """;
+        var history = await db.QueryAsync<(int, string, DateTime, DateTime?, DateTime?)>(historyQuery);
+
+        await db.ExecuteAsync(RejectActiveIndexCreation);
+        migration = await RunMigrationAsync(database);
+        Assert.AreNotEqual(0, migration.ExitCode);
+        StringAssert.Contains(migration.Output, "Synthetic filtered index creation failure");
+        (await ReadActiveIndexIncludesAsync(db)).Should().BeEmpty();
+        var duplicate = await Assert.ThrowsExceptionAsync<SqlException>(() => db.ExecuteAsync("""
+            INSERT INTO BibDedupe.DecisionBatches (UserEmail, JobId, StartedAt)
+            VALUES (@Reviewer, 'duplicate', SYSDATETIME());
+            """, new { Reviewer }));
+        Assert.AreEqual(2601, duplicate.Number);
+
+        await db.ExecuteAsync("DROP TRIGGER InjectFilteredIndexFailure ON DATABASE;");
+        migration = await RunMigrationAsync(database);
+        Assert.AreEqual(0, migration.ExitCode, migration.Output);
+        (await ReadActiveIndexIncludesAsync(db)).Should().Equal("CompletedAt", "FailedAt");
+
+        await db.ExecuteAsync(RejectActiveIndexCreation);
+        migration = await RunMigrationAsync(database);
+        Assert.AreEqual(0, migration.ExitCode, migration.Output);
+        (await db.QueryAsync<(int, string, DateTime, DateTime?, DateTime?)>(historyQuery)).Should().Equal(history);
+        var tracker = new SqlDecisionBatchTracker(db);
+        (await tracker.GetCurrentAsync(Reviewer))!.JobId.Should().Be("active");
+        (await tracker.GetCurrentAsync("terminal@example.com")).Should().BeNull();
     }
 
     [TestMethod]
@@ -94,13 +149,7 @@ public class DecisionBatchMigrationTests
             UPDATE BibDedupe.DecisionBatches SET FailedAt = '2025-01-03T09:00:00', FailureMessage = N'Reconciled'
             WHERE JobId IN ('legacy-a', 'legacy-b');
             """);
-        await db.ExecuteAsync("""
-            CREATE TRIGGER InjectFilteredIndexFailure ON DATABASE FOR CREATE_INDEX AS
-            BEGIN
-                IF EVENTDATA().value('(/EVENT_INSTANCE/ObjectName)[1]', 'sysname') = N'UX_DecisionBatches_ActivePerUser'
-                    THROW 51012, 'Synthetic filtered index creation failure.', 1;
-            END;
-            """);
+        await db.ExecuteAsync(RejectActiveIndexCreation);
 
         migration = await RunMigrationAsync(database);
         Assert.AreNotEqual(0, migration.ExitCode);
@@ -125,6 +174,15 @@ public class DecisionBatchMigrationTests
         Assert.AreEqual(3, await db.ExecuteScalarAsync<int>(
             "SELECT COUNT(*) FROM BibDedupe.DecisionBatches WHERE ExecutionClaimAttemptId IS NULL;"));
     }
+
+    private static Task<IEnumerable<string>> ReadActiveIndexIncludesAsync(SqlConnection db) =>
+        db.QueryAsync<string>("""
+            SELECT COL_NAME(c.object_id, c.column_id)
+            FROM sys.indexes i JOIN sys.index_columns c ON i.object_id = c.object_id AND i.index_id = c.index_id
+            WHERE i.object_id = OBJECT_ID('BibDedupe.DecisionBatches')
+              AND i.name = 'UX_DecisionBatches_ActivePerUser' AND c.is_included_column = 1
+            ORDER BY COL_NAME(c.object_id, c.column_id);
+            """);
 
     private static async Task AssertNoLifecycleChangesAsync(SqlConnection db)
     {
