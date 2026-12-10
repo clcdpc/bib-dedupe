@@ -10,6 +10,7 @@ public record DecisionBatchHistory
 
     public required int BatchId { get; init; }
     public required DateTimeOffset StartedAt { get; init; }
+    public DateTimeOffset? ProcessingFinishedAt { get; init; }
     public DateTimeOffset? CompletedAt { get; init; }
     public DateTimeOffset? FailedAt { get; init; }
     public string? FailureMessage { get; init; }
@@ -33,6 +34,7 @@ public record DecisionBatchHistory
     public bool HasFailed => FailedAt.HasValue;
     public bool HasDiagnostic => !string.IsNullOrWhiteSpace(FailureMessage);
     public bool AwaitingRecovery => !HasFailed && !CompletedAt.HasValue && HasDiagnostic;
+    public bool AwaitingFinalStatus => !HasFailed && !CompletedAt.HasValue && !HasDiagnostic && ProcessingFinishedAt.HasValue;
 }
 
 public record DecisionBatchResult

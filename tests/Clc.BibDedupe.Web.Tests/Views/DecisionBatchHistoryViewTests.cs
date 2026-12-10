@@ -17,7 +17,8 @@ public class DecisionBatchHistoryViewTests
         };
         var failure = success with { RightBibId = 30, Succeeded = false, ErrorMessage = "Pair is unavailable." };
         var active = new DecisionBatchHistory { BatchId = 1, StartedAt = now };
-        var recovering = active with { BatchId = 2, FailureMessage = diagnostic, Results = [success] };
+        var finished = active with { BatchId = 7, ProcessingFinishedAt = now };
+        var recovering = finished with { BatchId = 2, FailureMessage = diagnostic, Results = [success] };
         var batches = new[]
         {
             active,
@@ -25,12 +26,13 @@ public class DecisionBatchHistoryViewTests
             active with { BatchId = 3, CompletedAt = now, Results = [success] },
             active with { BatchId = 4, CompletedAt = now, Results = [success, failure] },
             active with { BatchId = 5, FailedAt = now },
-            recovering with { BatchId = 6, FailedAt = now }
+            recovering with { BatchId = 6, FailedAt = now },
+            finished
         };
 
         var page = await DecisionViewRenderer.RenderAsync("Batches", new DecisionBatchHistoryViewModel { Batches = batches });
         var cards = page.QuerySelectorAll("section.card");
-        CollectionAssert.AreEqual(new[] { "In progress", "Awaiting recovery", "Completed", "Completed", "Failed", "Failed" },
+        CollectionAssert.AreEqual(new[] { "In progress", "Awaiting recovery", "Completed", "Completed", "Failed", "Failed", "Awaiting final status" },
             cards.Select(card => card.QuerySelector(".card-header .badge")!.TextContent).ToArray());
         cards[1].QuerySelector(".card-header")!.TextContent.Should().NotContain("| Failed");
         cards[1].TextContent.Should().Contain("Recovery is required before you can submit another batch.")
@@ -43,6 +45,8 @@ public class DecisionBatchHistoryViewTests
         cards[5].QuerySelector(".batch-details")!.TextContent.Should().Contain(diagnostic);
         cards[5].QuerySelector(".alert-danger[role=alert]").Should().NotBeNull();
         cards[5].TextContent.Should().Contain("Succeeded 1");
+        cards[6].TextContent.Should().Contain("0 recorded results").And.Contain("No results were recorded.")
+            .And.NotContain("Results will appear here once processing begins.");
     }
 
     [TestMethod]
@@ -58,6 +62,7 @@ public class DecisionBatchHistoryViewTests
         {
             BatchId = 1,
             StartedAt = now,
+            ProcessingFinishedAt = now,
             CompletedAt = now,
             FailureMessage = diagnostic,
             Results = [success, success with { RightBibId = 30, Succeeded = false }]

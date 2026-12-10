@@ -104,10 +104,18 @@ public class DecisionProcessingJob(
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Failed to record completion for decision batch {BatchId}", batchId);
-            await TryRecordRecoveryDiagnosticAsync(batchId, claimAttemptId,
-                "Processing finished, but the final status could not be confirmed.", ex);
-            throw;
+            var persistedCompletedAt = await ReadCompletedAtAsync(batchId, claimAttemptId);
+            if (persistedCompletedAt is null)
+            {
+                logger.LogError(ex, "Failed to record completion for decision batch {BatchId}", batchId);
+                await TryRecordRecoveryDiagnosticAsync(batchId, claimAttemptId,
+                    "Processing finished, but the final status could not be confirmed.", ex);
+                throw;
+            }
+
+            completedAt = persistedCompletedAt.Value;
+            logger.LogWarning(ex, "Recovered completion for decision batch {BatchId} and claim {ClaimAttemptId} from durable state",
+                batchId, claimAttemptId);
         }
 
         await TryNotifyCompletedAsync(userEmail, summary, completedAt);
@@ -125,6 +133,22 @@ public class DecisionProcessingJob(
         {
             logger.LogError(ex, "Failed to read the execution claim for decision batch {BatchId}", batchId);
             return false;
+        }
+    }
+
+    private async Task<DateTimeOffset?> ReadCompletedAtAsync(int batchId, Guid claimAttemptId)
+    {
+        try
+        {
+            var batch = await tracker.GetByBatchIdAsync(batchId);
+            return batch is { FailedAt: null } && batch.BatchId == batchId && batch.ExecutionClaimAttemptId == claimAttemptId
+                ? batch.CompletedAt
+                : null;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to read completion status for decision batch {BatchId}", batchId);
+            return null;
         }
     }
 

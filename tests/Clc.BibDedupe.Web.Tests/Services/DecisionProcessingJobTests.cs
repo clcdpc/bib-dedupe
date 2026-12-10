@@ -244,6 +244,8 @@ public class DecisionProcessingJobTests
         {
             persistence.ReturnsAsync(false);
         }
+
+        trackerMock.InSequence(sequence).Setup(t => t.GetByBatchIdAsync(BatchId)).ReturnsAsync((DecisionBatchStatus?)null);
         trackerMock.InSequence(sequence).Setup(t => t.TryRecordRecoveryDiagnosticAsync(BatchId, It.IsAny<Guid>(), It.IsAny<string>()))
             .ReturnsAsync(true);
 
@@ -263,6 +265,7 @@ public class DecisionProcessingJobTests
         executorMock.Verify(e => e.ExecuteAsync(BatchId, UserEmail, default), Times.Once);
         trackerMock.Verify(t => t.CompleteAsync(BatchId, It.IsAny<DateTimeOffset>()), Times.Once);
         trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()), Times.Once);
+        trackerMock.Verify(t => t.GetByBatchIdAsync(BatchId), Times.Once);
         trackerMock.Verify(t => t.TryRecordRecoveryDiagnosticAsync(BatchId, It.IsAny<Guid>(),
             It.Is<string>(message => message.Contains("requires reconciliation") && message.Contains("Processing finished") &&
                 message.Contains(thrown.Which.Message))), Times.Once);

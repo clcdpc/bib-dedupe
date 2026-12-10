@@ -33,9 +33,13 @@ public class SqlDecisionBatchTracker(IDbConnection db, ILogger<SqlDecisionBatchT
             $"SELECT {Fields} FROM {Table} WHERE UserEmail = @UserEmail AND {Active}",
             new { UserEmail = userEmail }))?.ToStatus();
 
-    public async Task<DecisionBatchStatus?> GetByBatchIdAsync(int batchId) =>
-        (await db.QuerySingleOrDefaultAsync<DecisionBatchRow>(
+    public async Task<DecisionBatchStatus?> GetByBatchIdAsync(int batchId)
+    {
+        // A failed write can leave the tracking connection unusable.
+        await using var connection = db is SqlConnection sql ? (SqlConnection)((ICloneable)sql).Clone() : null;
+        return (await (connection ?? db).QuerySingleOrDefaultAsync<DecisionBatchRow>(
             $"SELECT {Fields} FROM {Table} WHERE BatchId = @BatchId", new { BatchId = batchId }))?.ToStatus();
+    }
 
     public async Task<DecisionBatchStatus?> StartAsync(string userEmail, DateTimeOffset startedAt, IReadOnlySet<string> expectedQueue)
     {

@@ -26,7 +26,8 @@ else
             ? "Failed"
             : batch.CompletedAt.HasValue
                 ? "Completed"
-                : batch.AwaitingRecovery ? "Awaiting recovery" : "In progress";
+                : batch.AwaitingRecovery ? "Awaiting recovery"
+                : batch.AwaitingFinalStatus ? "Awaiting final status" : "In progress";
         var statusClass = batch.HasFailed ? "bg-danger"
             : batch.CompletedAt.HasValue ? "bg-success"
             : batch.AwaitingRecovery ? "bg-warning text-dark" : "bg-info";
@@ -39,7 +40,9 @@ else
                 ? batch.FailureCount > 0
                     ? $"Completed {batch.TotalResults} {resultWord} with {batch.SuccessCount} {successWord} and {batch.FailureCount} {failureWord}."
                     : $"Completed {batch.TotalResults} {resultWord} with {batch.SuccessCount} {successWord}."
-                : $"Processing {batch.TotalResults} {resultWord} so far: {batch.SuccessCount} {successWord} and {batch.FailureCount} {failureWord}.";
+                : batch.AwaitingFinalStatus
+                    ? $"Processing finished with {batch.TotalResults} recorded {resultWord}. The batch remains active until its final status is recorded."
+                    : $"Processing {batch.TotalResults} {resultWord} so far: {batch.SuccessCount} {successWord} and {batch.FailureCount} {failureWord}.";
         string? shortFailureMessage = null;
         if (processingStopped && !string.IsNullOrWhiteSpace(batch.FailureMessage))
         {
@@ -127,6 +130,10 @@ else
                                 if (processingStopped)
                                 {
                                     <p class="text-muted mb-0">No results were recorded before processing stopped.</p>
+                                }
+                                else if (batch.AwaitingFinalStatus)
+                                {
+                                    <p class="text-muted mb-0">No results were recorded.</p>
                                 }
                                 else if (batch.CompletedAt is null)
                                 {
