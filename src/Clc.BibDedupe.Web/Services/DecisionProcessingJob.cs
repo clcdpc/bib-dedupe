@@ -9,8 +9,11 @@ public class DecisionProcessingJob(
     IDecisionProcessingExecutor executor,
     IDecisionBatchTracker tracker,
     IDecisionBatchNotificationService notificationService,
-    ILogger<DecisionProcessingJob> logger)
+    ILogger<DecisionProcessingJob> logger,
+    TimeProvider? timeProvider = null)
 {
+    private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
+
     [AutomaticRetry(Attempts = 0)]
     public Task ExecuteAsync(string userEmail)
     {
@@ -22,12 +25,10 @@ public class DecisionProcessingJob(
     public async Task ExecuteAsync(int batchId, string userEmail, PerformContext? context = null)
     {
         var claimAttemptId = Guid.NewGuid();
+        bool claimed;
         try
         {
-            if (!await tracker.TryClaimAsync(batchId, userEmail, claimAttemptId, DateTimeOffset.Now))
-            {
-                return;
-            }
+            claimed = await tracker.TryClaimAsync(batchId, userEmail, claimAttemptId, DateTimeOffset.Now);
         }
         catch (Exception ex)
         {
@@ -41,6 +42,16 @@ public class DecisionProcessingJob(
 
             logger.LogWarning(ex, "Recovered execution claim {ClaimAttemptId} for decision batch {BatchId} from durable state",
                 claimAttemptId, batchId);
+            claimed = true;
+        }
+
+        if (!claimed)
+        {
+            if (context is not null)
+            {
+                await CheckRejectedClaimOutcomeAsync(batchId, context.BackgroundJob.Id);
+            }
+            return;
         }
 
         if (context is not null)
@@ -75,7 +86,7 @@ public class DecisionProcessingJob(
                 batchId, claimAttemptId);
         }
 
-        var completedAt = DateTimeOffset.Now;
+        var completedAt = _timeProvider.GetLocalNow();
         try
         {
             if (!await tracker.CompleteAsync(batchId, completedAt))
@@ -94,12 +105,42 @@ public class DecisionProcessingJob(
                 throw;
             }
 
-            completedAt = persistedCompletedAt;
+            completedAt = ReconcileTimestamp(completedAt, persistedCompletedAt);
             logger.LogWarning(ex, "Recovered completion for decision batch {BatchId} and claim {ClaimAttemptId} from durable state",
                 batchId, claimAttemptId);
         }
 
         await TryNotifyCompletedAsync(userEmail, summary, completedAt);
+    }
+
+    private async Task CheckRejectedClaimOutcomeAsync(int batchId, string jobId)
+    {
+        DecisionBatchStatus? batch;
+        try
+        {
+            batch = await tracker.GetByBatchIdAsync(batchId);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Could not confirm the outcome of Hangfire job {JobId} for decision batch {BatchId}", jobId, batchId);
+            throw;
+        }
+
+        if (batch is not { ExecutionStartedAt: not null, CompletedAt: null } || batch.BatchId != batchId ||
+            string.IsNullOrWhiteSpace(batch.JobId) || !string.Equals(batch.JobId, jobId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (batch.FailedAt is not null)
+        {
+            throw new InvalidOperationException($"Decision batch {batchId} has a recorded processing failure. See Batch History for details.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(batch.FailureMessage))
+        {
+            throw new InvalidOperationException($"Decision batch {batchId} is awaiting recovery. See Batch History for the saved diagnostic.");
+        }
     }
 
     private async Task<bool> HasUnstartedClaimAsync(int batchId, string userEmail, Guid claimAttemptId)
@@ -134,7 +175,7 @@ public class DecisionProcessingJob(
     {
         logger.LogError(exception, "Failed to process decision batch for {UserEmail} (batch {BatchId})", userEmail, batchId);
 
-        var failedAt = DateTimeOffset.Now;
+        var failedAt = _timeProvider.GetLocalNow();
         var failureMessage = DecisionBatchStatus.LimitFailureMessage(exception.ToString());
         var failureRecorded = false;
 
@@ -160,7 +201,7 @@ public class DecisionProcessingJob(
                 return;
             }
 
-            failedAt = persistedFailedAt;
+            failedAt = ReconcileTimestamp(failedAt, persistedFailedAt);
             failureMessage = persisted.FailureMessage ?? string.Empty;
             logger.LogWarning("Recovered failure for decision batch {BatchId} and claim {ClaimAttemptId} from durable state",
                 batchId, claimAttemptId);
@@ -168,6 +209,9 @@ public class DecisionProcessingJob(
 
         await TryNotifyFailedAsync(userEmail, null, failedAt, failureMessage);
     }
+
+    private static DateTimeOffset ReconcileTimestamp(DateTimeOffset attempted, DateTimeOffset persisted) =>
+        attempted.DateTime == persisted.DateTime ? attempted : persisted;
 
     private async Task<DecisionBatchStatus?> ReadClaimedBatchAsync(int batchId, Guid claimAttemptId, string status)
     {

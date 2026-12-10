@@ -1,6 +1,11 @@
+using System.Globalization;
 using Clc.BibDedupe.Web.Models;
 using Clc.BibDedupe.Web.Services;
 using Clc.BibDedupe.Web.Tests.TestUtilities;
+using Hangfire;
+using Hangfire.Common;
+using Hangfire.Server;
+using Hangfire.Storage;
 using Microsoft.Extensions.Logging;
 using Moq;
 
@@ -11,6 +16,7 @@ public class DecisionProcessingJobTests
 {
     private const int BatchId = 37;
     private const string UserEmail = "user@example.com";
+    private const string HangfireJobId = "job-37";
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(10);
     private static readonly DecisionProcessingSummary MixedSummary = new()
     {
@@ -405,8 +411,90 @@ public class DecisionProcessingJobTests
             .Should().Be(diagnosticThrows ? 1 : 0);
     }
 
-    [TestMethod]
-    public async Task ExecuteAsync_When_Claim_Is_Rejected_Leaves_Processing_And_Notifications_Untouched()
+    [DataTestMethod]
+    [DataRow(false, "2026-11-01T01:30:00-04:00", "2026-11-01T01:30:00-05:00", true)]
+    [DataRow(false, "2026-11-01T01:30:00-05:00", "2026-11-01T01:30:00-05:00", true)]
+    [DataRow(false, "2026-06-15T14:00:00-04:00", "2026-06-15T14:00:00-04:00", true)]
+    [DataRow(false, "2026-11-01T01:30:00-04:00", "2026-11-01T01:45:00-05:00", false)]
+    [DataRow(true, "2026-11-01T01:30:00-04:00", "2026-11-01T01:30:00-05:00", true)]
+    [DataRow(true, "2026-11-01T01:30:00-05:00", "2026-11-01T01:30:00-05:00", true)]
+    [DataRow(true, "2026-06-15T14:00:00-04:00", "2026-06-15T14:00:00-04:00", true)]
+    [DataRow(true, "2026-11-01T01:30:00-04:00", "2026-11-01T01:45:00-05:00", false)]
+    public async Task Recovered_Notifications_Use_The_Confirmed_Wall_Time_And_Preserve_The_Original_Offset(
+        bool processingFailed, string attemptedTime, string persistedTime, bool keepAttemptedOffset)
+    {
+        var attempted = DateTimeOffset.Parse(attemptedTime, CultureInfo.InvariantCulture);
+        var persisted = DateTimeOffset.Parse(persistedTime, CultureInfo.InvariantCulture);
+        var expected = keepAttemptedOffset ? attempted : persisted;
+        var clock = new Mock<TimeProvider>();
+        clock.Setup(c => c.GetUtcNow()).Returns(attempted.ToUniversalTime());
+        clock.SetupGet(c => c.LocalTimeZone).Returns(TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time"));
+
+        var executor = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
+        var tracker = CreateTrackerMock();
+        var notifications = new Mock<IDecisionBatchNotificationService>(MockBehavior.Strict);
+        var worker = new DecisionProcessingJob(executor.Object, tracker.Object, notifications.Object,
+            new TestLogger<DecisionProcessingJob>(), clock.Object);
+
+        var claimId = Guid.Empty;
+        tracker.Setup(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()))
+            .Callback((int _, string _, Guid claim, DateTimeOffset _) => claimId = claim)
+            .ReturnsAsync(true);
+        const string savedDiagnostic = "Saved processing failure.";
+        tracker.Setup(t => t.GetByBatchIdAsync(BatchId)).ReturnsAsync(() => new DecisionBatchStatus
+        {
+            BatchId = BatchId,
+            JobId = HangfireJobId,
+            StartedAt = attempted.AddMinutes(-1),
+            ExecutionClaimAttemptId = claimId,
+            CompletedAt = processingFailed ? null : persisted,
+            FailedAt = processingFailed ? persisted : null,
+            FailureMessage = processingFailed ? savedDiagnostic : null
+        });
+        var lostAcknowledgement = new InvalidOperationException("Terminal write acknowledgement was lost.");
+        if (processingFailed)
+        {
+            var processingError = new InvalidOperationException("Processing failed.");
+            executor.Setup(e => e.ExecuteAsync(BatchId, UserEmail, default)).ThrowsAsync(processingError);
+            tracker.Setup(t => t.FailAsync(BatchId, It.IsAny<DateTimeOffset>(), It.IsAny<string>()))
+                .ThrowsAsync(lostAcknowledgement);
+            notifications.Setup(n => n.NotifyFailedAsync(UserEmail, null, It.IsAny<DateTimeOffset>(), savedDiagnostic))
+                .Returns(Task.CompletedTask);
+
+            (await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => worker.ExecuteAsync(BatchId, UserEmail)))
+                .Should().BeSameAs(processingError);
+            tracker.Verify(t => t.FailAsync(BatchId, It.Is<DateTimeOffset>(at => at.EqualsExact(attempted)),
+                It.IsAny<string>()), Times.Once);
+            notifications.Verify(n => n.NotifyFailedAsync(UserEmail, null, It.IsAny<DateTimeOffset>(), savedDiagnostic), Times.Once);
+        }
+        else
+        {
+            executor.Setup(e => e.ExecuteAsync(BatchId, UserEmail, default)).ReturnsAsync(MixedSummary);
+            tracker.Setup(t => t.CompleteAsync(BatchId, It.IsAny<DateTimeOffset>())).ThrowsAsync(lostAcknowledgement);
+            notifications.Setup(n => n.NotifyCompletedAsync(UserEmail, MixedSummary, It.IsAny<DateTimeOffset>()))
+                .Returns(Task.CompletedTask);
+
+            await worker.ExecuteAsync(BatchId, UserEmail);
+            tracker.Verify(t => t.CompleteAsync(BatchId, It.Is<DateTimeOffset>(at => at.EqualsExact(attempted))), Times.Once);
+            notifications.Verify(n => n.NotifyCompletedAsync(UserEmail, MixedSummary, It.IsAny<DateTimeOffset>()), Times.Once);
+        }
+
+        var notifiedAt = (DateTimeOffset)notifications.Invocations.Single().Arguments[2];
+        notifiedAt.Offset.Should().Be(expected.Offset);
+        notifiedAt.UtcDateTime.Should().Be(expected.UtcDateTime);
+    }
+
+    [DataTestMethod]
+    [DataRow("direct call")]
+    [DataRow("ordinary processing")]
+    [DataRow("completed")]
+    [DataRow("reconciled")]
+    [DataRow("cancelled")]
+    [DataRow("different job")]
+    [DataRow("missing job ID")]
+    [DataRow("different batch")]
+    [DataRow("missing batch")]
+    public async Task ExecuteAsync_When_Claim_Is_Rejected_Leaves_Processing_And_Notifications_Untouched(string scenario)
     {
         var executorMock = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
         var trackerMock = new Mock<IDecisionBatchTracker>(MockBehavior.Strict);
@@ -415,13 +503,66 @@ public class DecisionProcessingJobTests
         trackerMock.Setup(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>())).ReturnsAsync(false);
         var job = new DecisionProcessingJob(executorMock.Object, trackerMock.Object, notificationMock.Object, logger);
 
-        await job.ExecuteAsync(BatchId, UserEmail);
+        var now = DateTimeOffset.UnixEpoch;
+        var active = new DecisionBatchStatus
+        {
+            BatchId = BatchId,
+            JobId = HangfireJobId,
+            StartedAt = now,
+            ExecutionStartedAt = now,
+            ProcessingStartedAt = now
+        };
+        var recovery = active with { FailureMessage = "Catalog recovery required." };
+        var context = scenario == "direct call" ? null : CreateHangfireContext();
+        if (context is not null)
+        {
+            DecisionBatchStatus? persisted = scenario switch
+            {
+                "ordinary processing" => active,
+                "completed" => active with { CompletedAt = now },
+                "reconciled" => recovery with { CompletedAt = now },
+                "cancelled" => recovery with { ExecutionStartedAt = null, ProcessingStartedAt = null, FailedAt = now },
+                "different job" => recovery with { JobId = "a-different-job" },
+                "missing job ID" => recovery with { JobId = string.Empty },
+                "different batch" => recovery with { BatchId = BatchId + 1 },
+                "missing batch" => null,
+                _ => throw new ArgumentOutOfRangeException(nameof(scenario))
+            };
+            trackerMock.Setup(t => t.GetByBatchIdAsync(BatchId)).ReturnsAsync(persisted);
+        }
+
+        await job.ExecuteAsync(BatchId, UserEmail, context);
 
         trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()), Times.Once);
+        trackerMock.Verify(t => t.GetByBatchIdAsync(BatchId), context is null ? Times.Never() : Times.Once());
         trackerMock.VerifyNoOtherCalls();
         executorMock.VerifyNoOtherCalls();
         notificationMock.VerifyNoOtherCalls();
         logger.Entries.Should().BeEmpty();
+    }
+
+    [TestMethod]
+    public async Task A_Rejected_Claim_With_An_Unreadable_Outcome_Logs_And_Propagates_The_Error()
+    {
+        var executor = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
+        var tracker = new Mock<IDecisionBatchTracker>(MockBehavior.Strict);
+        var notifications = new Mock<IDecisionBatchNotificationService>(MockBehavior.Strict);
+        var logger = new TestLogger<DecisionProcessingJob>();
+        var worker = new DecisionProcessingJob(executor.Object, tracker.Object, notifications.Object, logger);
+        var readError = new InvalidOperationException("Batch state is unavailable.");
+        tracker.Setup(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>())).ReturnsAsync(false);
+        tracker.Setup(t => t.GetByBatchIdAsync(BatchId)).ThrowsAsync(readError);
+
+        (await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+            () => worker.ExecuteAsync(BatchId, UserEmail, CreateHangfireContext()))).Should().BeSameAs(readError);
+
+        logger.Entries.Should().ContainSingle(e => e.Level == LogLevel.Error && e.Exception == readError &&
+            e.Message.Contains(HangfireJobId) && e.Message.Contains(BatchId.ToString(CultureInfo.InvariantCulture)));
+        tracker.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>()), Times.Once);
+        tracker.Verify(t => t.GetByBatchIdAsync(BatchId), Times.Once);
+        tracker.VerifyNoOtherCalls();
+        executor.VerifyNoOtherCalls();
+        notifications.VerifyNoOtherCalls();
     }
 
     [TestMethod]
@@ -441,6 +582,12 @@ public class DecisionProcessingJobTests
         logger.Entries.Should().ContainSingle(e => e.Level == LogLevel.Warning)
             .Which.Message.Should().Contain("Ignoring legacy decision processing job without a batch ID");
     }
+
+    private static PerformContext CreateHangfireContext() =>
+        new(Mock.Of<JobStorage>(), Mock.Of<IStorageConnection>(),
+            new BackgroundJob(HangfireJobId,
+                Job.FromExpression<DecisionProcessingJob>(worker => worker.ExecuteAsync(BatchId, UserEmail, null)), DateTime.UtcNow),
+            Mock.Of<IJobCancellationToken>());
 
     private static Mock<IDecisionBatchTracker> CreateTrackerMock()
     {

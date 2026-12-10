@@ -494,6 +494,94 @@ public class DecisionProcessingSqlIntegrationTests
     }
 
     [DataTestMethod]
+    [DataRow(false, DisplayName = "Hangfire retry preserves an active batch requiring recovery")]
+    [DataRow(true, DisplayName = "Hangfire retry preserves a terminal processing failure")]
+    public async Task Hangfire_Retry_Of_The_Original_Failed_Job_Does_Not_Reprocess(bool terminalFailure)
+    {
+        await using var database = await SqlTestDatabase.CreateAsync();
+        await using var db = database.CreateConnection();
+        await CreateSchemaAsync(db, "IndexBib");
+        await db.ExecuteAsync("""
+            INSERT INTO Polaris.PolarisUsers VALUES (1, @Reviewer, 1);
+            INSERT INTO BibDedupe.DecisionQueue (UserEmail, LeftBibId, RightBibId, ActionId)
+            VALUES (@Reviewer, 10, 20, 1);
+            """, new { Reviewer });
+        var queue = await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer);
+        var tracker = new SqlDecisionBatchTracker(db);
+        var batch = (await tracker.StartAsync(Reviewer, DateTimeOffset.Now, queue))!;
+        (await tracker.TryBeginDispatchAsync(batch.BatchId, DateTimeOffset.Now)).Should().BeTrue();
+
+        var storage = new SqlServerStorage(database.ConnectionString, new SqlServerStorageOptions
+        {
+            PrepareSchemaIfNecessary = true,
+            TryAutoDetectSchemaDependentOptions = false
+        });
+        var client = new BackgroundJobClient(storage);
+        var jobId = client.Enqueue<DecisionProcessingJob>(job => job.ExecuteAsync(batch.BatchId, Reviewer, null));
+        await using var processingDb = database.CreateConnection();
+        await processingDb.OpenAsync();
+        await using var trackingDb = database.CreateConnection();
+        var notifications = new Mock<IDecisionBatchNotificationService>(MockBehavior.Strict);
+        if (terminalFailure)
+        {
+            notifications.Setup(n => n.NotifyFailedAsync(Reviewer, null, It.IsAny<DateTimeOffset>(), It.IsAny<string>()))
+                .Returns(Task.CompletedTask);
+        }
+        var worker = new DecisionProcessingJob(new SqlDecisionProcessingExecutor(processingDb),
+            new SqlDecisionBatchTracker(trackingDb), notifications.Object, NullLogger<DecisionProcessingJob>.Instance);
+
+        async Task<Exception?> RunFailedJobAsync()
+        {
+            var observer = new PerformedJobs();
+            using var server = StartWorker(storage, worker, observer);
+            var error = await observer.WaitAsync(jobId);
+            (await ReadFinalHangfireStateAsync(storage, jobId)).Should().Be(FailedState.StateName);
+            return error?.GetBaseException();
+        }
+
+        Exception? originalError = null;
+        if (terminalFailure)
+        {
+            await WithQueueLockedAsync(database, processingDb, async () => originalError = await RunFailedJobAsync());
+        }
+        else
+        {
+            originalError = await RunFailedJobAsync();
+        }
+
+        originalError.Should().BeOfType<SqlException>().Which.Number.Should().Be(terminalFailure ? 1222 : 51100);
+        var original = (await tracker.GetByBatchIdAsync(batch.BatchId))!;
+        original.JobId.Should().Be(jobId);
+        original.ExecutionClaimAttemptId.Should().NotBeNull();
+        original.IsFailed.Should().Be(terminalFailure);
+        original.CompletedAt.Should().BeNull();
+        original.FailureMessage.Should().Contain(terminalFailure ? "Lock request time out period exceeded" : "Synthetic failure in IndexBib");
+        const string readMarkers = """
+            SELECT ProcessingPairLowBibId, ProcessingPairHighBibId, ProcessingSucceeded
+            FROM BibDedupe.DecisionBatches WHERE BatchId = @BatchId;
+            """;
+        var markers = await db.QuerySingleAsync<(int? Low, int? High, bool? Succeeded)>(readMarkers, new { batch.BatchId });
+        markers.Should().Be(terminalFailure ? (null, null, false) : (10, 20, null));
+
+        client.Requeue(jobId, FailedState.StateName).Should().BeTrue();
+        var retryError = await RunFailedJobAsync();
+        retryError.Should().BeOfType<InvalidOperationException>().Which.Message.Should().Contain($"Decision batch {batch.BatchId}")
+            .And.Contain(terminalFailure ? "processing failure" : "awaiting recovery");
+
+        (await tracker.GetByBatchIdAsync(batch.BatchId)).Should().Be(original);
+        (await db.QuerySingleAsync<(int? Low, int? High, bool? Succeeded)>(readMarkers, new { batch.BatchId })).Should().Be(markers);
+        (await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer)).SetEquals(queue).Should().BeTrue();
+        (await db.QuerySingleAsync<int>("SELECT COUNT(*) FROM Polaris.BibliographicRecords WHERE BibliographicRecordID = 20"))
+            .Should().Be(terminalFailure ? 1 : 0);
+        (await db.QueryAsync<string>("SELECT Operation FROM Polaris.CatalogEffects ORDER BY Id"))
+            .Should().Equal(terminalFailure ? [] : ["UnIndexBib", "Cat_ReassignBibRecordLinks", "IndexBib"]);
+        (await db.QuerySingleAsync<int>("SELECT COUNT(*) FROM BibDedupe.DecisionBatchResults")).Should().Be(0);
+        notifications.Verify(n => n.NotifyFailedAsync(Reviewer, null, It.IsAny<DateTimeOffset>(), It.IsAny<string>()),
+            terminalFailure ? Times.Once() : Times.Never());
+        notifications.VerifyNoOtherCalls();
+    }
+
+    [DataTestMethod]
     [DataRow(true, DisplayName = "Hangfire succeeds after losing the completion acknowledgement")]
     [DataRow(false, DisplayName = "Hangfire succeeds after an unsuccessful completion result")]
     public async Task Hangfire_Reconciles_Durable_Completion_Without_Reprocessing(bool loseAcknowledgement)
@@ -582,7 +670,7 @@ public class DecisionProcessingSqlIntegrationTests
             It.Is<DateTimeOffset>(t => t.EqualsExact(completed.CompletedAt!.Value))), Times.Once);
         notifications.VerifyNoOtherCalls();
         interrupted.Verify(t => t.CompleteAsync(batch.BatchId, It.IsAny<DateTimeOffset>()), Times.Once);
-        interrupted.Verify(t => t.GetByBatchIdAsync(batch.BatchId), Times.Once);
+        interrupted.Verify(t => t.GetByBatchIdAsync(batch.BatchId), Times.Exactly(2));
         interrupted.Verify(t => t.TryRecordRecoveryDiagnosticAsync(batch.BatchId, It.IsAny<Guid>(), It.IsAny<string>()), Times.Never);
         (await observerTracker.GetByBatchIdAsync(batch.BatchId)).Should().Be(completed);
         (await db.QueryAsync<string>("SELECT Operation FROM Polaris.CatalogEffects ORDER BY Id"))
