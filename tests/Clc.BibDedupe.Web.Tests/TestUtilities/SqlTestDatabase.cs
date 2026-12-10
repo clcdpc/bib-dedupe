@@ -11,6 +11,26 @@ internal sealed class SqlTestDatabase(string databaseName, string adminConnectio
 
     public SqlConnection CreateConnection() => new(ConnectionString);
 
+    public static async Task WaitForBlockAsync(SqlConnection observer, int blocked, int blocker, string resourceType = "APPLICATION")
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (true)
+        {
+            var command = new CommandDefinition("""
+                SELECT COUNT(*) FROM sys.dm_exec_requests AS r
+                JOIN sys.dm_tran_locks AS l ON l.request_session_id = r.session_id
+                WHERE r.session_id = @Blocked AND r.blocking_session_id = @Blocker
+                  AND l.resource_type = @ResourceType AND l.request_status = 'WAIT';
+                """, new { Blocked = blocked, Blocker = blocker, ResourceType = resourceType }, cancellationToken: timeout.Token);
+            if (await observer.QuerySingleAsync<int>(command) == 1)
+            {
+                return;
+            }
+
+            await Task.Delay(20, timeout.Token);
+        }
+    }
+
     public static async Task<SqlTestDatabase> CreateAsync()
     {
         var portValue = Environment.GetEnvironmentVariable("BIB_DEDUPE_TEST_SQL_PORT");

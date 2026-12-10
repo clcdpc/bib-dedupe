@@ -50,7 +50,8 @@ public class ReviewController(
         [FromForm] string action,
         [FromForm] int leftBibId,
         [FromForm] int rightBibId,
-        [FromForm] bool? isReReview)
+        [FromForm] bool? isReReview,
+        [FromForm] string? queueVersion = null)
     {
         if (isReReview is not bool reReview || !ModelState.IsValid)
         {
@@ -67,15 +68,21 @@ public class ReviewController(
         {
             if (reReview)
             {
-                var decision = await decisionStore.GetAsync(userEmail, leftBibId, rightBibId);
-                if (decision is not null)
+                var version = new byte[16];
+                if (queueVersion is null || !Convert.TryFromBase64String(queueVersion, version, out var length)
+                    || length is not (8 or 16))
                 {
-                    decision.Action = parsed;
+                    return BadRequest(new { error = "Refresh the review page and try again." });
                 }
 
-                if (decision is null || !await decisionStore.UpdateAsync(userEmail, decision))
+                var decision = new PairDecision
                 {
-                    return Conflict(new { error = "Pair is no longer in your decision queue." });
+                    Pair = new BibDupePair { LeftBibId = leftBibId, RightBibId = rightBibId },
+                    Action = parsed
+                };
+                if (!await decisionStore.UpdateAsync(userEmail, decision, version[..length]))
+                {
+                    return Conflict(new { error = "The queued decision changed or was removed. Refresh the review page and try again." });
                 }
             }
             else
@@ -86,7 +93,10 @@ public class ReviewController(
                     return Conflict(new { error = "Pair is not available for this user." });
                 }
 
-                await decisionStore.AddAsync(userEmail, CreateDecisionFromPair(pair, parsed));
+                if (!await decisionStore.TryAddAsync(userEmail, CreateDecisionFromPair(pair, parsed)))
+                {
+                    return Conflict(new { error = "This pair is already queued or processed. Refresh the review page and try again." });
+                }
             }
         }
         catch (ActiveDecisionBatchExistsException)

@@ -511,7 +511,8 @@
                 action: btn.dataset.action,
                 leftBibId: leftBibIdValue,
                 rightBibId: rightBibIdValue,
-                isReReview: reviewMode
+                isReReview: reviewMode,
+                queueVersion: page?.dataset.queueVersion ?? ''
             });
             const currentPairUrl = window.location.href;
             try {

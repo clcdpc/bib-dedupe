@@ -29,6 +29,7 @@ public class SqlDecisionStoreTests
                 LeftBibId INT NOT NULL,
                 RightBibId INT NOT NULL,
                 ActionId INT NOT NULL,
+                QueueVersion ROWVERSION NOT NULL,
                 PRIMARY KEY (UserEmail, LeftBibId, RightBibId)
             );
 
@@ -124,7 +125,8 @@ public class SqlDecisionStoreTests
         conflict.Message.Should().Contain("already been processed");
         (await _store.CountAsync(UserEmail)).Should().Be(0);
 
-        (await _store.UpdateAsync(OtherEmail, CreateDecision(10, 20, BibDupePairAction.NotDuplicate))).Should().BeTrue();
+        (await _store.UpdateAsync(OtherEmail, CreateDecision(10, 20, BibDupePairAction.NotDuplicate),
+            await ReadVersionAsync(OtherEmail, 10, 20))).Should().BeTrue();
         await _store.AddAsync(UserEmail, CreateDecision(30, 40, BibDupePairAction.Skip));
         (await _store.CountAsync(UserEmail)).Should().Be(1);
     }
@@ -132,17 +134,19 @@ public class SqlDecisionStoreTests
     [TestMethod]
     public async Task UpdateAsync_Changes_The_Existing_Pair_Without_Conflicting_With_Itself()
     {
-        (await _store.UpdateAsync(UserEmail, CreateDecision(10, 20, BibDupePairAction.KeepRight))).Should().BeFalse();
+        (await _store.UpdateAsync(UserEmail, CreateDecision(10, 20, BibDupePairAction.KeepRight), new byte[8])).Should().BeFalse();
         (await ReadQueueAsync()).Should().BeEmpty();
 
         await _store.AddAsync(UserEmail, CreateDecision(10, 20, BibDupePairAction.KeepLeft));
 
-        (await _store.UpdateAsync(UserEmail, CreateDecision(10, 20, BibDupePairAction.KeepRight))).Should().BeTrue();
+        (await _store.UpdateAsync(UserEmail, CreateDecision(10, 20, BibDupePairAction.KeepRight),
+            await ReadVersionAsync(UserEmail, 10, 20))).Should().BeTrue();
 
         (await ReadQueueAsync()).Should().Equal(new QueueEntry(UserEmail, 10, 20, (int)BibDupePairAction.KeepRight));
 
         await _store.AddAsync(UserEmail, CreateDecision(30, 20, BibDupePairAction.Skip));
-        await FluentActions.Awaiting(() => _store.UpdateAsync(UserEmail, CreateDecision(30, 20, BibDupePairAction.KeepLeft)))
+        var version = await ReadVersionAsync(UserEmail, 30, 20);
+        await FluentActions.Awaiting(() => _store.UpdateAsync(UserEmail, CreateDecision(30, 20, BibDupePairAction.KeepLeft), version))
             .Should().ThrowAsync<DecisionConflictException>();
         (await ReadQueueAsync()).Should().BeEquivalentTo(new[]
         {
@@ -163,13 +167,16 @@ public class SqlDecisionStoreTests
             .Should().ThrowAsync<ActiveDecisionBatchExistsException>();
         (await tracker.TryBeginDispatchAsync(batch.BatchId, DateTimeOffset.Now)).Should().BeTrue();
         (await tracker.TryClaimAsync(batch.BatchId, UserEmail, DateTimeOffset.Now)).Should().BeTrue();
-        await FluentActions.Awaiting(() => _store.UpdateAsync(UserEmail.ToUpperInvariant(), CreateDecision(10, 20, BibDupePairAction.KeepRight)))
+        var reviewerVersion = await ReadVersionAsync(UserEmail, 10, 20);
+        await FluentActions.Awaiting(() => _store.UpdateAsync(UserEmail.ToUpperInvariant(),
+                CreateDecision(10, 20, BibDupePairAction.KeepRight), reviewerVersion))
             .Should().ThrowAsync<ActiveDecisionBatchExistsException>();
         await FluentActions.Awaiting(() => _store.RemoveAsync(UserEmail, 10, 20))
             .Should().ThrowAsync<ActiveDecisionBatchExistsException>();
 
         await _store.AddAsync(OtherEmail, CreateDecision(10, 20, BibDupePairAction.Skip));
-        await _store.UpdateAsync(OtherEmail, CreateDecision(10, 20, BibDupePairAction.KeepRight));
+        await _store.UpdateAsync(OtherEmail, CreateDecision(10, 20, BibDupePairAction.KeepRight),
+            await ReadVersionAsync(OtherEmail, 10, 20));
         await _store.RemoveAsync(OtherEmail, 10, 20);
         (await ReadQueueAsync()).Should().Equal(new QueueEntry(UserEmail, 10, 20, (int)BibDupePairAction.KeepLeft));
     }
@@ -211,9 +218,9 @@ public class SqlDecisionStoreTests
         Task<DecisionBatchStatus?>? reservation = null;
         try
         {
-            await WaitForBlockAsync(observer, editorSession, gateSession);
+            await SqlTestDatabase.WaitForBlockAsync(observer, editorSession, gateSession);
             reservation = new SqlDecisionBatchTracker(submitter).StartAsync(UserEmail.ToUpperInvariant(), DateTimeOffset.Now);
-            await WaitForBlockAsync(observer, submitterSession, editorSession);
+            await SqlTestDatabase.WaitForBlockAsync(observer, submitterSession, editorSession);
 
             await new SqlDecisionStore(observer).AddAsync(OtherEmail, CreateDecision(30, 40, BibDupePairAction.Skip))
                 .WaitAsync(TimeSpan.FromSeconds(5));
@@ -259,9 +266,9 @@ public class SqlDecisionStoreTests
         Task? edit = null;
         try
         {
-            await WaitForBlockAsync(observer, submitterSession, gateSession, "KEY");
+            await SqlTestDatabase.WaitForBlockAsync(observer, submitterSession, gateSession, "KEY");
             edit = new SqlDecisionStore(editor).RemoveAsync(UserEmail, 10, 20);
-            await WaitForBlockAsync(observer, editorSession, submitterSession);
+            await SqlTestDatabase.WaitForBlockAsync(observer, editorSession, submitterSession);
         }
         finally
         {
@@ -277,28 +284,14 @@ public class SqlDecisionStoreTests
         (await ReadQueueAsync()).Should().Equal(new QueueEntry(UserEmail, 10, 20, (int)BibDupePairAction.KeepLeft));
     }
 
-    private static async Task WaitForBlockAsync(SqlConnection observer, int blocked, int blocker, string resourceType = "APPLICATION")
-    {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        while (true)
-        {
-            var command = new CommandDefinition("""
-                SELECT COUNT(*) FROM sys.dm_exec_requests AS r
-                JOIN sys.dm_tran_locks AS l ON l.request_session_id = r.session_id
-                WHERE r.session_id = @Blocked AND r.blocking_session_id = @Blocker
-                  AND l.resource_type = @ResourceType AND l.request_status = 'WAIT';
-                """, new { Blocked = blocked, Blocker = blocker, ResourceType = resourceType }, cancellationToken: timeout.Token);
-            if (await observer.QuerySingleAsync<int>(command) == 1)
-            {
-                return;
-            }
-
-            await Task.Delay(20, timeout.Token);
-        }
-    }
-
     private Task<IEnumerable<QueueEntry>> ReadQueueAsync() => _connection.QueryAsync<QueueEntry>(
         "SELECT UserEmail, LeftBibId, RightBibId, ActionId FROM BibDedupe.DecisionQueue");
+
+    private async Task<byte[]> ReadVersionAsync(string userEmail, int leftBibId, int rightBibId) =>
+        (await _connection.ExecuteScalarAsync<byte[]>("""
+            SELECT QueueVersion FROM BibDedupe.DecisionQueue
+            WHERE UserEmail = @userEmail AND LeftBibId = @leftBibId AND RightBibId = @rightBibId;
+            """, new { userEmail, leftBibId, rightBibId }))!;
 
     private static PairDecision CreateDecision(int left, int right, BibDupePairAction action) => new()
     {

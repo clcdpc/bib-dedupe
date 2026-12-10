@@ -14,37 +14,47 @@ public class SessionDecisionStore(IHttpContextAccessor accessor) : IDecisionStor
     private List<PairDecision> Load()
     {
         var json = Session.GetString(SessionKey);
-        return string.IsNullOrEmpty(json)
-            ? new List<PairDecision>()
-            : JsonSerializer.Deserialize<List<PairDecision>>(json) ?? new List<PairDecision>();
+        var items = string.IsNullOrEmpty(json) ? [] : JsonSerializer.Deserialize<List<PairDecision>>(json) ?? [];
+        foreach (var item in items)
+        {
+            item.QueueVersion ??= Guid.Empty.ToByteArray();
+        }
+        return items;
     }
 
     private void Save(List<PairDecision> items) =>
         Session.SetString(SessionKey, JsonSerializer.Serialize(items));
 
-    public Task AddAsync(string userId, PairDecision decision) => SaveAsync(decision, updateOnly: false);
+    public Task AddAsync(string userId, PairDecision decision) => SaveAsync(decision);
 
-    public Task<bool> UpdateAsync(string userId, PairDecision decision) => SaveAsync(decision, updateOnly: true);
+    public Task<bool> TryAddAsync(string userId, PairDecision decision) => SaveAsync(decision, insertOnly: true);
 
-    private Task<bool> SaveAsync(PairDecision decision, bool updateOnly)
+    public Task<bool> UpdateAsync(string userId, PairDecision decision, byte[] expectedVersion) =>
+        expectedVersion is { Length: 16 } ? SaveAsync(decision, expectedVersion: expectedVersion) : Task.FromResult(false);
+
+    private Task<bool> SaveAsync(PairDecision decision, bool insertOnly = false, byte[]? expectedVersion = null)
     {
         var items = Load();
         var existing = items.FirstOrDefault(d =>
             d.Pair.LeftBibId == decision.Pair.LeftBibId &&
             d.Pair.RightBibId == decision.Pair.RightBibId);
-        if (existing is not null)
-        {
-            existing.Action = decision.Action;
-            existing.Pair = decision.Pair.Clone();
-        }
-        else if (!updateOnly)
-        {
-            items.Add(CloneDecision(decision));
-        }
-        else
+        if ((insertOnly && existing is not null) ||
+            (expectedVersion is not null && existing?.QueueVersion?.SequenceEqual(expectedVersion) != true))
         {
             return Task.FromResult(false);
         }
+
+        if (existing is null)
+        {
+            existing = decision.Clone();
+            items.Add(existing);
+        }
+        else if (expectedVersion is null)
+        {
+            existing.Pair = decision.Pair.Clone();
+        }
+        existing.Action = decision.Action;
+        existing.QueueVersion = Guid.NewGuid().ToByteArray();
 
         DecisionConflictValidator.EnsureNoMergeConflicts(items);
 
@@ -69,8 +79,6 @@ public class SessionDecisionStore(IHttpContextAccessor accessor) : IDecisionStor
     {
         var items = Load();
         var decision = items.FirstOrDefault(d => d.Pair.LeftBibId == leftBibId && d.Pair.RightBibId == rightBibId);
-        return Task.FromResult(decision is null ? null : CloneDecision(decision));
+        return Task.FromResult(decision?.Clone());
     }
-
-    private static PairDecision CloneDecision(PairDecision decision) => decision.Clone();
 }

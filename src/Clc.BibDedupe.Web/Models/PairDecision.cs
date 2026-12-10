@@ -11,10 +11,12 @@ public class PairDecision
     }
 
     public BibDupePairAction Action { get; set; }
+    public byte[]? QueueVersion { get; set; }
 
     public PairDecision Clone() => new()
     {
         Pair = Pair.Clone(),
-        Action = Action
+        Action = Action,
+        QueueVersion = QueueVersion?.ToArray()
     };
 }

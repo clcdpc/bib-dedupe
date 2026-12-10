@@ -30,7 +30,8 @@ public class DecisionBatchMigrationTests
         var store = new SqlDecisionStore(db);
         var pair = new BibDupePair { LeftBibId = 100, RightBibId = 200 };
         await store.AddAsync(Reviewer, new PairDecision { Pair = pair, Action = BibDupePairAction.Skip });
-        await store.UpdateAsync(Reviewer, new PairDecision { Pair = pair, Action = BibDupePairAction.NotDuplicate });
+        var version = await db.ExecuteScalarAsync<byte[]>("SELECT QueueVersion FROM BibDedupe.DecisionQueue");
+        Assert.IsTrue(await store.UpdateAsync(Reviewer, new PairDecision { Pair = pair, Action = BibDupePairAction.NotDuplicate }, version!));
         var tracker = new SqlDecisionBatchTracker(db);
         var started = await tracker.StartAsync(Reviewer, DateTimeOffset.Now);
         Assert.IsNotNull(started);
@@ -59,11 +60,15 @@ public class DecisionBatchMigrationTests
         await using var db = database.CreateConnection();
         await db.ExecuteAsync("""
             DROP INDEX UX_DecisionBatches_ActivePerUser ON BibDedupe.DecisionBatches;
+            DROP INDEX UX_DecisionBatches_ProcessingPair ON BibDedupe.DecisionBatches;
             ALTER TABLE BibDedupe.DecisionBatches
                 DROP COLUMN DispatchStartedAt, ExecutionStartedAt, ProcessingStartedAt,
-                            ProcessingFinishedAt, ProcessingSucceeded;
+                            ProcessingFinishedAt, ProcessingSucceeded, ProcessingPairLowBibId, ProcessingPairHighBibId;
+            ALTER TABLE BibDedupe.DecisionQueue DROP COLUMN QueueVersion;
             DROP PROCEDURE BibDedupe.CancelUnclaimedDecisionBatch;
 
+            INSERT INTO BibDedupe.DecisionQueue (UserEmail, LeftBibId, RightBibId, ActionId)
+            VALUES (@Reviewer, 102, 202, 3);
             INSERT INTO BibDedupe.DecisionBatches (UserEmail, JobId, StartedAt, CompletedAt)
             VALUES (@Reviewer, 'legacy-complete', '2025-01-01T09:00:00', '2025-01-01T09:01:00');
             INSERT INTO BibDedupe.DecisionBatchResults
@@ -104,8 +109,14 @@ public class DecisionBatchMigrationTests
         await db.ExecuteAsync("DROP TRIGGER InjectFilteredIndexFailure ON DATABASE;");
         migration = await RunMigrationAsync(database);
         Assert.AreEqual(0, migration.ExitCode, migration.Output);
+        var queueEntry = await db.QuerySingleAsync<(int LeftBibId, int RightBibId, int ActionId, byte[] Version)>(
+            "SELECT LeftBibId, RightBibId, ActionId, QueueVersion FROM BibDedupe.DecisionQueue;");
+        Assert.AreEqual((102, 202, 3), (queueEntry.LeftBibId, queueEntry.RightBibId, queueEntry.ActionId));
+        Assert.AreEqual(8, queueEntry.Version.Length);
         migration = await RunMigrationAsync(database);
         Assert.AreEqual(0, migration.ExitCode, migration.Output);
+        CollectionAssert.AreEqual(queueEntry.Version,
+            await db.ExecuteScalarAsync<byte[]>("SELECT QueueVersion FROM BibDedupe.DecisionQueue;"));
         Assert.AreEqual(2, await db.ExecuteScalarAsync<int>("""
             SELECT COUNT(*) FROM BibDedupe.DecisionBatches WHERE FailureMessage = N'Reconciled';
             """));
@@ -117,6 +128,8 @@ public class DecisionBatchMigrationTests
         Assert.IsNull(await db.ExecuteScalarAsync<int?>("""
             SELECT COL_LENGTH('BibDedupe.DecisionBatches', 'DispatchStartedAt');
             """));
+        Assert.IsNull(await db.ExecuteScalarAsync<int?>("SELECT COL_LENGTH('BibDedupe.DecisionQueue', 'QueueVersion');"));
+        Assert.IsNull(await db.ExecuteScalarAsync<int?>("SELECT COL_LENGTH('BibDedupe.DecisionBatches', 'ProcessingPairLowBibId');"));
         Assert.IsNull(await db.ExecuteScalarAsync<int?>("SELECT OBJECT_ID('BibDedupe.CancelUnclaimedDecisionBatch');"));
         Assert.AreEqual(1, await CountPreservedResultAsync(db));
     }

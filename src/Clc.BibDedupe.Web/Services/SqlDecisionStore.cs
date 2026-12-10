@@ -12,21 +12,25 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
 {
     public async Task AddAsync(string userId, PairDecision decision)
     {
-        if (!await SaveAsync(userId, decision, updateOnly: false))
+        if (!await SaveAsync(userId, decision))
         {
             throw new DecisionConflictException(decision.Pair.LeftBibId, "This pair has already been processed. Refresh the review page.");
         }
     }
 
-    public Task<bool> UpdateAsync(string userId, PairDecision decision) => SaveAsync(userId, decision, updateOnly: true);
+    public Task<bool> TryAddAsync(string userId, PairDecision decision) => SaveAsync(userId, decision, insertOnly: true);
 
-    private Task<bool> SaveAsync(string userId, PairDecision decision, bool updateOnly) => MutateAsync(userId, async transaction =>
+    public Task<bool> UpdateAsync(string userId, PairDecision decision, byte[] expectedVersion) =>
+        expectedVersion is { Length: 8 } ? SaveAsync(userId, decision, expectedVersion: expectedVersion) : Task.FromResult(false);
+
+    private Task<bool> SaveAsync(string userId, PairDecision decision,
+        bool insertOnly = false, byte[]? expectedVersion = null) => MutateAsync(userId, async transaction =>
     {
         var keepLeftId = (int)BibDupePairAction.KeepLeft;
         var keepRightId = (int)BibDupePairAction.KeepRight;
 
         var relatedDecisionsQuery = @"
-            SELECT LeftBibId, RightBibId, ActionId
+            SELECT LeftBibId, RightBibId, ActionId, QueueVersion
             FROM BibDedupe.DecisionQueue
             WHERE UserEmail = @UserEmail
               AND (ActionId IN (@KeepLeftId, @KeepRightId)
@@ -40,14 +44,17 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
             ActionId = (int)decision.Action,
             KeepLeftId = keepLeftId,
             KeepRightId = keepRightId,
-            UpdateOnly = updateOnly
+            InsertOnly = insertOnly,
+            ExpectedVersion = expectedVersion
         };
 
         var rows = await db.QueryAsync<DecisionSummaryRow>(relatedDecisionsQuery, parameters, transaction);
         bool IsSamePair(DecisionSummaryRow row) =>
             row.LeftBibId == parameters.LeftBibId && row.RightBibId == parameters.RightBibId;
 
-        if (updateOnly && !rows.Any(IsSamePair))
+        var existing = rows.SingleOrDefault(IsSamePair);
+        if ((insertOnly && existing is not null) ||
+            (expectedVersion is not null && existing?.QueueVersion.SequenceEqual(expectedVersion) != true))
         {
             return false;
         }
@@ -68,10 +75,15 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
 
         return await db.QuerySingleAsync<int>($"""
             {SqlDecisionBatchTracker.SetOptions}
-            UPDATE BibDedupe.DecisionQueue SET ActionId = @ActionId
-            WHERE UserEmail = @UserEmail AND LeftBibId = @LeftBibId AND RightBibId = @RightBibId;
-            DECLARE @Changed int = @@ROWCOUNT;
-            IF @Changed = 0 AND @UpdateOnly = 0
+            DECLARE @Changed int = 0;
+            IF @InsertOnly = 0
+            BEGIN
+                UPDATE BibDedupe.DecisionQueue SET ActionId = @ActionId
+                WHERE UserEmail = @UserEmail AND LeftBibId = @LeftBibId AND RightBibId = @RightBibId
+                  AND (@ExpectedVersion IS NULL OR QueueVersion = @ExpectedVersion);
+                SET @Changed = @@ROWCOUNT;
+            END;
+            IF @Changed = 0 AND @ExpectedVersion IS NULL
             BEGIN
                 INSERT INTO BibDedupe.DecisionQueue (UserEmail, LeftBibId, RightBibId, ActionId)
                 SELECT @UserEmail, @LeftBibId, @RightBibId, @ActionId
@@ -88,46 +100,23 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
 
     public async Task<IEnumerable<PairDecision>> GetAllAsync(string userId)
     {
-        const string query = @"SELECT LeftBibId, RightBibId, ActionId, PrimaryMarcTomId,
+        const string query = @"SELECT LeftBibId, RightBibId, ActionId, QueueVersion, PrimaryMarcTomId,
                                          LeftTitle, LeftAuthor, RightTitle, RightAuthor,
                                          TOM, MatchesJson
                                   FROM BibDedupe.GetDecisionQueue(@UserEmail)";
 
-        var rows = (await db.QueryAsync<DecisionRow>(
+        var rows = await db.QueryAsync<DecisionRow>(
             query,
             new
             {
                 UserEmail = userId
-            })).ToList();
-
-        var decisions = new List<PairDecision>(rows.Count);
-
-        foreach (var row in rows)
-        {
-            if (row.PrimaryMarcTomId.HasValue)
-            {
-                decisions.Add(MapRow(row));
-            }
-            else
-            {
-                decisions.Add(new PairDecision
-                {
-                    Pair = new BibDupePair
-                    {
-                        LeftBibId = row.LeftBibId,
-                        RightBibId = row.RightBibId
-                    },
-                    Action = (BibDupePairAction)row.ActionId
-                });
-            }
-        }
-
-        return decisions;
+            });
+        return rows.Select(MapRow).ToList();
     }
 
     public async Task<PairDecision?> GetAsync(string userId, int leftBibId, int rightBibId)
     {
-        const string query = @"SELECT LeftBibId, RightBibId, ActionId, PrimaryMarcTomId,
+        const string query = @"SELECT LeftBibId, RightBibId, ActionId, QueueVersion, PrimaryMarcTomId,
                                          LeftTitle, LeftAuthor, RightTitle, RightAuthor,
                                          TOM, MatchesJson
                                   FROM BibDedupe.GetDecisionQueue(@UserEmail)
@@ -142,22 +131,7 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
                 RightBibId = rightBibId
             });
 
-        if (row is null)
-        {
-            return null;
-        }
-
-        return row.PrimaryMarcTomId.HasValue
-            ? MapRow(row)
-            : new PairDecision
-            {
-                Pair = new BibDupePair
-                {
-                    LeftBibId = row.LeftBibId,
-                    RightBibId = row.RightBibId
-                },
-                Action = (BibDupePairAction)row.ActionId
-            };
+        return row is null ? null : MapRow(row);
     }
 
     public Task RemoveAsync(string userId, int leftBibId, int rightBibId) => MutateAsync(userId, transaction =>
@@ -200,7 +174,7 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
 
     private static PairDecision MapRow(DecisionRow row) => new()
     {
-        Pair = new BibDupePair
+        Pair = row.PrimaryMarcTomId is int marcTomId ? new BibDupePair
         {
             LeftBibId = row.LeftBibId,
             RightBibId = row.RightBibId,
@@ -209,10 +183,15 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
             RightTitle = row.RightTitle,
             RightAuthor = row.RightAuthor,
             TOM = row.TOM,
-            PrimaryMarcTomId = row.PrimaryMarcTomId!.Value,
+            PrimaryMarcTomId = marcTomId,
             Matches = PairMatch.FromJson(row.MatchesJson)
+        } : new BibDupePair
+        {
+            LeftBibId = row.LeftBibId,
+            RightBibId = row.RightBibId
         },
-        Action = (BibDupePairAction)row.ActionId
+        Action = (BibDupePairAction)row.ActionId,
+        QueueVersion = row.QueueVersion
     };
 
     private sealed class DecisionRow
@@ -220,6 +199,7 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
         public int LeftBibId { get; init; }
         public int RightBibId { get; init; }
         public int ActionId { get; init; }
+        public byte[] QueueVersion { get; init; } = [];
         public int? PrimaryMarcTomId { get; init; }
         public string? LeftTitle { get; init; }
         public string? LeftAuthor { get; init; }
@@ -234,5 +214,6 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
         public int LeftBibId { get; init; }
         public int RightBibId { get; init; }
         public int ActionId { get; init; }
+        public byte[] QueueVersion { get; init; } = [];
     }
 }

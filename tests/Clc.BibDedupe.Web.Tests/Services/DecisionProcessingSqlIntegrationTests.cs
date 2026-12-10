@@ -276,6 +276,149 @@ public class DecisionProcessingSqlIntegrationTests
         (await db.QueryAsync<int>("SELECT LeftBibId FROM BibDedupe.DecisionQueue")).Should().Equal(50);
     }
 
+    [DataTestMethod]
+    [DataRow(BibDupePairAction.NotDuplicate, BibDupePairAction.KeepRight, false)]
+    [DataRow(BibDupePairAction.Skip, BibDupePairAction.KeepLeft, true)]
+    [DataRow(BibDupePairAction.KeepLeft, BibDupePairAction.NotDuplicate, true)]
+    [DataRow(BibDupePairAction.KeepRight, BibDupePairAction.Skip, false)]
+    public async Task A_Processed_Pair_Rejects_A_Conflicting_Decision_In_Another_Reviewers_Batch(
+        BibDupePairAction firstAction, BibDupePairAction laterAction, bool reversePair)
+    {
+        await using var database = await SqlTestDatabase.CreateAsync();
+        await using var db = database.CreateConnection();
+        await CreateSchemaAsync(db, "none", useRealNotDuplicate: true);
+        await db.ExecuteAsync("INSERT INTO Polaris.PolarisUsers VALUES (1, @Reviewer, 1), (2, @OtherReviewer, 1);",
+            new { Reviewer, OtherReviewer });
+        var store = new SqlDecisionStore(db);
+        var left = reversePair ? 20 : 10;
+        var right = reversePair ? 10 : 20;
+        (await store.TryAddAsync(Reviewer, CreateDecision(10, 20, firstAction))).Should().BeTrue();
+        (await store.TryAddAsync(OtherReviewer, CreateDecision(left, right, laterAction))).Should().BeTrue();
+        (await store.TryAddAsync(OtherReviewer, CreateDecision(30, 40, BibDupePairAction.Skip))).Should().BeTrue();
+
+        var first = await ClaimReviewBatchAsync(db, Reviewer);
+        var later = await ClaimReviewBatchAsync(db, OtherReviewer);
+        var executor = new SqlDecisionProcessingExecutor(db);
+        (await executor.ExecuteAsync(first, Reviewer)).SucceededCount.Should().Be(1);
+        var catalogEffects = (await db.QueryAsync<string>("SELECT Operation FROM Polaris.CatalogEffects ORDER BY Id")).ToArray();
+
+        var summary = await executor.ExecuteAsync(later, OtherReviewer);
+
+        (summary.TotalDecisions, summary.SucceededCount, summary.FailedCount).Should().Be((2, 1, 1));
+        (await db.QueryAsync<(int BatchId, int LeftBibId, int RightBibId, int ActionId, bool Succeeded)>("""
+            SELECT BatchId, LeftBibId, RightBibId, ActionId, Succeeded
+            FROM BibDedupe.DecisionBatchResults ORDER BY ResultId;
+            """)).Should().Equal((first, 10, 20, (int)firstAction, true),
+                (later, left, right, (int)laterAction, false), (later, 30, 40, (int)BibDupePairAction.Skip, true));
+        (await db.QuerySingleAsync<string>("SELECT ErrorMessage FROM BibDedupe.DecisionBatchResults WHERE Succeeded = 0"))
+            .Should().Be("This pair has already been processed.");
+        (await db.QueryAsync<(string UserEmail, int ActionId)>("""
+            SELECT UserEmail, ActionId FROM BibDedupe.PairDecisions ORDER BY KeptBibId;
+            """)).Should().Equal((Reviewer, (int)firstAction), (OtherReviewer, (int)BibDupePairAction.Skip));
+        (await db.QueryAsync<string>("SELECT Operation FROM Polaris.CatalogEffects ORDER BY Id")).Should().Equal(catalogEffects);
+        (await store.CountAsync(OtherReviewer)).Should().Be(0);
+    }
+
+    [DataTestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task A_Reversed_Pair_Waits_Through_Reindex_And_Respects_An_Interrupted_Claim(bool interrupt)
+    {
+        const string independentReviewer = "independent@example.test";
+        const string gateResource = "test-pause-reindex";
+        await using var database = await SqlTestDatabase.CreateAsync();
+        await using var observer = database.CreateConnection();
+        await CreateSchemaAsync(observer, "none");
+        await observer.ExecuteAsync("INSERT INTO Polaris.PolarisUsers VALUES (1, @Reviewer, 1), (2, @OtherReviewer, 1);",
+            new { Reviewer, OtherReviewer });
+        await observer.ExecuteAsync("""
+            ALTER PROCEDURE Polaris.IndexBib @Bib INT AS
+            BEGIN
+                DECLARE @Result int;
+                EXEC @Result = sys.sp_getapplock @Resource = 'test-pause-reindex',
+                    @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 20000;
+                IF @Result < 0 THROW 51103, 'The test reindex gate could not be opened.', 1;
+                EXEC sys.sp_releaseapplock @Resource = 'test-pause-reindex', @LockOwner = 'Session';
+                EXEC Polaris.RecordCatalogEffect 'IndexBib';
+            END;
+            """);
+        var store = new SqlDecisionStore(observer);
+        await store.AddAsync(Reviewer, CreateDecision(10, 20, BibDupePairAction.KeepLeft));
+        await store.AddAsync(OtherReviewer, CreateDecision(20, 10, BibDupePairAction.KeepLeft));
+        await store.AddAsync(independentReviewer, CreateDecision(30, 40, BibDupePairAction.Skip));
+        var first = await ClaimReviewBatchAsync(observer, Reviewer);
+        var later = await ClaimReviewBatchAsync(observer, OtherReviewer);
+
+        await using var firstDb = database.CreateConnection();
+        await using var laterDb = database.CreateConnection();
+        await firstDb.OpenAsync();
+        await laterDb.OpenAsync();
+        var observerSession = await observer.QuerySingleAsync<int>("SELECT @@SPID");
+        var firstSession = await firstDb.QuerySingleAsync<int>("SELECT @@SPID");
+        var laterSession = await laterDb.QuerySingleAsync<int>("SELECT @@SPID");
+        (await observer.QuerySingleAsync<int>("""
+            DECLARE @Result int;
+            EXEC @Result = sys.sp_getapplock @Resource = @GateResource, @LockMode = 'Exclusive',
+                @LockOwner = 'Session', @LockTimeout = 0;
+            SELECT @Result;
+            """, new { GateResource = gateResource })).Should().Be(0);
+
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var firstRun = new SqlDecisionProcessingExecutor(firstDb).ExecuteAsync(first, Reviewer, timeout.Token);
+        Task<DecisionProcessingSummary>? laterRun = null;
+        try
+        {
+            await SqlTestDatabase.WaitForBlockAsync(observer, firstSession, observerSession);
+            laterRun = new SqlDecisionProcessingExecutor(laterDb).ExecuteAsync(later, OtherReviewer, timeout.Token);
+            await SqlTestDatabase.WaitForBlockAsync(observer, laterSession, firstSession);
+            (await observer.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM BibDedupe.PairDecisions")).Should().Be(0);
+            (await ProcessReviewQueueAsync(observer, independentReviewer).WaitAsync(TimeSpan.FromSeconds(5)))
+                .SucceededCount.Should().Be(1);
+            if (interrupt)
+            {
+                await observer.ExecuteAsync($"KILL {firstSession}");
+            }
+        }
+        finally
+        {
+            await observer.ExecuteAsync("EXEC sys.sp_releaseapplock @Resource = @GateResource, @LockOwner = 'Session';",
+                new { GateResource = gateResource });
+        }
+
+        if (interrupt)
+        {
+            await Assert.ThrowsExceptionAsync<SqlException>(() => firstRun);
+            (await store.CountAsync(Reviewer)).Should().Be(1);
+            (await observer.QuerySingleAsync<(int LowBibId, int HighBibId)>("""
+                SELECT ProcessingPairLowBibId, ProcessingPairHighBibId FROM BibDedupe.DecisionBatches
+                WHERE BatchId = @first AND ExecutionStartedAt IS NOT NULL AND ProcessingFinishedAt IS NULL
+                  AND CompletedAt IS NULL AND FailedAt IS NULL;
+                """, new { first })).Should().Be((10, 20));
+        }
+        else
+        {
+            (await firstRun).SucceededCount.Should().Be(1);
+            (await store.CountAsync(Reviewer)).Should().Be(0);
+        }
+
+        var summary = await laterRun!;
+        (summary.TotalDecisions, summary.SucceededCount, summary.FailedCount).Should().Be((1, 0, 1));
+        (await observer.QuerySingleAsync<string>("""
+            SELECT ErrorMessage FROM BibDedupe.DecisionBatchResults WHERE BatchId = @later;
+            """, new { later })).Should().Be(interrupt
+                ? "This pair is awaiting recovery in another decision batch."
+                : "This pair has already been processed.");
+        (await observer.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM Polaris.BibliographicRecords WHERE BibliographicRecordID = 20"))
+            .Should().Be(0);
+        (await observer.QueryAsync<string>("SELECT Operation FROM Polaris.CatalogEffects ORDER BY Id")).Should().Equal(interrupt
+            ? new[] { "UnIndexBib", "Cat_ReassignBibRecordLinks" }
+            : new[] { "UnIndexBib", "Cat_ReassignBibRecordLinks", "IndexBib" });
+        (await observer.QueryAsync<string>("SELECT UserEmail FROM BibDedupe.PairDecisions ORDER BY KeptBibId")).Should()
+            .Equal(interrupt ? new[] { independentReviewer } : new[] { Reviewer, independentReviewer });
+        (await observer.ExecuteScalarAsync<int>("SELECT APPLOCK_TEST('public', 'BibDedupe.DecisionPair:10:20', 'Exclusive', 'Session')"))
+            .Should().Be(1);
+    }
+
     [TestMethod]
     public async Task Fatal_Sql_Error_After_One_Result_Leaves_The_Active_Batch_And_Does_Not_Replay()
     {
@@ -369,9 +512,26 @@ public class DecisionProcessingSqlIntegrationTests
         active.ExecutionStartedAt.Should().NotBeNull();
         active.ProcessingFinishedAt.Should().NotBeNull();
         active.IsTerminal.Should().BeFalse();
+        var originalMessage = failure.Errors[0].Message;
+        var savedMessage = originalMessage[..Math.Min(originalMessage.Length, 150)];
         active.FailureMessage.Should().Contain($"Batch {batch.BatchId}: {operation} for pair 30/40 (action 1)")
-            .And.Contain(failure.Errors[0].Message);
+            .And.Contain(savedMessage);
+        if (fault == "Cat_ReassignBibRecordLinks,IndexBib")
+        {
+            originalMessage.Length.Should().BeGreaterThan(1024);
+            active.FailureMessage!.Length.Should().BeLessThanOrEqualTo(1024);
+            active.FailureMessage.Should().Contain("Index restoration failed for surviving bib 30. Verify its index.")
+                .And.Contain("Reindex SQL error 51100").And.Contain("Synthetic failure in IndexBib.")
+                .And.Contain("Original SQL error 51100").And.Contain("Synthetic failure in Cat_ReassignBibRecordLinks.");
+        }
+        else
+        {
+            active.FailureMessage.Should().NotContain("Index restoration failed");
+        }
         (await db.QuerySingleAsync<bool?>("SELECT ProcessingSucceeded FROM BibDedupe.DecisionBatches")).Should().BeNull();
+        await using var observer = database.CreateConnection();
+        (await observer.ExecuteScalarAsync<int>("SELECT APPLOCK_TEST('public', 'BibDedupe.DecisionPair:30:40', 'Exclusive', 'Session')"))
+            .Should().Be(1);
 
         var blocked = await submission.SubmitAsync(Reviewer);
         blocked.Success.Should().BeFalse();
@@ -532,7 +692,8 @@ public class DecisionProcessingSqlIntegrationTests
         await store.AddAsync(Reviewer, decision);
         (await db.QuerySingleAsync<int>("SELECT ActionId FROM BibDedupe.DecisionQueue")).Should().Be((int)decision.Action);
         decision.Action = BibDupePairAction.Skip;
-        (await store.UpdateAsync(Reviewer, decision)).Should().BeTrue();
+        var version = (await db.ExecuteScalarAsync<byte[]>("SELECT QueueVersion FROM BibDedupe.DecisionQueue"))!;
+        (await store.UpdateAsync(Reviewer, decision, version)).Should().BeTrue();
         (await db.QuerySingleAsync<int>("SELECT ActionId FROM BibDedupe.DecisionQueue")).Should().Be((int)decision.Action);
 
         var tracker = new SqlDecisionBatchTracker(db);
@@ -590,7 +751,7 @@ public class DecisionProcessingSqlIntegrationTests
 
     [DataTestMethod]
     [DataRow(false, "A submission is already in progress.")]
-    [DataRow(true, "Pair is no longer in your decision queue.")]
+    [DataRow(true, "The queued decision changed or was removed. Refresh the review page and try again.")]
     public async Task ReReview_Conflicts_When_A_Batch_Claims_Or_Consumes_The_Queued_Decision(
         bool finishBatch, string expectedMessage)
     {
@@ -599,7 +760,7 @@ public class DecisionProcessingSqlIntegrationTests
         await CreateSchemaAsync(db);
         await db.ExecuteAsync("""
             CREATE FUNCTION BibDedupe.GetDecisionQueue (@UserEmail NVARCHAR(256)) RETURNS TABLE AS RETURN
-            SELECT LeftBibId, RightBibId, ActionId, CAST(NULL AS INT) AS PrimaryMarcTomId,
+            SELECT LeftBibId, RightBibId, ActionId, QueueVersion, CAST(NULL AS INT) AS PrimaryMarcTomId,
                    NULL AS LeftTitle, NULL AS LeftAuthor, NULL AS RightTitle, NULL AS RightAuthor,
                    NULL AS TOM, NULL AS MatchesJson
             FROM BibDedupe.DecisionQueue WHERE UserEmail = @UserEmail;
@@ -610,18 +771,17 @@ public class DecisionProcessingSqlIntegrationTests
             Pair = new BibDupePair { LeftBibId = 10, RightBibId = 20 },
             Action = BibDupePairAction.Skip
         });
-        var read = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var version = (await sqlStore.GetAsync(Reviewer, 10, 20))!.QueueVersion!;
+        var updating = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var store = new Mock<IDecisionStore>(MockBehavior.Strict);
-        store.Setup(s => s.GetAsync(Reviewer, 10, 20)).Returns(async () =>
-        {
-            var decision = await sqlStore.GetAsync(Reviewer, 10, 20);
-            read.SetResult();
-            await resume.Task.WaitAsync(TestTimeout);
-            return decision;
-        });
-        store.Setup(s => s.UpdateAsync(Reviewer, It.IsAny<PairDecision>()))
-            .Returns((string user, PairDecision decision) => sqlStore.UpdateAsync(user, decision));
+        store.Setup(s => s.UpdateAsync(Reviewer, It.IsAny<PairDecision>(), It.IsAny<byte[]>()))
+            .Returns(async (string user, PairDecision decision, byte[] expectedVersion) =>
+            {
+                updating.SetResult();
+                await resume.Task.WaitAsync(TestTimeout);
+                return await sqlStore.UpdateAsync(user, decision, expectedVersion);
+            });
         var currentPair = new Mock<ICurrentPairStore>(MockBehavior.Strict);
         currentPair.Setup(s => s.ClearAsync(Reviewer)).Returns(Task.CompletedTask);
         var assignments = new Mock<IPairAssignmentStore>(MockBehavior.Strict);
@@ -631,11 +791,11 @@ public class DecisionProcessingSqlIntegrationTests
         var controller = CreateReviewController(Mock.Of<IBibDupePairRepository>(MockBehavior.Strict),
             store.Object, currentPair.Object, assignments.Object, navigation.Object);
 
-        var request = controller.Resolve("KeepLeft", 10, 20, true);
+        var request = controller.Resolve("KeepLeft", 10, 20, true, Convert.ToBase64String(version));
         IActionResult result;
         try
         {
-            await read.Task.WaitAsync(TestTimeout);
+            await updating.Task.WaitAsync(TestTimeout);
             await using var workerDb = database.CreateConnection();
             var tracker = new SqlDecisionBatchTracker(workerDb);
             var batch = (await tracker.StartAsync(Reviewer, DateTimeOffset.Now))!;
@@ -684,7 +844,7 @@ public class DecisionProcessingSqlIntegrationTests
 
         // While the queued row exists, this pair opens as a re-review.
         (await repository.GetByBibIdsAsync(10, 20, Reviewer)).Should().BeNull();
-        (await store.GetAsync(Reviewer, 10, 20)).Should().NotBeNull();
+        var version = (await store.GetAsync(Reviewer, 10, 20))!.QueueVersion!;
         var assignments = new SqlPairAssignmentStore(db);
         await assignments.AssignAsync(Reviewer, 10, 20);
         var currentPair = new Mock<ICurrentPairStore>(MockBehavior.Strict);
@@ -704,7 +864,7 @@ public class DecisionProcessingSqlIntegrationTests
 
         var eligiblePair = await repository.GetByBibIdsAsync(10, 20, Reviewer);
         eligiblePair.Should().NotBeNull();
-        var conflict = (await controller.Resolve("KeepRight", 10, 20, true))
+        var conflict = (await controller.Resolve("KeepRight", 10, 20, true, Convert.ToBase64String(version)))
             .Should().BeOfType<ConflictObjectResult>().Subject;
         conflict.StatusCode.Should().Be(StatusCodes.Status409Conflict);
         (await store.CountAsync(Reviewer)).Should().Be(0);
@@ -718,8 +878,10 @@ public class DecisionProcessingSqlIntegrationTests
         }
     }
 
-    [TestMethod]
-    public async Task Initial_Review_Cannot_Insert_After_A_Concurrent_Batch_Processes_The_Pair()
+    [DataTestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task Initial_Review_Cannot_Overwrite_A_Concurrent_Decision(bool processDecision)
     {
         await using var database = await SqlTestDatabase.CreateAsync();
         await using var db = database.CreateConnection();
@@ -737,8 +899,10 @@ public class DecisionProcessingSqlIntegrationTests
             await resume.Task.WaitAsync(TestTimeout);
             return pair;
         });
+        var navigation = new Mock<IPostDecisionNavigationService>();
+        navigation.SetReturnsDefault(Task.FromResult(new PostDecisionNavigationResult()));
         var controller = CreateReviewController(pausedRepository.Object, store, Mock.Of<ICurrentPairStore>(),
-            new SqlPairAssignmentStore(db), Mock.Of<IPostDecisionNavigationService>(MockBehavior.Strict));
+            new SqlPairAssignmentStore(db), navigation.Object);
         var request = controller.Resolve("KeepRight", 10, 20, false);
         IActionResult result;
         try
@@ -746,7 +910,10 @@ public class DecisionProcessingSqlIntegrationTests
             var pair = await read.Task.WaitAsync(TestTimeout);
             await using var workerDb = database.CreateConnection();
             await new SqlDecisionStore(workerDb).AddAsync(Reviewer, new PairDecision { Pair = pair, Action = BibDupePairAction.Skip });
-            (await ProcessReviewQueueAsync(workerDb)).SucceededCount.Should().Be(1);
+            if (processDecision)
+            {
+                (await ProcessReviewQueueAsync(workerDb)).SucceededCount.Should().Be(1);
+            }
         }
         finally
         {
@@ -755,10 +922,70 @@ public class DecisionProcessingSqlIntegrationTests
         }
 
         result.Should().BeOfType<ConflictObjectResult>().Which.StatusCode.Should().Be(StatusCodes.Status409Conflict);
-        (await store.CountAsync(Reviewer)).Should().Be(0);
-        (await db.QueryAsync<(string UserEmail, int KeptBibId, int DeletedBibId, int ActionId)>(
-            "SELECT UserEmail, KeptBibId, DeletedBibId, ActionId FROM BibDedupe.PairDecisions"))
-            .Should().Equal((Reviewer, 10, 20, (int)BibDupePairAction.Skip));
+        if (processDecision)
+        {
+            (await store.CountAsync(Reviewer)).Should().Be(0);
+            (await db.QueryAsync<(string UserEmail, int KeptBibId, int DeletedBibId, int ActionId)>(
+                "SELECT UserEmail, KeptBibId, DeletedBibId, ActionId FROM BibDedupe.PairDecisions"))
+                .Should().Equal((Reviewer, 10, 20, (int)BibDupePairAction.Skip));
+        }
+        else
+        {
+            (await store.GetAsync(Reviewer, 10, 20))!.Action.Should().Be(BibDupePairAction.Skip);
+            (await db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM BibDedupe.PairDecisions")).Should().Be(0);
+        }
+    }
+
+    [DataTestMethod]
+    [DataRow(true, BibDupePairAction.NotDuplicate, false)]
+    [DataRow(true, BibDupePairAction.Skip, true)]
+    [DataRow(false, BibDupePairAction.NotDuplicate, true)]
+    public async Task ReReview_Requires_The_Originally_Rendered_Queue_Version(
+        bool recreate, BibDupePairAction currentAction, bool noCount)
+    {
+        await using var database = await SqlTestDatabase.CreateAsync();
+        await using var db = database.CreateConnection();
+        await CreateSchemaAsync(db, "none", includeReviewPairs: true);
+        await db.ExecuteAsync(noCount ? "SET NOCOUNT ON;" : "SET NOCOUNT OFF;");
+        var repository = new BibDupePairRepository(db);
+        var store = new SqlDecisionStore(db);
+        var navigation = new Mock<IPostDecisionNavigationService>();
+        navigation.SetReturnsDefault(Task.FromResult(new PostDecisionNavigationResult()));
+        var controller = CreateReviewController(repository, store, Mock.Of<ICurrentPairStore>(),
+            new SqlPairAssignmentStore(db), navigation.Object);
+
+        (await controller.Resolve("Skip", 10, 20, false)).Should().BeOfType<OkObjectResult>();
+        var original = (await store.GetAsync(Reviewer, 10, 20))!;
+        var oldVersion = Convert.ToBase64String(original.QueueVersion!);
+        await store.AddAsync(OtherReviewer, original);
+        if (recreate)
+        {
+            await store.RemoveAsync(Reviewer, 10, 20);
+            (await controller.Resolve(currentAction.ToString(), 10, 20, false)).Should().BeOfType<OkObjectResult>();
+        }
+        else
+        {
+            (await controller.Resolve(currentAction.ToString(), 10, 20, true, oldVersion)).Should().BeOfType<OkObjectResult>();
+        }
+
+        var current = (await store.GetAsync(Reviewer, 10, 20))!;
+        current.Action.Should().Be(currentAction);
+        current.QueueVersion.Should().NotEqual(original.QueueVersion);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var conflict = (await controller.Resolve("KeepRight", 10, 20, true, oldVersion))
+                .Should().BeOfType<ConflictObjectResult>().Subject;
+            conflict.Value!.GetType().GetProperty("error")!.GetValue(conflict.Value)
+                .Should().Be("The queued decision changed or was removed. Refresh the review page and try again.");
+            var unchanged = (await store.GetAsync(Reviewer, 10, 20))!;
+            unchanged.Action.Should().Be(currentAction);
+            unchanged.QueueVersion.Should().Equal(current.QueueVersion);
+        }
+
+        (await controller.Resolve(currentAction.ToString(), 10, 20, true, Convert.ToBase64String(current.QueueVersion!)))
+            .Should().BeOfType<OkObjectResult>();
+        (await store.GetAsync(Reviewer, 10, 20))!.QueueVersion.Should().NotEqual(current.QueueVersion);
+        (await store.GetAsync(OtherReviewer, 10, 20))!.Action.Should().Be(BibDupePairAction.Skip);
     }
 
     private static ReviewController CreateReviewController(IBibDupePairRepository repository, IDecisionStore store,
@@ -774,14 +1001,20 @@ public class DecisionProcessingSqlIntegrationTests
             }
         };
 
-    private static async Task<DecisionProcessingSummary> ProcessReviewQueueAsync(SqlConnection db)
+    private static async Task<int> ClaimReviewBatchAsync(SqlConnection db, string reviewer)
     {
         var tracker = new SqlDecisionBatchTracker(db);
-        var batch = (await tracker.StartAsync(Reviewer, DateTimeOffset.Now))!;
+        var batch = (await tracker.StartAsync(reviewer, DateTimeOffset.Now))!;
         (await tracker.TryBeginDispatchAsync(batch.BatchId, DateTimeOffset.Now)).Should().BeTrue();
-        (await tracker.TryClaimAsync(batch.BatchId, Reviewer, DateTimeOffset.Now)).Should().BeTrue();
-        var summary = await new SqlDecisionProcessingExecutor(db).ExecuteAsync(batch.BatchId, Reviewer);
-        (await tracker.CompleteAsync(batch.BatchId, DateTimeOffset.Now)).Should().BeTrue();
+        (await tracker.TryClaimAsync(batch.BatchId, reviewer, DateTimeOffset.Now)).Should().BeTrue();
+        return batch.BatchId;
+    }
+
+    private static async Task<DecisionProcessingSummary> ProcessReviewQueueAsync(SqlConnection db, string reviewer = Reviewer)
+    {
+        var batchId = await ClaimReviewBatchAsync(db, reviewer);
+        var summary = await new SqlDecisionProcessingExecutor(db).ExecuteAsync(batchId, reviewer);
+        (await new SqlDecisionBatchTracker(db).CompleteAsync(batchId, DateTimeOffset.Now)).Should().BeTrue();
         return summary;
     }
 
@@ -877,7 +1110,8 @@ public class DecisionProcessingSqlIntegrationTests
         }
     }
 
-    private static async Task CreateSchemaAsync(SqlConnection db, string? catalogFaults = null, bool includeReviewPairs = false)
+    private static async Task CreateSchemaAsync(SqlConnection db, string? catalogFaults = null,
+        bool includeReviewPairs = false, bool useRealNotDuplicate = false)
     {
         await db.OpenAsync();
         var script = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "BibDedupe_Initialize.sql"));
@@ -899,7 +1133,7 @@ public class DecisionProcessingSqlIntegrationTests
         if (catalogFaults is null)
         {
             await db.ExecuteAsync("""
-                CREATE PROCEDURE BibDedupe.MergeBibs @LeftBibId INT, @RightBibId INT, @UserEmail NVARCHAR(256)
+                CREATE PROCEDURE BibDedupe.MergeBibs @LeftBibId INT, @RightBibId INT, @UserEmail NVARCHAR(256), @BatchId INT = NULL
                 AS SELECT 1;
                 """);
         }
@@ -911,7 +1145,9 @@ public class DecisionProcessingSqlIntegrationTests
                 .Replace("Polaris.Polaris.", $"[{db.Database}].Polaris.", StringComparison.OrdinalIgnoreCase)
                 .Replace("[Polaris].sys.sp_executesql", $"[{db.Database}].sys.sp_executesql", StringComparison.OrdinalIgnoreCase));
         }
-        await db.ExecuteAsync("""
+        await db.ExecuteAsync(useRealNotDuplicate
+            ? batches.Single(batch => batch.Contains("CREATE OR ALTER PROCEDURE BibDedupe.MarkNotDuplicate"))
+            : """
             CREATE PROCEDURE BibDedupe.MarkNotDuplicate @LeftBibId INT, @RightBibId INT, @UserEmail NVARCHAR(256)
             AS THROW 51090, 'Synthetic decision failure.', 1;
             """);
@@ -961,7 +1197,9 @@ public class DecisionProcessingSqlIntegrationTests
                 INSERT INTO Polaris.CatalogEffects VALUES (@Operation);
                 IF EXISTS (SELECT 1 FROM Polaris.Faults WHERE Operation = @Operation)
                 BEGIN
-                    DECLARE @Error NVARCHAR(128) = CONCAT('Synthetic failure in ', @Operation, '.');
+                    DECLARE @Error NVARCHAR(2048) = CONCAT(N'Synthetic failure in ', @Operation, N'.',
+                        CASE WHEN EXISTS (SELECT 1 FROM Polaris.Faults WHERE Operation <> @Operation)
+                             THEN CONCAT(N' ', REPLICATE(N'x', 1500)) END);
                     THROW 51100, @Error, 1;
                 END
             END;
@@ -994,6 +1232,12 @@ public class DecisionProcessingSqlIntegrationTests
             await db.ExecuteAsync(batch, new { CatalogFaults = catalogFaults });
         }
     }
+
+    private static PairDecision CreateDecision(int leftBibId, int rightBibId, BibDupePairAction action) => new()
+    {
+        Pair = new BibDupePair { LeftBibId = leftBibId, RightBibId = rightBibId },
+        Action = action
+    };
 
     private static Task AddDecisionsAsync(SqlConnection db) => db.ExecuteAsync("""
         INSERT INTO BibDedupe.DecisionQueue(UserEmail, LeftBibId, RightBibId, ActionId)

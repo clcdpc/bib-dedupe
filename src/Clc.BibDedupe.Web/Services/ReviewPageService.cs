@@ -40,7 +40,8 @@ public class ReviewPageService(
             TotalHoldCount = reviewPair.Pair.TotalHoldCount,
             ValidActions = validActions.ToHashSet(),
             IsReReview = isReReview,
-            ExistingDecisionAction = existingDecisionAction
+            ExistingDecisionAction = existingDecisionAction,
+            QueueVersion = reviewPair.ExistingDecision?.QueueVersion
         };
 
         return new ReviewPageResult
@@ -53,40 +54,31 @@ public class ReviewPageService(
 
     private async Task<ReviewPair?> GetReviewPairAsync(string userEmail, int? leftBibId, int? rightBibId)
     {
+        BibDupePair? nextPair = null;
         if (leftBibId is null || rightBibId is null)
         {
-            var nextPair = await nextPairResolver.GetNextPairForUserAsync(userEmail, filters: null);
-
-            return nextPair is null
-                ? null
-                : new ReviewPair(
-                    nextPair.LeftBibId,
-                    nextPair.RightBibId,
-                    nextPair.Clone(),
-                    null);
-        }
-
-        var pair = await repository.GetByBibIdsAsync(leftBibId.Value, rightBibId.Value, userEmail);
-        if (pair is not null)
-        {
-            return new ReviewPair(leftBibId.Value, rightBibId.Value, pair.Clone(), null);
+            nextPair = await nextPairResolver.GetNextPairForUserAsync(userEmail, filters: null);
+            if (nextPair is null)
+            {
+                return null;
+            }
+            leftBibId = nextPair.LeftBibId;
+            rightBibId = nextPair.RightBibId;
         }
 
         var existingDecision = await decisionStore.GetAsync(userEmail, leftBibId.Value, rightBibId.Value);
-        return existingDecision is null
-            ? null
-            : new ReviewPair(
-                leftBibId.Value,
-                rightBibId.Value,
-                existingDecision.Pair.Clone(),
-                new ReviewDecision(existingDecision.Action));
+        if (existingDecision is not null)
+        {
+            return new ReviewPair(leftBibId.Value, rightBibId.Value, existingDecision.Pair.Clone(), existingDecision);
+        }
+
+        var pair = nextPair ?? await repository.GetByBibIdsAsync(leftBibId.Value, rightBibId.Value, userEmail);
+        return pair is null ? null : new ReviewPair(leftBibId.Value, rightBibId.Value, pair.Clone(), null);
     }
 
     private sealed record ReviewPair(
         int LeftBibId,
         int RightBibId,
         BibDupePair Pair,
-        ReviewDecision? ExistingDecision);
-
-    private sealed record ReviewDecision(BibDupePairAction Action);
+        PairDecision? ExistingDecision);
 }

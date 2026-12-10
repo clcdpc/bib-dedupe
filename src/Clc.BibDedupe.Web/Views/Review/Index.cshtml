@@ -81,6 +81,7 @@
      data-left-title="@Model.LeftTitle"
      data-right-title="@Model.RightTitle"
      data-re-review="@(Model.IsReReview ? "true" : "false")"
+     data-queue-version="@(Model.QueueVersion is byte[] version ? Convert.ToBase64String(version) : string.Empty)"
      data-re-review-action="@(Model.ExistingDecisionAction?.ToString() ?? string.Empty)">
     @{ 
         ViewData["MatchPoints"] = Model.Matches;
