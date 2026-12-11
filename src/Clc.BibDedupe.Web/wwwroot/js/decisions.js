@@ -115,6 +115,10 @@ document.addEventListener('DOMContentLoaded', () => {
   if (submitButton && modalElement) {
     const modal = new bootstrap.Modal(modalElement);
 
+    const showSubmissionError = (message) => {
+      setError(modalElement.classList.contains('show') ? confirmError : errorAlert, message);
+    };
+
     submitButton.addEventListener('click', () => {
       if (pending || confirmedQueue !== null) {
         return;
@@ -126,6 +130,13 @@ document.addEventListener('DOMContentLoaded', () => {
       setError(confirmError);
       updateControls();
       modal.show();
+    });
+
+    modalElement.addEventListener('hide.bs.modal', () => {
+      if (confirmError?.textContent) {
+        setError(errorAlert, confirmError.textContent);
+        setError(confirmError);
+      }
     });
 
     modalElement.addEventListener('hidden.bs.modal', () => {
@@ -157,7 +168,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!response.ok) {
           const data = await response.json().catch(() => ({}));
           const message = data.error || 'Unable to submit decisions at this time.';
-          setError(confirmedQueue === null ? errorAlert : confirmError, message);
+          showSubmissionError(message);
           return;
         }
 
@@ -165,7 +176,7 @@ document.addEventListener('DOMContentLoaded', () => {
         window.location.reload();
       } catch (err) {
         console.error(err);
-        setError(confirmedQueue === null ? errorAlert : confirmError, 'An unexpected error occurred.');
+        showSubmissionError('An unexpected error occurred.');
       } finally {
         pending = false;
         updateControls();
