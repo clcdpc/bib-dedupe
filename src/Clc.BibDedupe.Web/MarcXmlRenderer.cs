@@ -1,5 +1,4 @@
-using System.Collections.Concurrent;
-using System.IO;
+﻿using System.Collections.Concurrent;
 using System.Text;
 using System.Xml.Xsl;
 using System.Xml;
@@ -9,7 +8,6 @@ namespace Clc.BibDedupe.Web
     public static class MarcXmlRenderer
     {
         private static readonly ConcurrentDictionary<string, XslCompiledTransform> _xsltCache = new();
-        private static readonly ConcurrentDictionary<string, string> _fileCache = new();
 
         // Transform with XSLT from a string
         public static string Transform(string marcXml, string xsltString)
@@ -37,9 +35,6 @@ namespace Clc.BibDedupe.Web
 
         // Transform with XSLT from a file
         public static string TransformFile(string marcXml, string xsltPath)
-        {
-            var xsltString = _fileCache.GetOrAdd(xsltPath, path => File.ReadAllText(path));
-            return Transform(marcXml, xsltString);
-        }
+            => Transform(marcXml, File.ReadAllText(xsltPath));
     }
 }

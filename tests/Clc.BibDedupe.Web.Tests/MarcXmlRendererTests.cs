@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Xml;
+using System.Xml.Xsl;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using FluentAssertions;
 using Clc.BibDedupe.Web;
@@ -44,6 +45,91 @@ namespace Clc.BibDedupe.Web.Tests
             {
                 File.Delete(tempFile);
             }
+        }
+
+        [TestMethod]
+        public void TransformFile_ShouldRender_AfterMalformedStylesheetIsRepaired()
+        {
+            var tempFile = Path.GetTempFileName();
+            try
+            {
+                File.WriteAllText(tempFile, "<");
+                Action render = () => MarcXmlRenderer.TransformFile(MarcXml, tempFile);
+                render.Should().Throw<XsltException>();
+
+                File.WriteAllText(tempFile, XsltString);
+                MarcXmlRenderer.TransformFile(MarcXml, tempFile).Should().Be(ExpectedOutput);
+            }
+            finally
+            {
+                File.Delete(tempFile);
+            }
+        }
+
+        [TestMethod]
+        public void TransformFile_ShouldUseUpdatedContents_WhenStylesheetIsReplaced()
+        {
+            var tempFile = Path.GetTempFileName();
+            try
+            {
+                File.WriteAllText(tempFile, XsltString);
+                MarcXmlRenderer.TransformFile(MarcXml, tempFile).Should().Be(ExpectedOutput);
+
+                File.WriteAllText(tempFile, XsltString.Replace("Result", "Updated", StringComparison.Ordinal));
+                MarcXmlRenderer.TransformFile(MarcXml, tempFile).Should().Be("<Updated>Hello World</Updated>");
+            }
+            finally
+            {
+                File.Delete(tempFile);
+            }
+        }
+
+        [TestMethod]
+        public void TransformFile_ShouldRender_AfterMissingStylesheetIsCreated()
+        {
+            var tempFile = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+            try
+            {
+                Action render = () => MarcXmlRenderer.TransformFile(MarcXml, tempFile);
+                render.Should().Throw<FileNotFoundException>();
+
+                File.WriteAllText(tempFile, XsltString);
+                MarcXmlRenderer.TransformFile(MarcXml, tempFile).Should().Be(ExpectedOutput);
+            }
+            finally
+            {
+                File.Delete(tempFile);
+            }
+        }
+
+        [TestMethod]
+        public void Transform_ShouldRenderEachInput_WhenStylesheetIsUnchanged()
+        {
+            const string secondInput = "<Source><Message>Second record</Message></Source>";
+
+            MarcXmlRenderer.Transform(MarcXml, XsltString).Should().Be(ExpectedOutput);
+            MarcXmlRenderer.Transform(secondInput, XsltString).Should().Be("<Result>Second record</Result>");
+            MarcXmlRenderer.Transform(MarcXml, XsltString).Should().Be(ExpectedOutput);
+        }
+
+        [TestMethod]
+        public void TransformFile_ShouldRenderIndependentRecords_WhenCalledConcurrently()
+        {
+            var directory = AppContext.BaseDirectory;
+            var stylesheet = Path.Combine(directory, "marc-to-html.xslt");
+            var records = new[]
+            {
+                File.ReadAllText(Path.Combine(directory, "TestData", "left.xml")),
+                File.ReadAllText(Path.Combine(directory, "TestData", "right.xml"))
+            };
+            var expected = records.Select(record => MarcXmlRenderer.TransformFile(record, stylesheet)).ToArray();
+            expected[0].Should().NotBe(expected[1]);
+
+            Parallel.For(0, 32, index =>
+            {
+                var recordIndex = index % records.Length;
+                MarcXmlRenderer.TransformFile(records[recordIndex], stylesheet).Should().Be(expected[recordIndex]);
+            });
         }
 
         [TestMethod]
