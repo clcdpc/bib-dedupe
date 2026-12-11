@@ -21,24 +21,30 @@ else
         var collapseId = $"batch-{batch.BatchId}-details";
         var failedResults = batch.Results.Where(r => !r.Succeeded).OrderBy(r => r.ProcessedAt).ToList();
         var succeededResults = batch.Results.Where(r => r.Succeeded).OrderBy(r => r.ProcessedAt).ToList();
+        var processingStopped = batch.HasFailed || batch.AwaitingRecovery;
         var statusText = batch.HasFailed
             ? "Failed"
             : batch.CompletedAt.HasValue
                 ? "Completed"
-                : "In progress";
-        var statusClass = batch.HasFailed ? "bg-danger" : batch.CompletedAt.HasValue ? "bg-success" : "bg-info";
+                : batch.AwaitingRecovery ? "Awaiting recovery"
+                : batch.AwaitingFinalStatus ? "Awaiting final status" : "In progress";
+        var statusClass = batch.HasFailed ? "bg-danger"
+            : batch.CompletedAt.HasValue ? "bg-success"
+            : batch.AwaitingRecovery ? "bg-warning text-dark" : "bg-info";
         var resultWord = batch.TotalResults == 1 ? "result" : "results";
         var failureWord = batch.FailureCount == 1 ? "failure" : "failures";
         var successWord = batch.SuccessCount == 1 ? "success" : "successes";
-        var summaryText = batch.HasFailed
+        var summaryText = processingStopped
             ? $"Processing stopped after {batch.TotalResults} {resultWord} with {batch.FailureCount} {failureWord}."
             : batch.CompletedAt.HasValue
                 ? batch.FailureCount > 0
                     ? $"Completed {batch.TotalResults} {resultWord} with {batch.SuccessCount} {successWord} and {batch.FailureCount} {failureWord}."
                     : $"Completed {batch.TotalResults} {resultWord} with {batch.SuccessCount} {successWord}."
-                : $"Processing {batch.TotalResults} {resultWord} so far: {batch.SuccessCount} {successWord} and {batch.FailureCount} {failureWord}.";
+                : batch.AwaitingFinalStatus
+                    ? $"Processing finished with {batch.TotalResults} recorded {resultWord}. The batch remains active until its final status is recorded."
+                    : $"Processing {batch.TotalResults} {resultWord} so far: {batch.SuccessCount} {successWord} and {batch.FailureCount} {failureWord}.";
         string? shortFailureMessage = null;
-        if (!string.IsNullOrWhiteSpace(batch.FailureMessage))
+        if (processingStopped && !string.IsNullOrWhiteSpace(batch.FailureMessage))
         {
             shortFailureMessage = batch.FailureMessage.Length > 160
                 ? batch.FailureMessage[..160] + "…"
@@ -51,7 +57,7 @@ else
                     <h2 class="h5 mb-1" id="batch-@batch.BatchId">Batch #@batch.BatchId</h2>
                     <div class="text-muted small">
                         Started @batch.StartedAt.ToLocalTime().ToString("f")
-                        @if (batch.HasFailed && batch.FailedAt is not null)
+                        @if (batch.FailedAt is not null)
                         {
                             <text>| Failed @batch.FailedAt.Value.ToLocalTime().ToString("f")</text>
                         }
@@ -61,7 +67,7 @@ else
                         }
                         else
                         {
-                            <text>| In progress</text>
+                            <text>| @statusText</text>
                         }
                     </div>
                 </div>
@@ -77,9 +83,13 @@ else
                         <span class="text-danger">Failed <strong>@batch.FailureCount</strong></span>
                     </div>
                     <p class="batch-summary-text mb-0">@summaryText</p>
+                    @if (batch.AwaitingRecovery)
+                    {
+                        <p class="mb-0">Recovery is required before you can submit another batch. Open View details and share the batch number and diagnostic with your administrator.</p>
+                    }
                     @if (!string.IsNullOrWhiteSpace(shortFailureMessage))
                     {
-                        <p class="batch-summary-text batch-summary-failure mb-0">Failure: @shortFailureMessage</p>
+                        <p class="batch-summary-text batch-summary-failure mb-0">@shortFailureMessage</p>
                     }
                 </div>
 
@@ -89,12 +99,12 @@ else
                 </button>
 
                 <div class="collapse batch-details" id="@collapseId">
-                    @if (batch.HasFailed || !batch.HasResults)
+                    @if (batch.HasFailed || batch.HasDiagnostic || !batch.HasResults)
                     {
                         <div class="batch-details-section">
-                            @if (batch.HasFailed)
+                            @if (processingStopped)
                             {
-                                <div class="alert alert-danger batch-failure-alert" role="alert">
+                                <div class="alert @(batch.AwaitingRecovery ? "alert-warning" : "alert-danger") batch-failure-alert" role="alert">
                                     @if (batch.FailedAt is not null)
                                     {
                                         <span>Processing failed @batch.FailedAt.Value.ToLocalTime().ToString("f").</span>
@@ -110,14 +120,22 @@ else
                                     }
                                 </div>
                             }
+                            else if (batch.HasDiagnostic)
+                            {
+                                <p class="mb-0"><strong>Recovery note</strong><span class="d-block text-break">@batch.FailureMessage</span></p>
+                            }
 
                             @if (!batch.HasResults)
                             {
-                                if (batch.HasFailed)
+                                if (processingStopped)
                                 {
-                                    <p class="text-muted mb-0">No results were processed before the failure.</p>
+                                    <p class="text-muted mb-0">No results were recorded before processing stopped.</p>
                                 }
-                                else
+                                else if (batch.AwaitingFinalStatus)
+                                {
+                                    <p class="text-muted mb-0">No results were recorded.</p>
+                                }
+                                else if (batch.CompletedAt is null)
                                 {
                                     <p class="text-muted mb-0">Results will appear here once processing begins.</p>
                                 }

@@ -66,8 +66,8 @@ namespace Clc.BibDedupe.Web
                     .AddSingleton<IBibDupePairRepository, TestFileBibDupePairRepository>()
                     .AddSingleton<IDecisionStore, SessionDecisionStore>()
                     .AddSingleton<IPairAssignmentStore, InMemoryPairAssignmentStore>()
-                    .AddSingleton<IDecisionBatchTracker, InMemoryDecisionBatchTracker>()
-                    .AddSingleton<IDecisionBatchHistoryService, InMemoryDecisionBatchHistoryService>()
+                    .AddSingleton<IDecisionBatchTracker, DisabledDecisionBatchTracker>()
+                    .AddSingleton<IDecisionBatchHistoryService, DisabledDecisionBatchHistoryService>()
                     .AddSingleton<IDecisionProcessingExecutor, NoOpDecisionProcessingExecutor>()
                     .AddSingleton<IEmailSender, NoOpEmailSender>();
 
@@ -79,14 +79,17 @@ namespace Clc.BibDedupe.Web
             }
             else
             {
+                // Closing the worker connection must end the SQL session even if execution is interrupted.
+                var processingConnection = new SqlConnectionStringBuilder(bibDedupeConn) { Pooling = false }.ConnectionString;
                 builder.Services
                     .AddScoped<IDbConnection>(sp => new SqlConnection(bibDedupeConn))
+                    .AddScoped(_ => new SqlConnection(processingConnection))
                     .AddScoped<IBibDupePairRepository, BibDupePairRepository>()
                     .AddScoped<IDecisionStore, SqlDecisionStore>()
                     .AddScoped<IPairAssignmentStore, SqlPairAssignmentStore>()
                     .AddScoped<IDecisionBatchTracker, SqlDecisionBatchTracker>()
                     .AddScoped<IDecisionBatchHistoryService, SqlDecisionBatchHistoryService>()
-                    .AddScoped<IDecisionProcessingExecutor, SqlDecisionProcessingExecutor>()
+                    .AddScoped<IDecisionProcessingExecutor>(sp => new SqlDecisionProcessingExecutor(sp.GetRequiredService<SqlConnection>()))
                     .AddScoped<IEmailSender, PostmarkEmailSender>();
 
                 builder.Services.AddHangfire(configuration => configuration

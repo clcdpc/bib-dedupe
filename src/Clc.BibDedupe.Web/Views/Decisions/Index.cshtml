@@ -20,9 +20,29 @@
 @if (Model.HasPendingBatch && batch is not null)
 {
     <div class="alert alert-info" role="status">
-        You have a batch in process that started at
+        Decision batch <strong>@batch.BatchId</strong> was submitted at
         <strong>@batch.StartedAt.ToLocalTime().ToString("g")</strong>.
-        You will be notified once processing is complete.
+        @if (!string.IsNullOrWhiteSpace(batch.FailureMessage))
+        {
+            <span>Awaiting recovery. Recovery is required before you can submit another batch.</span>
+            <a asp-action="Batches">View batch history</a>
+        }
+        else if (batch.ProcessingFinishedAt is not null)
+        {
+            <span>Processing has stopped. The batch is awaiting a final status.</span>
+        }
+        else if (batch.ExecutionStartedAt is not null)
+        {
+            <span>The batch was picked up for processing.</span>
+        }
+        else if (!string.IsNullOrEmpty(batch.JobId))
+        {
+            <span>The batch is queued for processing.</span>
+        }
+        else
+        {
+            <span>The batch is reserved and its dispatch is awaiting confirmation.</span>
+        }
     </div>
 }
 else
@@ -65,7 +85,10 @@ else
                 <tbody>
                 @foreach (var d in Model.Decisions)
                 {
-                    <tr data-action="@((int)d.Action)">
+                    var version = d.QueueVersion ?? [];
+                    <tr data-action="@((int)d.Action)"
+                        data-queue-entry="@DecisionQueueSnapshot.Entry(d.Pair.LeftBibId, d.Pair.RightBibId, version)"
+                        data-unavailable="@(!d.CatalogDetailsAvailable ? "true" : "false")">
                         <td class="bib-column">@await Html.PartialAsync("_BibIdLink", d.Pair.LeftBibId)</td>
                         <td class="work-column">
                             <div class="work-title">@d.Pair.LeftTitle</div>
@@ -86,13 +109,21 @@ else
                         </td>
                         <td class="decision-action" data-action-label="@d.Action">@d.Action</td>
                         <td>
-                            <a asp-controller="Review" asp-action="Index" asp-route-leftBibId="@d.Pair.LeftBibId" asp-route-rightBibId="@d.Pair.RightBibId" class="btn btn-sm review-btn">Review</a>
+                            @if (d.CatalogDetailsAvailable)
+                            {
+                                <a asp-controller="Review" asp-action="Index" asp-route-leftBibId="@d.Pair.LeftBibId" asp-route-rightBibId="@d.Pair.RightBibId" class="btn btn-sm review-btn">Review</a>
+                            }
+                            else
+                            {
+                                <span class="text-muted">Catalog details unavailable</span>
+                            }
                         </td>
                         <td>
                             <form asp-action="Remove" method="post" class="remove-form">
                                 @Html.AntiForgeryToken()
                                 <input type="hidden" name="leftBibId" value="@d.Pair.LeftBibId" />
                                 <input type="hidden" name="rightBibId" value="@d.Pair.RightBibId" />
+                                <input type="hidden" name="queueVersion" value="@Convert.ToBase64String(version)" />
                                 <button type="submit" class="btn btn-sm btn-danger">Remove</button>
                             </form>
                         </td>
@@ -127,7 +158,9 @@ else
                     <li><strong id="modal-keep-right">0</strong> keep right</li>
                     <li><strong id="modal-not-duplicate">0</strong> not duplicate</li>
                     <li><strong id="modal-skip">0</strong> skip</li>
+                    <li id="modal-unavailable" class="d-none"></li>
                 </ul>
+                <div class="alert alert-danger d-none" data-confirm-error role="alert"></div>
                 <p class="mb-0">Processing will continue in the background. You will not be able to make additional submissions while it is running.</p>
             </div>
             <div class="modal-footer">

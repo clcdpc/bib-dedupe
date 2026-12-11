@@ -17,10 +17,10 @@ public class TestLogger<T> : ILogger<T>
     public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
         Func<TState, Exception?, string> formatter)
     {
-        _entries.Add(new LogEntry(logLevel, formatter(state, exception)));
+        _entries.Add(new LogEntry(logLevel, formatter(state, exception), exception));
     }
 
-    public record struct LogEntry(LogLevel Level, string Message);
+    public record struct LogEntry(LogLevel Level, string Message, Exception? Exception);
 
     private sealed class NullScope : IDisposable
     {
