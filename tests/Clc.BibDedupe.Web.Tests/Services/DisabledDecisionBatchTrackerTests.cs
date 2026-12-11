@@ -2,6 +2,9 @@ using Clc.BibDedupe.Web.Models;
 using Clc.BibDedupe.Web.Services;
 using Clc.BibDedupe.Web.Tests.TestUtilities;
 using Hangfire;
+using Hangfire.Common;
+using Hangfire.MemoryStorage;
+using Hangfire.Server;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 
@@ -67,15 +70,24 @@ public class DisabledDecisionBatchTrackerTests
         Assert.IsNull(await store.GetAsync(Reviewer, 10, 20));
     }
 
-    [TestMethod]
-    public async Task Worker_Cannot_Claim_Or_Process_In_Disabled_Mode()
+    [DataTestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Worker_Cannot_Claim_Or_Process_In_Disabled_Mode(bool fromHangfire)
     {
         var executor = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
         var notifications = new Mock<IDecisionBatchNotificationService>(MockBehavior.Strict);
         var worker = new DecisionProcessingJob(executor.Object, new DisabledDecisionBatchTracker(), notifications.Object,
             NullLogger<DecisionProcessingJob>.Instance);
 
-        await worker.ExecuteAsync(1, Reviewer);
+        var storage = fromHangfire ? new MemoryStorage() : null;
+        using var connection = storage?.GetConnection();
+        var context = storage is null ? null : new PerformContext(storage, connection!,
+            new BackgroundJob("disabled-job",
+                Job.FromExpression<DecisionProcessingJob>(job => job.ExecuteAsync(1, Reviewer, null)), DateTime.UtcNow),
+            Mock.Of<IJobCancellationToken>());
+
+        await worker.ExecuteAsync(1, Reviewer, context);
 
         executor.VerifyNoOtherCalls();
         notifications.VerifyNoOtherCalls();

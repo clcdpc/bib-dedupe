@@ -638,6 +638,200 @@ public class DecisionProcessingSqlIntegrationTests
         notifications.VerifyNoOtherCalls();
     }
 
+    [DataTestMethod]
+    [DataRow("manual requeue", DisplayName = "Hangfire manual requeue waits while another batch completes")]
+    [DataRow("expired lease", DisplayName = "Hangfire redelivery after a live job's lease expires waits for success")]
+    [DataRow("processing failure", DisplayName = "Hangfire redelivery waits for the original worker's processing failure")]
+    [DataRow("shutdown", DisplayName = "Hangfire shutdown requeues a delivery waiting for the batch lock")]
+    public async Task Hangfire_Live_Redelivery_Waits_For_The_Original_Outcome(string delivery)
+    {
+        var failOriginal = delivery == "processing failure";
+        var stopWaitingWorker = delivery == "shutdown";
+        await using var database = await SqlTestDatabase.CreateAsync();
+        await using var db = database.CreateConnection();
+        await CreateSchemaAsync(db, "none");
+        await db.ExecuteAsync("""
+            INSERT INTO Polaris.PolarisUsers VALUES (1, @Reviewer, 1);
+            INSERT INTO BibDedupe.DecisionQueue (UserEmail, LeftBibId, RightBibId, ActionId)
+            VALUES (@Reviewer, 10, 20, 1), (@OtherReviewer, 30, 40, 3);
+            """, new { Reviewer, OtherReviewer });
+        var options = new SqlServerStorageOptions
+        {
+            PrepareSchemaIfNecessary = true,
+            TryAutoDetectSchemaDependentOptions = false,
+            SlidingInvisibilityTimeout = TimeSpan.FromMinutes(5),
+            QueuePollInterval = TimeSpan.Zero
+        };
+        var storage = new SqlServerStorage(database.ConnectionString, options);
+        var otherStorage = new SqlServerStorage(database.ConnectionString, options);
+        var client = new BackgroundJobClient(storage);
+        var tracker = new SqlDecisionBatchTracker(db);
+        var submission = new DecisionSubmissionService(tracker, new SqlDecisionProcessingExecutor(db), client,
+            NullLogger<DecisionSubmissionService>.Instance);
+        var queue = await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer);
+        var submitted = await submission.SubmitAsync(Reviewer, queue);
+        submitted.Success.Should().BeTrue();
+        var batch = submitted.BatchStatus!;
+        var queueJob = new { JobId = long.Parse(batch.JobId, CultureInfo.InvariantCulture) };
+
+        await using var processingDb = database.CreateConnection();
+        await processingDb.OpenAsync();
+        await using var trackingDb = database.CreateConnection();
+        await using var duplicateDb = database.CreateConnection();
+        var notifications = new Mock<IDecisionBatchNotificationService>();
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var realExecutor = new SqlDecisionProcessingExecutor(processingDb);
+        var gatedExecutor = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
+        gatedExecutor.Setup(e => e.ExecuteAsync(batch.BatchId, Reviewer, default)).Returns(async () =>
+        {
+            if (failOriginal)
+            {
+                await PauseAsync();
+            }
+            var summary = await realExecutor.ExecuteAsync(batch.BatchId, Reviewer);
+            if (!failOriginal)
+            {
+                await PauseAsync();
+            }
+            return summary;
+        });
+        async Task PauseAsync()
+        {
+            paused.SetResult();
+            await resume.Task.WaitAsync(TestTimeout);
+        }
+
+        var originalObserver = new PerformedJobs();
+        var duplicateObserver = new PerformedJobs();
+        var original = new DecisionProcessingJob(gatedExecutor.Object, new SqlDecisionBatchTracker(trackingDb),
+            notifications.Object, NullLogger<DecisionProcessingJob>.Instance);
+        var duplicateExecutor = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
+        var duplicate = new DecisionProcessingJob(duplicateExecutor.Object, new SqlDecisionBatchTracker(duplicateDb),
+            notifications.Object, NullLogger<DecisionProcessingJob>.Instance);
+
+        var monitoring = storage.GetMonitoringApi();
+        using var originalServer = StartWorker(storage, original, originalObserver);
+        BackgroundJobServer? duplicateServer = null;
+        DecisionBatchStatus active;
+        try
+        {
+            await paused.Task.WaitAsync(TestTimeout);
+            active = (await tracker.GetByBatchIdAsync(batch.BatchId))!;
+            active.ExecutionClaimAttemptId.Should().NotBeNull();
+            active.IsTerminal.Should().BeFalse();
+            active.ProcessingFinishedAt.HasValue.Should().Be(!failOriginal);
+            if (delivery == "expired lease")
+            {
+                (await db.QuerySingleAsync<int>("""
+                    UPDATE HangFire.JobQueue SET FetchedAt = DATEADD(minute, -10, GETUTCDATE()) WHERE JobId = @JobId;
+                    SELECT @@ROWCOUNT;
+                    """, queueJob)).Should().Be(1);
+            }
+            else
+            {
+                client.Requeue(batch.JobId, ProcessingState.StateName).Should().BeTrue();
+            }
+
+            duplicateServer = StartWorker(otherStorage, duplicate, duplicateObserver);
+            var duplicateCompletion = duplicateObserver.WaitAsync(batch.JobId);
+            var firstWait = await WaitForBatchLockAsync(db);
+            await WaitForBatchLockAsync(db, firstWait);
+
+            if (delivery == "manual requeue")
+            {
+                var other = await submission.SubmitAsync(OtherReviewer, await SqlTestDatabase.ReadQueueSnapshotAsync(db, OtherReviewer));
+                other.Success.Should().BeTrue();
+                await using var otherDb = database.CreateConnection();
+                var otherWorker = new DecisionProcessingJob(new SqlDecisionProcessingExecutor(otherDb),
+                    new SqlDecisionBatchTracker(otherDb), Mock.Of<IDecisionBatchNotificationService>(),
+                    NullLogger<DecisionProcessingJob>.Instance);
+                using var otherServer = StartWorker(otherStorage, otherWorker, new PerformedJobs());
+                (await ReadFinalHangfireStateAsync(storage, other.BatchStatus!.JobId)).Should().Be(SucceededState.StateName);
+                (await tracker.GetByBatchIdAsync(other.BatchStatus.BatchId))!.IsCompleted.Should().BeTrue();
+            }
+
+            monitoring.JobDetails(batch.JobId).History.Select(s => s.StateName).Should().Equal(delivery == "expired lease"
+                ? [ProcessingState.StateName, ProcessingState.StateName, EnqueuedState.StateName]
+                : [ProcessingState.StateName, EnqueuedState.StateName, ProcessingState.StateName, EnqueuedState.StateName]);
+            (await tracker.GetByBatchIdAsync(batch.BatchId)).Should().Be(active);
+            duplicateCompletion.IsCompleted.Should().BeFalse();
+            notifications.VerifyNoOtherCalls();
+
+            if (stopWaitingWorker)
+            {
+                duplicateServer.SendStop();
+                var shutdownError = (await duplicateCompletion)?.GetBaseException();
+                shutdownError.Should().BeOfType<OperationCanceledException>();
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await duplicateServer.WaitForShutdownAsync(timeout.Token);
+                (await db.QuerySingleAsync<int>("""
+                    SELECT COUNT(*) FROM HangFire.JobQueue WHERE JobId = @JobId AND FetchedAt IS NULL;
+                    """, queueJob)).Should().Be(1);
+                monitoring.JobDetails(batch.JobId).History[0].StateName.Should().Be(ProcessingState.StateName);
+                (await tracker.GetByBatchIdAsync(batch.BatchId)).Should().Be(active);
+            }
+
+            if (failOriginal)
+            {
+                await WithQueueLockedAsync(database, processingDb, async () =>
+                {
+                    resume.SetResult();
+                    var error = await originalObserver.WaitAsync(batch.JobId);
+                    error!.GetBaseException().Should().BeOfType<SqlException>().Which.Number.Should().Be(1222);
+                });
+            }
+            else
+            {
+                resume.SetResult();
+                (await originalObserver.WaitAsync(batch.JobId)).Should().BeNull();
+            }
+
+            if (!stopWaitingWorker)
+            {
+                var duplicateError = (await duplicateCompletion)?.GetBaseException();
+                // The original worker can publish the terminal Hangfire state before the waiter checks cancellation.
+                if (duplicateError is not JobAbortedException)
+                {
+                    if (failOriginal)
+                    {
+                        duplicateError.Should().BeOfType<InvalidOperationException>().Which.Message.Should().Contain("processing failure");
+                    }
+                    else
+                    {
+                        duplicateError.Should().BeNull();
+                    }
+                }
+            }
+        }
+        finally
+        {
+            resume.TrySetResult();
+            duplicateServer?.Dispose();
+        }
+
+        var expectedState = failOriginal ? FailedState.StateName : SucceededState.StateName;
+        (await ReadFinalHangfireStateAsync(storage, batch.JobId)).Should().Be(expectedState);
+        var outcome = (await tracker.GetByBatchIdAsync(batch.BatchId))!;
+        outcome.JobId.Should().Be(batch.JobId);
+        outcome.ExecutionClaimAttemptId.Should().Be(active.ExecutionClaimAttemptId);
+        outcome.IsCompleted.Should().Be(!failOriginal);
+        outcome.IsFailed.Should().Be(failOriginal);
+        (await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer)).SetEquals(failOriginal ? queue : []).Should().BeTrue();
+        (await db.QuerySingleAsync<int>("SELECT COUNT(*) FROM BibDedupe.DecisionBatchResults WHERE BatchId = @BatchId",
+            new { batch.BatchId })).Should().Be(failOriginal ? 0 : 1);
+        (await db.QueryAsync<string>("SELECT Operation FROM Polaris.CatalogEffects ORDER BY Id"))
+            .Should().Equal(failOriginal ? [] : ["UnIndexBib", "Cat_ReassignBibRecordLinks", "IndexBib"]);
+        notifications.Verify(n => n.NotifyCompletedAsync(Reviewer,
+            It.Is<DecisionProcessingSummary>(s => s.TotalDecisions == 1 && s.SucceededCount == 1 && s.FailedCount == 0),
+            It.IsAny<DateTimeOffset>()), failOriginal ? Times.Never() : Times.Once());
+        notifications.Verify(n => n.NotifyFailedAsync(Reviewer, null, It.IsAny<DateTimeOffset>(),
+            It.IsAny<string>()), failOriginal ? Times.Once() : Times.Never());
+        notifications.VerifyNoOtherCalls();
+        gatedExecutor.Verify(e => e.ExecuteAsync(batch.BatchId, Reviewer, default), Times.Once);
+        duplicateExecutor.VerifyNoOtherCalls();
+    }
+
     [TestMethod]
     public async Task Hangfire_Redelivery_After_Worker_Crash_Requires_Reconciliation()
     {
@@ -722,15 +916,18 @@ public class DecisionProcessingSqlIntegrationTests
 
         var retryError = await RunJobAsync(FailedState.StateName);
         retryError.Should().BeOfType<InvalidOperationException>().Which.Message
-            .Should().Contain($"Decision batch {batch.BatchId}").And.Contain("failed or interrupted");
+            .Should().Contain($"Decision batch {batch.BatchId}").And.Contain("awaiting recovery");
         monitoring.JobDetails(batch.JobId).History.Select(state => state.StateName)
             .Should().Equal(FailedState.StateName, ProcessingState.StateName, ProcessingState.StateName, EnqueuedState.StateName);
         (await tracker.GetByBatchIdAsync(batch.BatchId)).Should().Be(interrupted);
         (await submission.SubmitAsync(Reviewer, queue)).Should().BeEquivalentTo(DecisionSubmissionResult.AlreadyInProgress(interrupted));
 
+        const string recoveryNote = "Operator verified the committed catalog outcome.";
+        (await tracker.TryRecordRecoveryDiagnosticAsync(batch.BatchId, claimId, recoveryNote)).Should().BeTrue();
         (await tracker.CompleteAsync(batch.BatchId, interrupted.ProcessingFinishedAt!.Value)).Should().BeTrue();
         var reconciled = (await tracker.GetByBatchIdAsync(batch.BatchId))!;
         reconciled.CompletedAt.Should().Be(interrupted.ProcessingFinishedAt);
+        reconciled.FailureMessage.Should().Be(recoveryNote);
         (await tracker.GetCurrentAsync(Reviewer)).Should().BeNull();
         client.Requeue(batch.JobId, FailedState.StateName).Should().BeTrue();
         (await RunJobAsync(SucceededState.StateName)).Should().BeNull();
@@ -1035,7 +1232,11 @@ public class DecisionProcessingSqlIntegrationTests
         (await tracker.TryBeginDispatchAsync(batch.BatchId, DateTimeOffset.Now)).Should().BeTrue();
         const string jobId = "same-job";
         var job = Job.FromExpression<DecisionProcessingJob>(worker => worker.ExecuteAsync(batch.BatchId, Reviewer, null));
-        var context = new PerformContext(Mock.Of<JobStorage>(), Mock.Of<Hangfire.Storage.IStorageConnection>(),
+        // Use no-op storage locks to exercise the durable claim protection on its own.
+        var batchLock = Mock.Of<IDisposable>();
+        var connection = Mock.Of<Hangfire.Storage.IStorageConnection>(c =>
+            c.AcquireDistributedLock(It.IsAny<string>(), It.IsAny<TimeSpan>()) == batchLock);
+        var context = new PerformContext(Mock.Of<JobStorage>(), connection,
             new BackgroundJob(jobId, job, DateTime.UtcNow), Mock.Of<IJobCancellationToken>());
 
         var claimCommitted = new TaskCompletionSource<Guid>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -3091,6 +3292,24 @@ public class DecisionProcessingSqlIntegrationTests
                 return state;
             }
 
+            await Task.Delay(20, timeout.Token);
+        }
+    }
+
+    private static async Task<DateTime> WaitForBatchLockAsync(SqlConnection observer, DateTime? previousWait = null)
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var command = new CommandDefinition("""
+            SELECT MAX(start_time) FROM sys.dm_exec_requests
+            WHERE database_id = DB_ID() AND blocking_session_id > 0
+                AND wait_resource LIKE 'APPLICATION:%bib-dedupe:batch:%';
+            """, cancellationToken: timeout.Token);
+        while (true)
+        {
+            if (await observer.ExecuteScalarAsync<DateTime?>(command) is { } start && start > previousWait.GetValueOrDefault())
+            {
+                return start;
+            }
             await Task.Delay(20, timeout.Token);
         }
     }

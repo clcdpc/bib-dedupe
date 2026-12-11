@@ -5,9 +5,7 @@ using Clc.BibDedupe.Web.Tests.TestUtilities;
 using Hangfire;
 using Hangfire.Common;
 using Hangfire.Server;
-using Hangfire.States;
 using Hangfire.Storage;
-using Hangfire.Storage.Monitoring;
 using Microsoft.Extensions.Logging;
 using Moq;
 
@@ -488,7 +486,6 @@ public class DecisionProcessingJobTests
 
     [DataTestMethod]
     [DataRow("direct call")]
-    [DataRow("ordinary processing")]
     [DataRow("completed")]
     [DataRow("reconciled")]
     [DataRow("cancelled")]
@@ -516,20 +513,11 @@ public class DecisionProcessingJobTests
             ProcessingStartedAt = now
         };
         var recovery = active with { FailureMessage = "Catalog recovery required." };
-        var monitoring = new Mock<IMonitoringApi>(MockBehavior.Strict);
-        if (scenario == "ordinary processing")
-        {
-            monitoring.Setup(m => m.JobDetails(HangfireJobId)).Returns(new JobDetailsDto
-            {
-                History = [new StateHistoryDto { StateName = ProcessingState.StateName }]
-            });
-        }
-        var context = jobId is null ? null : CreateHangfireContext(monitoring.Object);
+        var context = jobId is null ? null : CreateHangfireContext();
         if (context is not null)
         {
             DecisionBatchStatus? persisted = scenario switch
             {
-                "ordinary processing" => active,
                 "completed" => active with { CompletedAt = now },
                 "reconciled" => recovery with { CompletedAt = now },
                 "cancelled" => recovery with { ExecutionStartedAt = null, ProcessingStartedAt = null, FailedAt = now },
@@ -546,18 +534,14 @@ public class DecisionProcessingJobTests
 
         trackerMock.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>(), jobId), Times.Once);
         trackerMock.Verify(t => t.GetByBatchIdAsync(BatchId), context is null ? Times.Never() : Times.Once());
-        monitoring.Verify(m => m.JobDetails(HangfireJobId), scenario == "ordinary processing" ? Times.Once() : Times.Never());
         trackerMock.VerifyNoOtherCalls();
         executorMock.VerifyNoOtherCalls();
         notificationMock.VerifyNoOtherCalls();
         logger.Entries.Should().BeEmpty();
     }
 
-    [DataTestMethod]
-    [DataRow("batch read fails")]
-    [DataRow("history read fails")]
-    [DataRow("history is missing")]
-    public async Task A_Rejected_Claim_With_An_Unreadable_Outcome_Logs_And_Propagates_The_Error(string scenario)
+    [TestMethod]
+    public async Task A_Rejected_Claim_With_An_Unreadable_Batch_Logs_And_Propagates_The_Error()
     {
         var executor = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
         var tracker = new Mock<IDecisionBatchTracker>(MockBehavior.Strict);
@@ -566,37 +550,40 @@ public class DecisionProcessingJobTests
         var worker = new DecisionProcessingJob(executor.Object, tracker.Object, notifications.Object, logger);
         var readError = new InvalidOperationException("Job outcome is unavailable.");
         tracker.Setup(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>(), HangfireJobId)).ReturnsAsync(false);
-        var monitoring = new Mock<IMonitoringApi>(MockBehavior.Strict);
-        if (scenario == "batch read fails")
-        {
-            tracker.Setup(t => t.GetByBatchIdAsync(BatchId)).ThrowsAsync(readError);
-        }
-        else
-        {
-            tracker.Setup(t => t.GetByBatchIdAsync(BatchId)).ReturnsAsync(new DecisionBatchStatus
-            {
-                BatchId = BatchId, JobId = HangfireJobId, StartedAt = DateTimeOffset.UnixEpoch,
-                ExecutionStartedAt = DateTimeOffset.UnixEpoch
-            });
-            var history = monitoring.Setup(m => m.JobDetails(HangfireJobId));
-            if (scenario == "history read fails")
-                history.Throws(readError);
-            else
-                history.Returns(() => null!);
-        }
+        tracker.Setup(t => t.GetByBatchIdAsync(BatchId)).ThrowsAsync(readError);
+        var batchLock = new Mock<IDisposable>();
+        var connection = new Mock<IStorageConnection>(MockBehavior.Strict);
+        connection.Setup(c => c.AcquireDistributedLock($"bib-dedupe:batch:{BatchId}", It.IsAny<TimeSpan>())).Returns(batchLock.Object);
 
         var error = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
-            () => worker.ExecuteAsync(BatchId, UserEmail, CreateHangfireContext(monitoring.Object)));
-        if (scenario == "history is missing")
-            error.Message.Should().Contain("state history");
-        else
-            error.Should().BeSameAs(readError);
+            () => worker.ExecuteAsync(BatchId, UserEmail, CreateHangfireContext(connection.Object)));
+        error.Should().BeSameAs(readError);
 
         logger.Entries.Should().ContainSingle(e => e.Level == LogLevel.Error && e.Exception == error &&
             e.Message.Contains(HangfireJobId) && e.Message.Contains(BatchId.ToString(CultureInfo.InvariantCulture)));
         tracker.Verify(t => t.TryClaimAsync(BatchId, UserEmail, It.IsAny<Guid>(), It.IsAny<DateTimeOffset>(), HangfireJobId), Times.Once);
         tracker.Verify(t => t.GetByBatchIdAsync(BatchId), Times.Once);
-        monitoring.Verify(m => m.JobDetails(HangfireJobId), scenario == "batch read fails" ? Times.Never() : Times.Once());
+        batchLock.Verify(l => l.Dispose(), Times.Once);
+        tracker.VerifyNoOtherCalls();
+        executor.VerifyNoOtherCalls();
+        notifications.VerifyNoOtherCalls();
+    }
+
+    [TestMethod]
+    public async Task Storage_Failure_Acquiring_The_Batch_Lock_Fails_Before_Claiming()
+    {
+        var executor = new Mock<IDecisionProcessingExecutor>(MockBehavior.Strict);
+        var tracker = new Mock<IDecisionBatchTracker>(MockBehavior.Strict);
+        var notifications = new Mock<IDecisionBatchNotificationService>(MockBehavior.Strict);
+        var worker = new DecisionProcessingJob(executor.Object, tracker.Object, notifications.Object, new TestLogger<DecisionProcessingJob>());
+        var connection = new Mock<IStorageConnection>(MockBehavior.Strict);
+        var storageError = new InvalidOperationException("Hangfire storage is unavailable.");
+        connection.Setup(c => c.AcquireDistributedLock($"bib-dedupe:batch:{BatchId}", It.IsAny<TimeSpan>())).Throws(storageError);
+
+        (await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+            () => worker.ExecuteAsync(BatchId, UserEmail, CreateHangfireContext(connection.Object)))).Should().BeSameAs(storageError);
+
+        connection.Verify(c => c.AcquireDistributedLock($"bib-dedupe:batch:{BatchId}", It.IsAny<TimeSpan>()), Times.Once);
         tracker.VerifyNoOtherCalls();
         executor.VerifyNoOtherCalls();
         notifications.VerifyNoOtherCalls();
@@ -620,11 +607,13 @@ public class DecisionProcessingJobTests
             .Which.Message.Should().Contain("Ignoring legacy decision processing job without a batch ID");
     }
 
-    private static PerformContext CreateHangfireContext(IMonitoringApi monitoring)
+    private static PerformContext CreateHangfireContext(IStorageConnection? connection = null)
     {
         var storage = new Mock<JobStorage>(MockBehavior.Strict);
-        storage.Setup(s => s.GetMonitoringApi()).Returns(monitoring);
-        return new(storage.Object, Mock.Of<IStorageConnection>(),
+        var batchLock = Mock.Of<IDisposable>();
+        connection ??= Mock.Of<IStorageConnection>(c =>
+            c.AcquireDistributedLock(It.IsAny<string>(), It.IsAny<TimeSpan>()) == batchLock);
+        return new(storage.Object, connection,
             new BackgroundJob(HangfireJobId,
                 Job.FromExpression<DecisionProcessingJob>(worker => worker.ExecuteAsync(BatchId, UserEmail, null)), DateTime.UtcNow),
             Mock.Of<IJobCancellationToken>());

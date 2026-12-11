@@ -1,7 +1,7 @@
 using Clc.BibDedupe.Web.Models;
 using Hangfire;
 using Hangfire.Server;
-using Hangfire.States;
+using Hangfire.Storage;
 using Microsoft.Extensions.Logging;
 
 namespace Clc.BibDedupe.Web.Services;
@@ -25,6 +25,9 @@ public class DecisionProcessingJob(
     [AutomaticRetry(Attempts = 0)]
     public async Task ExecuteAsync(int batchId, string userEmail, PerformContext? context = null)
     {
+        using var batchLock = context is null ? null : AcquireBatchLock(batchId, context);
+        context?.CancellationToken.ThrowIfCancellationRequested();
+
         var jobId = context?.BackgroundJob.Id;
         var claimAttemptId = Guid.NewGuid();
         bool claimed;
@@ -49,9 +52,9 @@ public class DecisionProcessingJob(
 
         if (!claimed)
         {
-            if (context is not null)
+            if (jobId is not null)
             {
-                await CheckRejectedClaimOutcomeAsync(batchId, context);
+                await CheckRejectedClaimOutcomeAsync(batchId, jobId);
             }
             return;
         }
@@ -102,9 +105,25 @@ public class DecisionProcessingJob(
         await TryNotifyCompletedAsync(userEmail, summary, completedAt);
     }
 
-    private async Task CheckRejectedClaimOutcomeAsync(int batchId, PerformContext context)
+    private static IDisposable AcquireBatchLock(int batchId, PerformContext context)
     {
-        var jobId = context.BackgroundJob.Id;
+        var resource = FormattableString.Invariant($"bib-dedupe:batch:{batchId}");
+        while (true)
+        {
+            context.CancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return context.Connection.AcquireDistributedLock(resource, TimeSpan.FromSeconds(1));
+            }
+            catch (DistributedLockTimeoutException)
+            {
+                // Retry contention in short intervals so Hangfire can cancel the wait.
+            }
+        }
+    }
+
+    private async Task CheckRejectedClaimOutcomeAsync(int batchId, string jobId)
+    {
         DecisionBatchStatus? batch;
         try
         {
@@ -127,34 +146,7 @@ public class DecisionProcessingJob(
             throw new InvalidOperationException($"Decision batch {batchId} has a recorded processing failure. See Batch History for details.");
         }
 
-        if (!string.IsNullOrWhiteSpace(batch.FailureMessage))
-        {
-            throw new InvalidOperationException($"Decision batch {batchId} is awaiting recovery. See Batch History for the saved diagnostic.");
-        }
-
-        bool earlierAttemptNeedsRecovery;
-        try
-        {
-            // Hangfire writes the current Processing state before invoking the worker.
-            var history = context.Storage?.GetMonitoringApi()?.JobDetails(jobId)?.History;
-            if (history is not { Count: > 0 })
-            {
-                throw new InvalidOperationException($"The state history of Hangfire job {jobId} is unavailable.");
-            }
-
-            earlierAttemptNeedsRecovery = history.Any(state => state.StateName == FailedState.StateName) ||
-                history.Count(state => state.StateName == ProcessingState.StateName) > 1;
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Could not confirm the state history of Hangfire job {JobId} for decision batch {BatchId}", jobId, batchId);
-            throw;
-        }
-
-        if (earlierAttemptNeedsRecovery)
-        {
-            throw new InvalidOperationException($"Decision batch {batchId} is awaiting recovery after a failed or interrupted Hangfire attempt. See Batch History for its current status.");
-        }
+        throw new InvalidOperationException($"Decision batch {batchId} is awaiting recovery. See Batch History for its current status.");
     }
 
     private async Task<bool> HasUnstartedClaimAsync(int batchId, string userEmail, Guid claimAttemptId, string? jobId)
