@@ -7,6 +7,7 @@ public class DecisionSubmissionResult
     }
 
     public bool Success { get; private init; }
+    public bool IsQueueChanged { get; private init; }
     public string? ErrorMessage { get; private init; }
     public DecisionBatchStatus? BatchStatus { get; private init; }
 
@@ -27,6 +28,12 @@ public class DecisionSubmissionResult
     {
         Success = false,
         ErrorMessage = "There are no decisions to submit."
+    };
+
+    public static DecisionSubmissionResult QueueChanged() => new()
+    {
+        IsQueueChanged = true,
+        ErrorMessage = "The decision queue changed. Refresh the Decisions page and review the queue before submitting."
     };
 
     public static DecisionSubmissionResult ProcessingUnavailable() => new()

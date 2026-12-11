@@ -13,7 +13,7 @@ public class SqlDecisionBatchHistoryService(IDbConnection db) : IDecisionBatchHi
     public async Task<IReadOnlyList<DecisionBatchHistory>> GetHistoryAsync(string userEmail)
     {
         var rows = (await db.QueryAsync<BatchResultRow>(
-            @"SELECT b.BatchId, b.StartedAt, b.CompletedAt, b.FailedAt, b.FailureMessage,
+            @"SELECT b.BatchId, b.StartedAt, b.ProcessingFinishedAt, b.CompletedAt, b.FailedAt, b.FailureMessage,
                      r.ResultId, r.LeftBibId, r.RightBibId, r.ActionId, r.Succeeded, r.ErrorMessage, r.ProcessedAt
               FROM BibDedupe.DecisionBatches b
               LEFT JOIN BibDedupe.DecisionBatchResults r ON b.BatchId = r.BatchId
@@ -36,6 +36,9 @@ public class SqlDecisionBatchHistoryService(IDbConnection db) : IDecisionBatchHi
                 {
                     BatchId = row.BatchId,
                     StartedAt = new DateTimeOffset(DateTime.SpecifyKind(row.StartedAt, DateTimeKind.Local)),
+                    ProcessingFinishedAt = row.ProcessingFinishedAt.HasValue
+                        ? new DateTimeOffset(DateTime.SpecifyKind(row.ProcessingFinishedAt.Value, DateTimeKind.Local))
+                        : (DateTimeOffset?)null,
                     CompletedAt = row.CompletedAt.HasValue
                         ? new DateTimeOffset(DateTime.SpecifyKind(row.CompletedAt.Value, DateTimeKind.Local))
                         : (DateTimeOffset?)null,
@@ -84,6 +87,7 @@ public class SqlDecisionBatchHistoryService(IDbConnection db) : IDecisionBatchHi
             {
                 BatchId = b.BatchId,
                 StartedAt = b.StartedAt,
+                ProcessingFinishedAt = b.ProcessingFinishedAt,
                 CompletedAt = b.CompletedAt,
                 FailedAt = b.FailedAt,
                 FailureMessage = b.FailureMessage,
@@ -100,6 +104,7 @@ public class SqlDecisionBatchHistoryService(IDbConnection db) : IDecisionBatchHi
     {
         public required int BatchId { get; init; }
         public required DateTimeOffset StartedAt { get; init; }
+        public DateTimeOffset? ProcessingFinishedAt { get; init; }
         public DateTimeOffset? CompletedAt { get; init; }
         public DateTimeOffset? FailedAt { get; set; }
         public string? FailureMessage { get; set; }
@@ -110,6 +115,7 @@ public class SqlDecisionBatchHistoryService(IDbConnection db) : IDecisionBatchHi
     {
         public int BatchId { get; init; }
         public DateTime StartedAt { get; init; }
+        public DateTime? ProcessingFinishedAt { get; init; }
         public DateTime? CompletedAt { get; init; }
         public DateTime? FailedAt { get; init; }
         public string? FailureMessage { get; init; }

@@ -6,5 +6,5 @@ namespace Clc.BibDedupe.Web.Services;
 public interface IDecisionProcessingExecutor
 {
     Task<bool> CanProcessAsync();
-    Task<DecisionProcessingSummary> ExecuteAsync(string userEmail, CancellationToken cancellationToken = default);
+    Task<DecisionProcessingSummary> ExecuteAsync(int batchId, string userEmail, CancellationToken cancellationToken = default);
 }

@@ -6,7 +6,7 @@ public class NoOpDecisionProcessingExecutor : IDecisionProcessingExecutor
 {
     public Task<bool> CanProcessAsync() => Task.FromResult(false);
 
-    public Task<DecisionProcessingSummary> ExecuteAsync(string userEmail, CancellationToken cancellationToken = default) =>
+    public Task<DecisionProcessingSummary> ExecuteAsync(int batchId, string userEmail, CancellationToken cancellationToken = default) =>
         Task.FromResult(new DecisionProcessingSummary
         {
             TotalDecisions = 0,

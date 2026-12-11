@@ -14,12 +14,13 @@ namespace Clc.BibDedupe.Web.Tests.Controllers;
 public class DecisionsControllerTests
 {
     private const string UserEmail = "user@example.com";
+    private const string Version = "AAAAAAAAAAA=";
+    private const string Snapshot = "[\"10:20:AAAAAAAAAAA=\"]";
     private static readonly DateTimeOffset StartedAt = new(2026, 1, 15, 10, 0, 0, TimeSpan.FromHours(-5));
     private static readonly DecisionBatchStatus ActiveBatch = new() { JobId = "batch-1", StartedAt = StartedAt };
 
     private readonly Mock<IDecisionStore> _store = new(MockBehavior.Strict);
     private readonly Mock<IDecisionSubmissionService> _submission = new(MockBehavior.Strict);
-    private readonly Mock<IDecisionBatchTracker> _tracker = new(MockBehavior.Strict);
     private readonly Mock<IDecisionBatchHistoryService> _history = new(MockBehavior.Strict);
 
     [TestMethod]
@@ -82,64 +83,90 @@ public class DecisionsControllerTests
         redirect.RouteValues.Should().ContainKey("rightBibId").WhoseValue.Should().Be(20);
     }
 
-    [TestMethod]
-    public async Task Remove_Rejects_The_Request_While_A_Batch_Is_Active()
+    [DataTestMethod]
+    [DataRow(null)]
+    [DataRow("invalid")]
+    [DataRow("[\"10:20:bad-version\"]")]
+    [DataRow("[\"10:20:AAAAAAAAAAA=\",\"10:20:AAAAAAAAAAE=\"]")]
+    public async Task Submit_Rejects_Missing_Or_Invalid_Snapshots(string? snapshot)
     {
-        _tracker.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync(ActiveBatch);
+        var error = (await CreateController(ajax: true).Submit(snapshot)).Should().BeOfType<ObjectResult>().Subject;
+        error.StatusCode.Should().Be(StatusCodes.Status400BadRequest);
+        JsonSerializer.SerializeToElement(error.Value).GetProperty("error").GetString().Should().Contain("Refresh");
+        _submission.VerifyNoOtherCalls();
+    }
 
-        var conflict = (await CreateController().Remove(10, 20)).Should().BeOfType<ConflictObjectResult>().Subject;
+    [DataTestMethod]
+    [DataRow(null)]
+    [DataRow("invalid")]
+    [DataRow("eA==")]
+    public async Task Remove_Rejects_Missing_Or_Invalid_Versions(string? version)
+    {
+        var error = (await CreateController(ajax: true).Remove(10, 20, version)).Should().BeOfType<ObjectResult>().Subject;
+        error.StatusCode.Should().Be(StatusCodes.Status400BadRequest);
+        JsonSerializer.SerializeToElement(error.Value).GetProperty("error").GetString().Should().Contain("Refresh");
+        _store.VerifyNoOtherCalls();
+    }
 
-        conflict.Value.Should().Be("A submission is already in progress.");
-        _tracker.Verify(t => t.GetCurrentAsync(UserEmail), Times.Once);
+    [DataTestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Remove_Rejects_The_Request_While_A_Batch_Is_Active(bool ajax)
+    {
+        _store.Setup(s => s.RemoveAsync(UserEmail, 10, 20, It.Is<byte[]>(v => v.Length == 8 && v.All(b => b == 0)))).ThrowsAsync(new ActiveDecisionBatchExistsException(UserEmail));
+
+        var conflict = (await CreateController(ajax).Remove(10, 20, Version)).Should().BeOfType<ConflictObjectResult>().Subject;
+
+        var message = ajax
+            ? JsonSerializer.SerializeToElement(conflict.Value).GetProperty("error").GetString()
+            : conflict.Value as string;
+        message.Should().Be("A submission is already in progress.");
+        _store.Verify(s => s.RemoveAsync(UserEmail, 10, 20, It.Is<byte[]>(v => v.Length == 8 && v.All(b => b == 0))), Times.Once);
         _store.VerifyNoOtherCalls();
     }
 
     [TestMethod]
     public async Task Remove_Returns_Ok_For_Ajax_Requests()
     {
-        _tracker.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync((DecisionBatchStatus?)null);
-        _store.Setup(s => s.RemoveAsync(UserEmail, 10, 20)).Returns(Task.CompletedTask);
+        _store.Setup(s => s.RemoveAsync(UserEmail, 10, 20, It.Is<byte[]>(v => v.Length == 8 && v.All(b => b == 0)))).ReturnsAsync(true);
 
-        (await CreateController(ajax: true).Remove(10, 20)).Should().BeOfType<OkResult>();
+        (await CreateController(ajax: true).Remove(10, 20, Version)).Should().BeOfType<OkResult>();
 
-        _tracker.Verify(t => t.GetCurrentAsync(UserEmail), Times.Once);
-        _store.Verify(s => s.RemoveAsync(UserEmail, 10, 20), Times.Once);
+        _store.Verify(s => s.RemoveAsync(UserEmail, 10, 20, It.Is<byte[]>(v => v.Length == 8 && v.All(b => b == 0))), Times.Once);
     }
 
     [TestMethod]
     public async Task Remove_Redirects_For_Non_Ajax_Requests()
     {
-        _tracker.Setup(t => t.GetCurrentAsync(UserEmail)).ReturnsAsync((DecisionBatchStatus?)null);
-        _store.Setup(s => s.RemoveAsync(UserEmail, 10, 20)).Returns(Task.CompletedTask);
+        _store.Setup(s => s.RemoveAsync(UserEmail, 10, 20, It.Is<byte[]>(v => v.Length == 8 && v.All(b => b == 0)))).ReturnsAsync(true);
 
-        var redirect = (await CreateController().Remove(10, 20)).Should().BeOfType<RedirectToActionResult>().Subject;
+        var redirect = (await CreateController().Remove(10, 20, Version)).Should().BeOfType<RedirectToActionResult>().Subject;
 
         redirect.ActionName.Should().Be(nameof(DecisionsController.Index));
-        _tracker.Verify(t => t.GetCurrentAsync(UserEmail), Times.Once);
-        _store.Verify(s => s.RemoveAsync(UserEmail, 10, 20), Times.Once);
+        _store.Verify(s => s.RemoveAsync(UserEmail, 10, 20, It.Is<byte[]>(v => v.Length == 8 && v.All(b => b == 0))), Times.Once);
     }
 
     [TestMethod]
     public async Task Submit_Returns_The_Batch_Start_Time_For_Ajax_Requests()
     {
-        _submission.Setup(s => s.SubmitAsync(UserEmail)).ReturnsAsync(DecisionSubmissionResult.Started(ActiveBatch));
+        _submission.Setup(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" })))).ReturnsAsync(DecisionSubmissionResult.Started(ActiveBatch));
 
-        var ok = (await CreateController(ajax: true).Submit()).Should().BeOfType<OkObjectResult>().Subject;
+        var ok = (await CreateController(ajax: true).Submit(Snapshot)).Should().BeOfType<OkObjectResult>().Subject;
 
         var startedAt = JsonSerializer.SerializeToElement(ok.Value).GetProperty("startedAt").GetDateTimeOffset();
         startedAt.EqualsExact(StartedAt).Should().BeTrue();
-        _submission.Verify(s => s.SubmitAsync(UserEmail), Times.Once);
+        _submission.Verify(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" }))), Times.Once);
     }
 
     [TestMethod]
     public async Task Submit_Redirects_On_Success_For_Non_Ajax_Requests()
     {
-        _submission.Setup(s => s.SubmitAsync(UserEmail)).ReturnsAsync(DecisionSubmissionResult.Started(ActiveBatch));
+        _submission.Setup(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" })))).ReturnsAsync(DecisionSubmissionResult.Started(ActiveBatch));
 
-        var redirect = (await CreateController().Submit()).Should().BeOfType<RedirectToActionResult>().Subject;
+        var redirect = (await CreateController().Submit(Snapshot)).Should().BeOfType<RedirectToActionResult>().Subject;
 
         redirect.ActionName.Should().Be(nameof(DecisionsController.Index));
-        _submission.Verify(s => s.SubmitAsync(UserEmail), Times.Once);
+        _submission.Verify(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" }))), Times.Once);
     }
 
     [DataTestMethod]
@@ -150,32 +177,32 @@ public class DecisionsControllerTests
         var rejection = hasActiveBatch
             ? DecisionSubmissionResult.AlreadyInProgress(ActiveBatch)
             : DecisionSubmissionResult.NoDecisions();
-        _submission.Setup(s => s.SubmitAsync(UserEmail)).ReturnsAsync(rejection);
+        _submission.Setup(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" })))).ReturnsAsync(rejection);
 
-        var response = (await CreateController(ajax: true).Submit()).Should().BeOfType<ObjectResult>().Subject;
+        var response = (await CreateController(ajax: true).Submit(Snapshot)).Should().BeOfType<ObjectResult>().Subject;
 
         response.StatusCode.Should().Be(expectedStatus);
         var payload = JsonSerializer.SerializeToElement(response.Value);
         payload.GetProperty("error").GetString().Should().Be(rejection.ErrorMessage);
         payload.GetProperty("startedAt").Deserialize<DateTimeOffset?>().Should().Be(rejection.BatchStatus?.StartedAt);
-        _submission.Verify(s => s.SubmitAsync(UserEmail), Times.Once);
+        _submission.Verify(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" }))), Times.Once);
     }
 
     [TestMethod]
     public async Task Submit_Redirects_With_TempData_When_A_Non_Ajax_Request_Is_Rejected()
     {
         var rejection = DecisionSubmissionResult.NoDecisions();
-        _submission.Setup(s => s.SubmitAsync(UserEmail)).ReturnsAsync(rejection);
+        _submission.Setup(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" })))).ReturnsAsync(rejection);
         var controller = CreateController();
         var tempDataProvider = new Mock<ITempDataProvider>(MockBehavior.Strict);
         tempDataProvider.Setup(p => p.LoadTempData(controller.HttpContext)).Returns(new Dictionary<string, object>());
         controller.TempData = new TempDataDictionary(controller.HttpContext, tempDataProvider.Object);
 
-        var redirect = (await controller.Submit()).Should().BeOfType<RedirectToActionResult>().Subject;
+        var redirect = (await controller.Submit(Snapshot)).Should().BeOfType<RedirectToActionResult>().Subject;
 
         redirect.ActionName.Should().Be(nameof(DecisionsController.Index));
         controller.TempData.Peek("Error").Should().Be(rejection.ErrorMessage);
-        _submission.Verify(s => s.SubmitAsync(UserEmail), Times.Once);
+        _submission.Verify(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" }))), Times.Once);
     }
 
     private DecisionsController CreateController(bool ajax = false)
@@ -189,7 +216,7 @@ public class DecisionsControllerTests
             httpContext.Request.Headers.XRequestedWith = "XMLHttpRequest";
         }
 
-        return new DecisionsController(_store.Object, _submission.Object, _tracker.Object, _history.Object)
+        return new DecisionsController(_store.Object, _submission.Object, _history.Object)
         {
             ControllerContext = new ControllerContext { HttpContext = httpContext }
         };

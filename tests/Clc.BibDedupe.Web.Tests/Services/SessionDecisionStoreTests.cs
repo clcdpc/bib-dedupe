@@ -18,7 +18,7 @@ public class SessionDecisionStoreTests
         var store = CreateStore(out _);
         var decision = CreateDecision(1, 2, BibDupePairAction.KeepLeft);
 
-        await store.AddAsync(UserId, decision);
+        (await store.TryAddAsync(UserId, decision)).Should().BeTrue();
 
         decision.Pair.LeftTitle = "Updated";
         decision.Pair.Matches[0].MatchType = "Changed";
@@ -30,33 +30,54 @@ public class SessionDecisionStoreTests
     }
 
     [TestMethod]
-    public async Task Adding_A_Decision_For_The_Same_Pair_Replaces_The_Existing_Entry()
+    public async Task Trying_To_Add_The_Same_Pair_Preserves_The_Existing_Entry()
     {
         var store = CreateStore(out _);
-        await store.AddAsync(UserId, CreateDecision(1, 2, BibDupePairAction.KeepLeft));
+        (await store.TryAddAsync(UserId, CreateDecision(1, 2, BibDupePairAction.KeepLeft))).Should().BeTrue();
+        var original = (await store.GetAsync(UserId, 1, 2))!;
 
         var updated = CreateDecision(1, 2, BibDupePairAction.KeepRight);
         updated.Pair.LeftTitle = "New Left";
         updated.Pair.Matches.Add(new PairMatch { MatchType = "ISBN", MatchValue = "123" });
 
-        await store.AddAsync(UserId, updated);
+        (await store.TryAddAsync(UserId, updated)).Should().BeFalse();
 
-        var stored = (await store.GetAllAsync(UserId)).Single();
-        stored.Action.Should().Be(BibDupePairAction.KeepRight);
-        stored.Pair.LeftTitle.Should().Be("New Left");
-        stored.Pair.Matches.Should().HaveCount(2);
-        stored.Pair.Matches.Last().MatchType.Should().Be("ISBN");
+        (await store.GetAllAsync(UserId)).Should().ContainSingle().Which.Should().BeEquivalentTo(original);
+    }
+
+    [TestMethod]
+    public async Task UpdateAsync_Requires_The_Current_Version()
+    {
+        var store = CreateStore(out _);
+        var decision = CreateDecision(1, 2, BibDupePairAction.KeepLeft);
+
+        (await store.UpdateAsync(UserId, decision, Guid.NewGuid().ToByteArray())).Should().BeFalse();
+        (await store.GetAllAsync(UserId)).Should().BeEmpty();
+
+        (await store.TryAddAsync(UserId, CreateDecision(1, 2, BibDupePairAction.Skip))).Should().BeTrue();
+        var oldVersion = (await store.GetAsync(UserId, 1, 2))!.QueueVersion!;
+        (await store.TryAddAsync(UserId, decision)).Should().BeFalse();
+        (await store.UpdateAsync(UserId, decision, oldVersion)).Should().BeTrue();
+        var updated = (await store.GetAsync(UserId, 1, 2))!;
+        updated.Action.Should().Be(BibDupePairAction.KeepLeft);
+        updated.QueueVersion.Should().NotEqual(oldVersion);
+        (await store.UpdateAsync(UserId, decision, oldVersion)).Should().BeFalse();
+
+        (await store.RemoveAsync(UserId, 1, 2, oldVersion)).Should().BeFalse();
+        (await store.RemoveAsync(UserId, 1, 2, updated.QueueVersion!)).Should().BeTrue();
+        (await store.TryAddAsync(UserId, decision)).Should().BeTrue();
+        (await store.UpdateAsync(UserId, decision, updated.QueueVersion!)).Should().BeFalse();
     }
 
     [TestMethod]
     public async Task Adding_A_Conflicting_Decision_Throws_A_Conflict_Exception()
     {
         var store = CreateStore(out _);
-        await store.AddAsync(UserId, CreateDecision(1, 2, BibDupePairAction.KeepLeft));
+        (await store.TryAddAsync(UserId, CreateDecision(1, 2, BibDupePairAction.KeepLeft))).Should().BeTrue();
 
         var conflicting = CreateDecision(2, 3, BibDupePairAction.KeepLeft);
 
-        await Assert.ThrowsExceptionAsync<DecisionConflictException>(() => store.AddAsync(UserId, conflicting));
+        await Assert.ThrowsExceptionAsync<DecisionConflictException>(() => store.TryAddAsync(UserId, conflicting));
 
         var stored = (await store.GetAllAsync(UserId)).ToList();
         stored.Should().HaveCount(1);
@@ -68,9 +89,11 @@ public class SessionDecisionStoreTests
     public async Task Removing_A_Decision_Removes_It_From_The_Store()
     {
         var store = CreateStore(out _);
-        await store.AddAsync(UserId, CreateDecision(1, 2, BibDupePairAction.KeepLeft));
+        (await store.TryAddAsync(UserId, CreateDecision(1, 2, BibDupePairAction.KeepLeft))).Should().BeTrue();
 
-        await store.RemoveAsync(UserId, 1, 2);
+        var version = (await store.GetAsync(UserId, 1, 2))!.QueueVersion!;
+        (await store.RemoveAsync(UserId, 1, 2, version)).Should().BeTrue();
+        (await store.RemoveAsync(UserId, 1, 2, version)).Should().BeFalse();
 
         (await store.CountAsync(UserId)).Should().Be(0);
         (await store.GetAllAsync(UserId)).Should().BeEmpty();
@@ -82,7 +105,7 @@ public class SessionDecisionStoreTests
         var store = CreateStore(out _);
         var decision = CreateDecision(1, 2, BibDupePairAction.KeepLeft);
 
-        await store.AddAsync(UserId, decision);
+        (await store.TryAddAsync(UserId, decision)).Should().BeTrue();
 
         var stored = await store.GetAsync(UserId, 1, 2);
 

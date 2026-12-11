@@ -390,7 +390,8 @@
     const reviewUrl = page ? page.dataset.reviewUrl : '';
     const leftTitle = page ? page.dataset.leftTitle : '';
     const rightTitle = page ? page.dataset.rightTitle : '';
-    const isReReview = page ? page.dataset.reReview === 'true' : false;
+    const reviewMode = page?.dataset.reReview ?? '';
+    const isReReview = reviewMode === 'true';
     const reReviewAction = page ? page.dataset.reReviewAction || '' : '';
 
     const actionButtons = Array.from(document.querySelectorAll('.controls button'));
@@ -509,7 +510,9 @@
             const body = new URLSearchParams({
                 action: btn.dataset.action,
                 leftBibId: leftBibIdValue,
-                rightBibId: rightBibIdValue
+                rightBibId: rightBibIdValue,
+                isReReview: reviewMode,
+                queueVersion: page?.dataset.queueVersion ?? ''
             });
             const currentPairUrl = window.location.href;
             try {

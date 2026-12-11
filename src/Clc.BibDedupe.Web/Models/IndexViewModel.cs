@@ -19,6 +19,7 @@ namespace Clc.BibDedupe.Web.Models
         public HashSet<BibDupePairAction> ValidActions { get; set; } = new();
         public bool IsReReview { get; set; }
         public BibDupePairAction? ExistingDecisionAction { get; set; }
+        public byte[]? QueueVersion { get; set; }
         public List<ItemField> ItemFields { get; set; } = new()
         {
             new("AssignedBranch", "Assigned Branch"),
