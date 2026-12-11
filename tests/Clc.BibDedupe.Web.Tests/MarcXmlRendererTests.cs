@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Xml;
+using System.Xml.Linq;
 using System.Xml.Xsl;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using FluentAssertions;
@@ -81,6 +82,34 @@ namespace Clc.BibDedupe.Web.Tests
             finally
             {
                 File.Delete(tempFile);
+            }
+        }
+
+        [TestMethod]
+        [DataRow("include")]
+        [DataRow("import")]
+        public void TransformFile_ShouldUseUpdatedTemplate_WhenExternalStylesheetIsReplaced(string directive)
+        {
+            var directory = Directory.CreateTempSubdirectory();
+            try
+            {
+                var mainPath = Path.Combine(directory.FullName, "main.xslt");
+                var externalPath = Path.Combine(directory.FullName, "external.xslt");
+                XNamespace xslt = "http://www.w3.org/1999/XSL/Transform";
+                new XElement(xslt + "stylesheet",
+                    new XAttribute("version", "1.0"),
+                    new XElement(xslt + directive, new XAttribute("href", new Uri(externalPath).AbsoluteUri)))
+                    .Save(mainPath);
+
+                File.WriteAllText(externalPath, XsltString);
+                MarcXmlRenderer.TransformFile(MarcXml, mainPath).Should().Be(ExpectedOutput);
+
+                File.WriteAllText(externalPath, XsltString.Replace("Result", "Updated", StringComparison.Ordinal));
+                MarcXmlRenderer.TransformFile(MarcXml, mainPath).Should().Be("<Updated>Hello World</Updated>");
+            }
+            finally
+            {
+                directory.Delete(recursive: true);
             }
         }
 
