@@ -4,6 +4,7 @@
 
 @if (Model?.Any() == true)
 {
+    var canCopy = ViewData["CopyMatchValues"] is not false;
     var groupedMatches = Model
         .GroupBy(m => string.IsNullOrWhiteSpace(m.MatchType) ? "Match" : m.MatchType)
         .ToList();
@@ -29,8 +30,8 @@
                       data-bs-html="true"
                       data-match-values="@copyValue"
                       data-match-label="@matchGroup.Key"
-                      role="button"
-                      tabindex="0"
+                      role="@(canCopy ? "button" : null)"
+                      tabindex="@(canCopy ? "0" : null)"
                       title="@tooltipHtml">
                     @matchGroup.Key
                 </span>
