@@ -83,6 +83,24 @@ test('nested controls, non-primary clicks and dragging text stay on the list', a
   assert.equal(new URL(page.url()).pathname, '/Pairs');
 });
 
+test('dragging across blank space does not activate Review', async t => {
+  const page = await open(t);
+  const title = page.locator('.work-title').first();
+  await page.locator('.review-btn').first().evaluate(link => {
+    link.addEventListener('click', event => {
+      event.preventDefault();
+      link.dataset.activated = 'true';
+    });
+  });
+  const { x, y, width } = await title.boundingBox();
+  await page.mouse.move(x + width - 35, y + 12);
+  await page.mouse.down();
+  await page.mouse.move(x + width - 3, y + 12, { steps: 8 });
+  await page.mouse.up();
+  assert.equal(new URL(page.url()).pathname, '/Pairs');
+  assert.equal(await page.locator('.review-btn').first().getAttribute('data-activated'), null);
+});
+
 test('Holds stays labelled and aligned for each selection and wraps with its select', async t => {
   const page = await open(t);
   const holds = page.getByRole('combobox', { name: 'Holds', exact: true });
