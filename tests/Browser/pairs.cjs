@@ -1,9 +1,10 @@
 const { before, after, test } = require('node:test');
 const assert = require('node:assert/strict');
-const { chromium } = require('playwright');
+const { chromium, firefox } = require('playwright');
+const engine = process.env.BROWSER === 'firefox' ? firefox : chromium;
 
 let browser;
-before(async () => { browser = await chromium.launch(); });
+before(async () => { browser = await engine.launch(); });
 after(async () => { await browser.close(); });
 
 async function open(t, path = '/Pairs', options = {}) {
@@ -312,7 +313,7 @@ test('dragging across blank space or releasing outside the table does not activa
   await clickWithSmallMovement();
 });
 
-test('touch scrolling cancels row activation and the next tap opens Review', async t => {
+test('touch scrolling cancels row activation and the next tap opens Review', { skip: engine === firefox && 'Requires CDP' }, async t => {
   const { page, row, assertUnchanged } = await gestureFixture(t, { hasTouch: true });
   const session = await page.context().newCDPSession(page);
   const { x, y } = await row.locator('.work-title').first().boundingBox();
@@ -424,4 +425,250 @@ test('a tall summary stays readable and leaves Review reachable at high zoom', a
   const pane = page.locator('#leftDiv');
   await pane.scrollIntoViewIfNeeded();
   assert.ok(await pane.evaluate(el => el.clientHeight > 0 && el.getBoundingClientRect().top < innerHeight));
+});
+
+test('MARC links open exact local destinations and preserve the comparison', async t => {
+  const page = await open(t);
+  const pairLinks = await page.locator('.pairs-row').first().locator('.bib-id-link')
+    .evaluateAll(links => links.map(a => a.href));
+  await page.goto('/review/1/2');
+  await page.locator('.controls button:enabled').first().waitFor();
+  const review = page.url();
+  const state = () => page.evaluate(() => ({
+    pair: { ...document.querySelector('.page').dataset },
+    scroll: [...document.querySelectorAll('.tab-pane.active')].map(p => p.scrollTop),
+    available: [...document.querySelectorAll('.controls button')].map(b => !b.disabled)
+  }));
+  for (const [index, side] of ['left', 'right'].entries()) {
+    const id = index + 1;
+    const pane = page.locator('#' + side + 'Div');
+    const resource = 'http://127.0.0.1:5180/resource/' + id;
+    const destinations = [pairLinks[index], resource + '?format=audio&title=a%20book#part-2',
+      resource + '?format=ebook'];
+    if (side === 'left') destinations.push(resource + '?long=' + 'x'.repeat(200));
+    const links = pane.getByRole('link');
+    assert.equal(await links.count(), destinations.length);
+    assert.equal(await links.first().textContent(), String(id));
+    assert.equal(await pane.locator('.sf[data-marc-code=u][data-marc-tag="856"]').first()
+      .getAttribute('title'), '856 $u — URL');
+    const relative = pane.locator('.val').filter({ hasText: /^\/relative$/ });
+    assert.equal(await relative.count(), 1);
+    assert.equal(await relative.locator('a').count(), 0);
+
+    for (const key of [false, true]) {
+      if (key) await page.locator('button[data-tab="' + side + '-items"]').focus();
+      for (const [i, url] of destinations.entries()) {
+        const link = links.nth(i);
+        if (key) {
+          await page.keyboard.press('Tab');
+          // Firefox includes the scrollable pane itself in sequential keyboard navigation.
+          if (i === 0 && await pane.evaluate(p => document.activeElement === p)) {
+            await page.keyboard.press('Tab');
+          }
+          assert.ok(await link.evaluate(a => document.activeElement === a &&
+            getComputedStyle(a).outlineStyle !== 'none'));
+        } else {
+          await link.click({ trial: true });
+        }
+        assert.ok(await link.evaluate(a => getComputedStyle(a).textDecorationLine.includes('underline')));
+        // Let scroll synchronization settle. Each pane can have a different maximum scrollTop.
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const before = await state();
+        const [popup] = await Promise.all([page.context().waitForEvent('page'),
+          key ? page.keyboard.press('Enter') : link.click()]);
+        await popup.waitForLoadState();
+        assert.equal(popup.url(), url);
+        assert.equal(await popup.evaluate(() => window.opener), null);
+        assert.equal(page.context().pages().length, 2);
+        await popup.close();
+        assert.equal(page.url(), review);
+        assert.deepEqual(await state(), before);
+      }
+    }
+  }
+});
+
+async function checkNavigation(page, link, destination, keyboard = false) {
+  const context = page.context();
+  const original = page.url();
+  assert.equal(await link.evaluate(a => a.href), destination);
+  const requests = [];
+  const onResponse = response => {
+    if (response.request().isNavigationRequest()) requests.push([response.url(), response.status()]);
+  };
+  context.on('response', onResponse);
+  const [popup] = await Promise.all([
+    context.waitForEvent('page', { timeout: 10000 }),
+    keyboard ? link.press('Enter') : link.click()
+  ]);
+  await popup.waitForLoadState();
+  context.off('response', onResponse);
+  assert.deepEqual(requests, [[destination.split('#')[0], 200]]);
+  assert.equal(popup.url(), destination);
+  assert.equal(await popup.evaluate(() => window.opener), null);
+  assert.equal(context.pages().length, 2);
+  await popup.close();
+  assert.equal(page.url(), original);
+}
+
+test('Encoded 856 links retain their text, attributes and navigation in both panes', async t => {
+  const page = await open(t, '/review/1/2', { extraHTTPHeaders: { 'X-Test-Resources': '1' } });
+  await page.context().route('https://catalog.example.org/**', route => route.fulfill({ body: 'Catalog' }));
+  for (const side of ['left', 'right']) {
+    for (const url of ['https://catalog.example.org/search?q=Les%20Mis%C3%A9rables',
+      'https://catalog.example.org/Les%20Mis%c3%a9rables?name=a%2Fb&name=c%3Fd#Caf%C3%A9%20Music']) {
+      const value = page.locator('#' + side + 'Div .sf .val').getByText(url, { exact: true });
+      const link = page.locator('#' + side + 'Div .sf a').filter({ hasText: url });
+      assert.equal(await link.count(), 1, url);
+      assert.equal(await value.innerText(), url);
+      assert.equal(await link.getAttribute('href'), url);
+      await checkNavigation(page, link, url, side === 'right');
+    }
+  }
+});
+
+test('Only canonical IPv4 suffixes in IPv6 resource links allow navigation', async t => {
+  const page = await open(t, '/review/1/2', { extraHTTPHeaders: { 'X-Test-Resources': '1' } });
+  const original = page.url();
+  const requests = [];
+  await page.context().route(/^https:/, route => {
+    requests.push(route.request().url());
+    return route.fulfill({ body: 'Catalog' });
+  });
+  for (const url of ['https://[::ffff:192.0.2.09]/catalog', 'https://[::ffff:192.0.2.010]/catalog']) {
+    const values = page.locator('.sf .val').filter({ hasText: url });
+    assert.deepEqual(await values.allTextContents(), [url, url]);
+    assert.equal(await values.locator('a').count(), 0, url);
+    await values.first().click();
+  }
+  assert.deepEqual(requests, []);
+  assert.equal(page.context().pages().length, 1);
+  assert.equal(page.url(), original);
+
+  for (const [url, destination] of [
+    ['https://[::ffff:192.0.2.10]/catalog', 'https://[::ffff:c000:20a]/catalog'],
+    ['https://[::ffff:127.0.0.1]:8443/catalog', 'https://[::ffff:7f00:1]:8443/catalog'],
+    ['https://[::ffff:127.0.0.1]:443/Les%20Mis%c3%a9rables', 'https://[::ffff:7f00:1]/Les%20Mis%c3%a9rables']
+  ]) {
+    const links = page.getByRole('link', { name: url, exact: true });
+    assert.deepEqual(await links.allTextContents(), [url, url]);
+    assert.equal(await links.first().getAttribute('href'), url);
+    await checkNavigation(page, links.first(), destination);
+    assert.equal(requests.at(-1), destination);
+  }
+});
+
+test('Numeric 856 host labels rejected by the browser stay plain text', async t => {
+  const page = await open(t, '/review/1/2', { extraHTTPHeaders: { 'X-Test-Resources': '1' } });
+  for (const host of ['books.0xAB', 'books.0Xab.', 'books.0x', 'books.09', 'books.0xAB.example.org']) {
+    const url = 'https://' + host + '/catalog';
+    const accepted = await page.evaluate(s => URL.canParse(s), url);
+    assert.equal(accepted, host === 'books.0xAB.example.org');
+    const values = page.locator('.sf .val').filter({ hasText: url });
+    assert.deepEqual(await values.allTextContents(), [url, url]);
+    assert.equal(await values.locator('a').count(), accepted ? 2 : 0, url);
+  }
+});
+
+const origin = 'http://127.0.0.1:5180';
+const external = 'https://leap.example.org/bib/';
+for (const [template, base, prefix, suffix = ''] of [
+  ['bib/{0}', '', origin + '/bib/'],
+  ['bib/{bibId}', '/library', origin + '/library/bib/'],
+  ['bib/', '/library', origin + '/library/bib/'],
+  ['?id={bibId}&view=full#details', '/library', origin + '/library/Pairs?id=', '&view=full#details'],
+  ['~/bib/{0}', '/library', origin + '/library/bib/'],
+  ['bib/{0}?view=a%2Fb&view=full#title', '/library', origin + '/library/bib/', '?view=a%2Fb&view=full#title'],
+  ['/bib/{0}', '/library', origin + '/bib/'],
+  ['/bib/{bibId}', '/library', origin + '/bib/'],
+  [external + '{0}', '/library', external],
+  [external + '{bibId}', '/library', external],
+  [external, '/library', external]
+]) {
+  test('Leap destinations from Pair List and Review for ' + template, async t => {
+    const page = await open(t, base + '/Pairs', { extraHTTPHeaders: { 'X-Test-Leap': template } });
+    await page.context().route(external + '**', route => route.fulfill({ body: 'Leap' }));
+    const pair = page.locator('.pairs-row').first();
+    for (const id of [1, 2]) {
+      await checkNavigation(page, pair.getByRole('link', { name: String(id), exact: true }), prefix + id + suffix);
+    }
+    await page.goto(base + '/review/1/2' + (base ? '/' : ''));
+    for (const [side, id] of [['left', 1], ['right', 2]]) {
+      const link = page.locator('#' + side + 'Div').getByRole('link', { name: String(id), exact: true });
+      await checkNavigation(page, link, prefix + id + suffix, true);
+    }
+  });
+}
+
+test('Leap links in batch history resolve from the application base', async t => {
+  const page = await open(t, '/library/Decisions/Batches', { extraHTTPHeaders: { 'X-Test-Leap': 'bib/{0}' } });
+  await page.locator('.batch-details-toggle').click();
+  const table = page.locator('.batch-history-table');
+  for (const id of [1, 2]) {
+    await checkNavigation(page, table.getByRole('link', { name: String(id), exact: true }), origin + '/library/bib/' + id);
+  }
+});
+
+test('Leap links in Decisions and re-review retain the pending decision', async t => {
+  const path = '/library/review/1/2';
+  const page = await open(t, path, { extraHTTPHeaders: { 'X-Test-Leap': 'bib/{0}' } });
+  await Promise.all([page.waitForURL(url => url.pathname !== path),
+    page.locator('.controls button[data-action="NotDuplicate"]').click()]);
+  await page.goto('/library/Decisions/');
+  const row = page.locator('#decision-table tbody tr');
+  assert.equal(await row.getAttribute('data-unavailable'), 'false');
+  for (const id of [1, 2]) {
+    await checkNavigation(page, row.getByRole('link', { name: String(id), exact: true }), origin + '/library/bib/' + id);
+  }
+  await page.goto(path);
+  const state = () => page.locator('.page').evaluate(p => ({ ...p.dataset }));
+  const before = await state();
+  assert.equal(before.reReview, 'true');
+  assert.equal(before.reReviewAction, 'NotDuplicate');
+  for (const [side, id] of [['left', 1], ['right', 2]]) {
+    const pane = page.locator('#' + side + 'Div');
+    await checkNavigation(page, pane.getByRole('link', { name: String(id), exact: true }), origin + '/library/bib/' + id, true);
+    await checkNavigation(page, pane.locator('.sf a').first(), origin + '/resource/' + id + '?format=audio&title=a%20book#part-2', true);
+    assert.deepEqual(await state(), before);
+  }
+  await page.reload();
+  assert.deepEqual(await state(), before);
+});
+
+test('MARC without Leap configuration keeps both IDs as text', async t => {
+  const page = await open(t, '/review/1/2', { extraHTTPHeaders: { 'X-Test-No-Leap': '1' } });
+  const ids = page.locator('tr:has(.t[data-marc-tag="001"]) .val');
+  assert.deepEqual(await ids.allTextContents(), ['1', '2']);
+  assert.equal(await ids.locator('a').count(), 0);
+  assert.equal(await page.locator('.sf a').count(), 5);
+});
+
+test('MARC resource text can be selected and copied and long links wrap in aligned rows', async t => {
+  const page = await open(t, '/review/1/2');
+  await page.locator('.menu .match-point-badge').last().hover();
+  await page.getByRole('tooltip').waitFor();
+  assert.equal(await page.getByRole('tooltip').innerText(), 'Value 1');
+  await page.mouse.move(0, 0);
+  await page.getByRole('tooltip').waitFor({ state: 'detached' });
+  const link = page.locator('#leftDiv .sf a').first();
+  assert.equal(await link.count(), 1);
+  await link.evaluate(a => {
+    getSelection().selectAllChildren(a);
+    document.addEventListener('copy', event => {
+      window.copied = getSelection().toString();
+      event.preventDefault();
+    }, { once: true });
+  });
+  await page.keyboard.press('Control+c');
+  assert.equal(await page.evaluate(() => window.copied), await link.textContent());
+  for (const width of [1440, 1024, 989, 768, 390, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const panes = page.locator('.tab-pane.active');
+    assert.ok(await panes.evaluateAll(items => items.every(p => p.scrollWidth <= p.clientWidth)), width + 'px');
+    assert.ok(await page.locator('#leftDiv .sf a').last().evaluate(a => a.getClientRects().length > 1));
+    const [left, right] = await panes.evaluateAll(items => items.map(p =>
+      [...p.querySelectorAll('tr')].map(row => [row.querySelector('.t').dataset.marcTag, row.offsetHeight])));
+    assert.deepEqual(left, right, width + 'px');
+  }
 });

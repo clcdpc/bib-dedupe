@@ -8,7 +8,8 @@ public class ReviewPageService(
     IRecordLoader loader,
     IBibDupePairRepository repository,
     IDecisionStore decisionStore,
-    INextPairResolver nextPairResolver) : IReviewPageService
+    INextPairResolver nextPairResolver,
+    IBibliographicLinkBuilder linkBuilder) : IReviewPageService
 {
     public async Task<ReviewPageResult?> BuildAsync(string userEmail, int? leftBibId, int? rightBibId)
     {
@@ -30,8 +31,8 @@ public class ReviewPageService(
             RightBibId = reviewPair.RightBibId,
             LeftTitle = reviewPair.Pair.LeftTitle,
             RightTitle = reviewPair.Pair.RightTitle,
-            LeftBibXml = MarcXmlRenderer.TransformFile(leftRecord.BibXml, "marc-to-html.xslt"),
-            RightBibXml = MarcXmlRenderer.TransformFile(rightRecord.BibXml, "marc-to-html.xslt"),
+            LeftBibXml = RenderRecord(leftRecord, reviewPair.LeftBibId),
+            RightBibXml = RenderRecord(rightRecord, reviewPair.RightBibId),
             LeftItems = leftRecord.Items,
             RightItems = rightRecord.Items,
             Matches = PairMatch.CloneList(reviewPair.Pair.Matches),
@@ -51,6 +52,9 @@ public class ReviewPageService(
             Model = model
         };
     }
+
+    private string RenderRecord(RecordData record, int bibId) =>
+        MarcXmlRenderer.TransformFile(record.BibXml, "marc-to-html.xslt", bibId, linkBuilder.BuildLink(bibId));
 
     private async Task<ReviewPair?> GetReviewPairAsync(string userEmail, int? leftBibId, int? rightBibId)
     {

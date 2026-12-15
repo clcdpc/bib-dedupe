@@ -51,7 +51,13 @@ Then edit `settings.json` with your values:
 - `ConnectionStrings.BibDedupeDb`: SQL Server connection string for the app's main data access and Hangfire persistence.
 - `PairAssignmentCleanup.MinimumAssignmentAge`: Age threshold for cleaning stale assignments.
 - `AuthorizedUsers`: Optional list of allowed user emails (if omitted/empty, SQL-based auth service is used).
-- `LeapBibLinkFormat`: URL format for rendering bib links.
+- `LeapBibLinkFormat` formats Bib links on the Pair List, Review and Decisions pages. Use
+  `{0}` or `{bibId}` for the ID, or omit the placeholder to append the ID. Leave the setting
+  blank to display plain text. Absolute and network-path URLs keep their destination.
+  A leading `/` targets the website root. Relative paths such as `bib/{0}` and `~/bib/{0}`
+  start at the application base, so an IIS application at `/library` links to `/library/bib/1`
+  for ID 1. The browser resolves dot segments from that base. Query-only and fragment-only
+  templates target the application's canonical `/Pairs` path without current page filters.
 - `Papi`: Polaris API credentials/settings (optional; if missing, app falls back to bundled XML test records).
 
 ### 3) Assign user permissions

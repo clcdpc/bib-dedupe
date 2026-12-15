@@ -287,7 +287,14 @@ html, body {
 
         /* URLs can still break if needed */
         .marc-table .val a {
-            word-break: break-all;
+            color: inherit;
+            text-decoration: underline;
+            text-underline-offset: 2px;
+        }
+
+        .marc-table .val a:focus-visible {
+            outline: 2px solid currentColor;
+            outline-offset: 1px;
         }
 
     .marc-table tr.placeholder-row {

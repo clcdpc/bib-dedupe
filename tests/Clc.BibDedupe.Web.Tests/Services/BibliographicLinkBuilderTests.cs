@@ -1,6 +1,7 @@
 using Clc.BibDedupe.Web.Options;
 using Clc.BibDedupe.Web.Services;
 using FluentAssertions;
+using Microsoft.AspNetCore.Http;
 using OptionsFactory = Microsoft.Extensions.Options.Options;
 
 namespace Clc.BibDedupe.Web.Tests.Services;
@@ -8,6 +9,25 @@ namespace Clc.BibDedupe.Web.Tests.Services;
 [TestClass]
 public class BibliographicLinkBuilderTests
 {
+    [DataTestMethod]
+    [DataRow("bib/{0}", "/bib/42")]
+    [DataRow("bib/{bibId}", "/bib/42")]
+    [DataRow("bib/", "/bib/42")]
+    [DataRow("bib/?id={0}&view=a%2Fb#details", "/bib/?id=42&view=a%2Fb#details")]
+    [DataRow("?id={0}", "/Pairs?id=42")]
+    [DataRow("#record-{0}", "/Pairs#record-42")]
+    [DataRow("~/bib/{0}", "/bib/42")]
+    [DataRow("//leap.example.org/bib/{0}", "//leap.example.org/bib/42")]
+    [DataRow("/bib/{bibId}", "/bib/42")]
+    [DataRow("/bib/{0}", "/bib/42")]
+    [DataRow("  ", null)]
+    public void BuildLink_UsesApplicationRootForRelativeLinks(string template, string? expected)
+    {
+        var builder = new BibliographicLinkBuilder(OptionsFactory.Create(
+            new BibliographicRecordLinkOptions { UrlTemplate = template }), new HttpContextAccessor());
+        builder.BuildLink(42).Should().Be(expected);
+    }
+
     [TestMethod]
     public void BuildLink_Replaces_Default_Placeholder()
     {
@@ -15,7 +35,7 @@ public class BibliographicLinkBuilderTests
         {
             UrlTemplate = "https://example.test/bib/{bibId}"
         });
-        var builder = new BibliographicLinkBuilder(options);
+        var builder = new BibliographicLinkBuilder(options, new HttpContextAccessor());
 
         var result = builder.BuildLink(12345);
 
@@ -26,7 +46,7 @@ public class BibliographicLinkBuilderTests
     public void BuildLink_Returns_Null_When_Template_Is_Not_Set()
     {
         var options = OptionsFactory.Create(new BibliographicRecordLinkOptions());
-        var builder = new BibliographicLinkBuilder(options);
+        var builder = new BibliographicLinkBuilder(options, new HttpContextAccessor());
 
         var result = builder.BuildLink(77);
 
@@ -40,7 +60,7 @@ public class BibliographicLinkBuilderTests
         {
             UrlTemplate = "https://example.test/record/{0}"
         });
-        var builder = new BibliographicLinkBuilder(options);
+        var builder = new BibliographicLinkBuilder(options, new HttpContextAccessor());
 
         var result = builder.BuildLink(42);
 
@@ -54,7 +74,7 @@ public class BibliographicLinkBuilderTests
         {
             UrlTemplate = "https://example.test/bib/"
         });
-        var builder = new BibliographicLinkBuilder(options);
+        var builder = new BibliographicLinkBuilder(options, new HttpContextAccessor());
 
         var result = builder.BuildLink(890);
 

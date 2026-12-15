@@ -1,24 +1,41 @@
 using System.Security.Claims;
+using System.Xml.Linq;
 using Clc.BibDedupe.Web.Controllers;
 using Clc.BibDedupe.Web.Data;
+using Clc.BibDedupe.Web.Models;
 using Clc.BibDedupe.Web.Options;
 using Clc.BibDedupe.Web.Services;
 
 // Exercise the app's controllers and compiled Razor views with the bundled test data only.
 Directory.SetCurrentDirectory(Path.Combine(AppContext.BaseDirectory, "../../../../../src/Clc.BibDedupe.Web"));
-var builder = WebApplication.CreateBuilder();
+// Load the web project's static assets manifest, including the Pair List's scoped CSS.
+var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+{
+    ApplicationName = typeof(PairsController).Assembly.GetName().Name
+});
 builder.WebHost.UseStaticWebAssets();
-builder.Services.AddControllersWithViews().AddApplicationPart(typeof(PairsController).Assembly);
+builder.Services.AddControllersWithViews();
 builder.Services.AddAuthorization(options =>
     options.AddPolicy("AuthorizedUser", policy => policy.RequireAuthenticatedUser()));
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddDistributedMemoryCache();
 builder.Services.AddSession();
-builder.Services.Configure<BibliographicRecordLinkOptions>(options => options.UrlTemplate = "/bib/{0}");
-builder.Services.AddSingleton<IBibliographicLinkBuilder, BibliographicLinkBuilder>();
+builder.Services.AddScoped<IBibliographicLinkBuilder, BibliographicLinkBuilder>();
+builder.Services.AddScoped<Microsoft.Extensions.Options.IOptions<BibliographicRecordLinkOptions>>(services =>
+{
+    var headers = services.GetRequiredService<IHttpContextAccessor>().HttpContext!.Request.Headers;
+    var options = new BibliographicRecordLinkOptions
+    {
+        UrlTemplate = headers.ContainsKey("X-Test-No-Leap") ? null : headers["X-Test-Leap"].FirstOrDefault() ?? "/bib/{0}"
+    };
+    return Microsoft.Extensions.Options.Options.Create(options);
+});
 builder.Services.AddSingleton<IBibDupePairRepository, TestFileBibDupePairRepository>();
-builder.Services.AddSingleton<IRecordLoader, TestFileRecordLoader>();
+builder.Services.AddSingleton<TestFileRecordLoader>();
+builder.Services.AddSingleton<IRecordLoader, BrowserRecordLoader>();
 builder.Services.AddSingleton<IDecisionStore, SessionDecisionStore>();
+builder.Services.AddSingleton<IDecisionSubmissionService, BrowserBatches>();
+builder.Services.AddSingleton<IDecisionBatchHistoryService, BrowserBatches>();
 builder.Services.AddSingleton<IPairAssignmentStore, InMemoryPairAssignmentStore>();
 builder.Services.AddSingleton<ICurrentPairStore, SessionCurrentPairStore>();
 builder.Services.AddSingleton<IPairFilterStore, SessionPairFilterStore>();
@@ -27,7 +44,9 @@ builder.Services.AddScoped<IReviewPageService, ReviewPageService>();
 builder.Services.AddScoped<IPostDecisionNavigationService, PostDecisionNavigationService>();
 
 var app = builder.Build();
+app.UsePathBase("/library");
 app.UseStaticFiles();
+app.UseRouting();
 app.UseSession();
 app.Use(async (context, next) =>
 {
@@ -37,5 +56,70 @@ app.Use(async (context, next) =>
 });
 app.UseAuthorization();
 app.MapGet("/bib/{id:int}", (int id) => $"Bib {id}");
+app.MapGet("/resource/{id:int}", (int id) => $"Resource {id}");
 app.MapDefaultControllerRoute();
 app.Run("http://127.0.0.1:5180");
+
+sealed class BrowserBatches : IDecisionSubmissionService, IDecisionBatchHistoryService
+{
+    public Task<DecisionBatchStatus?> GetCurrentBatchAsync(string userEmail) => Task.FromResult<DecisionBatchStatus?>(null);
+    public Task<DecisionSubmissionResult> SubmitAsync(string userEmail, IReadOnlySet<string> expectedQueue) =>
+        throw new NotSupportedException();
+
+    public Task<IReadOnlyList<DecisionBatchHistory>> GetHistoryAsync(string userEmail)
+    {
+        var time = DateTimeOffset.UnixEpoch;
+        var result = new DecisionBatchResult
+        {
+            LeftBibId = 1,
+            RightBibId = 2,
+            Action = BibDupePairAction.NotDuplicate,
+            Succeeded = true,
+            ProcessedAt = time
+        };
+        return Task.FromResult<IReadOnlyList<DecisionBatchHistory>>(
+            [new DecisionBatchHistory { BatchId = 1, StartedAt = time, CompletedAt = time, Results = [result] }]);
+    }
+}
+
+sealed class BrowserRecordLoader(TestFileRecordLoader samples, IHttpContextAccessor accessor) : IRecordLoader
+{
+    public async Task<(RecordData Left, RecordData Right)> LoadAsync(int leftBibId, int rightBibId)
+    {
+        var (left, right) = await samples.LoadAsync(leftBibId, rightBibId);
+        AddLinks(left, leftBibId, true);
+        AddLinks(right, rightBibId, false);
+        return (left, right);
+    }
+
+    private void AddLinks(RecordData data, int id, bool extraField)
+    {
+        XNamespace marc = "http://www.loc.gov/MARC21/slim";
+        var xml = XDocument.Parse(data.BibXml);
+        var record = xml.Descendants(marc + "record").Single();
+        record.Elements(marc + "controlfield").Single(f => (string?)f.Attribute("tag") == "001").Value = id.ToString();
+        var url = $"http://127.0.0.1:5180/resource/{id}";
+        XElement Subfield(string code, string value) => new(marc + "subfield", new XAttribute("code", code), value);
+        record.Add(new XElement(marc + "datafield", new XAttribute("tag", "856"),
+            Subfield("u", url + "?format=audio&title=a%20book#part-2"), Subfield("y", "Check availability"),
+            Subfield("u", "/relative"), Subfield("u", url + "?format=ebook")));
+        if (extraField)
+            record.Add(new XElement(marc + "datafield", new XAttribute("tag", "856"),
+                Subfield("u", url + "?long=" + new string('x', 200))));
+        if (accessor.HttpContext!.Request.Headers.ContainsKey("X-Test-Resources"))
+            record.Add(new XElement(marc + "datafield", new XAttribute("tag", "856"),
+                Subfield("u", "https://catalog.example.org/search?q=Les%20Mis%C3%A9rables"),
+                Subfield("u", "https://books.0xAB/catalog"),
+                Subfield("u", "https://catalog.example.org/Les%20Mis%c3%a9rables?name=a%2Fb&name=c%3Fd#Caf%C3%A9%20Music"),
+                Subfield("u", "https://books.0Xab./catalog"),
+                Subfield("u", "https://books.0x/catalog"),
+                Subfield("u", "https://books.09/catalog"),
+                Subfield("u", "https://[::ffff:192.0.2.09]/catalog"),
+                Subfield("u", "https://[::ffff:192.0.2.010]/catalog"),
+                Subfield("u", "https://[::ffff:192.0.2.10]/catalog"),
+                Subfield("u", "https://[::ffff:127.0.0.1]:8443/catalog"),
+                Subfield("u", "https://[::ffff:127.0.0.1]:443/Les%20Mis%c3%a9rables"),
+                Subfield("u", "https://books.0xAB.example.org/catalog")));
+        data.BibXml = xml.ToString();
+    }
+}
