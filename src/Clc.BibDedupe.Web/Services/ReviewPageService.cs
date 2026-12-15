@@ -1,4 +1,5 @@
-using System.Collections.Generic;
+using System.Security.Cryptography;
+using Microsoft.AspNetCore.DataProtection;
 using Clc.BibDedupe.Web.Data;
 using Clc.BibDedupe.Web.Models;
 
@@ -9,7 +10,9 @@ public class ReviewPageService(
     IBibDupePairRepository repository,
     IDecisionStore decisionStore,
     INextPairResolver nextPairResolver,
-    IBibliographicLinkBuilder linkBuilder) : IReviewPageService
+    IBibliographicLinkBuilder linkBuilder,
+    IDataProtectionProvider protection,
+    IDeletionReviewFlagStore? flags = null) : IReviewPageService
 {
     public async Task<ReviewPageResult?> BuildAsync(string userEmail, int? leftBibId, int? rightBibId)
     {
@@ -25,8 +28,23 @@ public class ReviewPageService(
         var existingDecisionAction = reviewPair.ExistingDecision?.Action;
         var isReReview = existingDecisionAction is not null;
 
+        var flagged = flags is null ? null :
+            await flags.GetFlaggedIdsAsync(userEmail, reviewPair.LeftBibId, reviewPair.RightBibId);
+
+        ReviewFlag Header(int bibId, RecordData record)
+        {
+            if (flagged is null) return new(bibId);
+            if (flagged.Contains(bibId)) return new(bibId, Flagged: true);
+            if (record.Holdings != HoldingsOutcome.Empty || record.Items.Count != 0) return new(bibId);
+
+            var protector = FlagProtector(userEmail, reviewPair.LeftBibId, reviewPair.RightBibId);
+            return new(bibId, Token: protector.Protect(bibId.ToString()));
+        }
+
         var model = new IndexViewModel
         {
+            LeftFlag = Header(reviewPair.LeftBibId, leftRecord),
+            RightFlag = Header(reviewPair.RightBibId, rightRecord),
             LeftBibId = reviewPair.LeftBibId,
             RightBibId = reviewPair.RightBibId,
             LeftTitle = reviewPair.Pair.LeftTitle,
@@ -51,6 +69,39 @@ public class ReviewPageService(
             RightBibId = reviewPair.RightBibId,
             Model = model
         };
+    }
+
+    // Bind the target to this rendered pair without relying on a session pointer shared across tabs.
+    private IDataProtector FlagProtector(string email, int left, int right) =>
+        protection.CreateProtector("DeletionReviewFlag.v1", email, $"{left}:{right}");
+
+    public async Task<FlagResult> FlagAsync(string userEmail, int left, int right, int bibId, string token)
+    {
+        if (flags is null || string.IsNullOrWhiteSpace(userEmail) || userEmail.Length > 256 ||
+            left <= 0 || right <= 0 || left == right || (bibId != left && bibId != right) || string.IsNullOrEmpty(token))
+        {
+            return FlagResult.Invalid;
+        }
+
+        try
+        {
+            if (FlagProtector(userEmail, left, right).Unprotect(token) != bibId.ToString())
+                return FlagResult.Invalid;
+        }
+        catch (CryptographicException)
+        {
+            return FlagResult.Invalid;
+        }
+
+        var review = await GetReviewPairAsync(userEmail, left, right);
+        if (review is null) return FlagResult.Unavailable;
+
+        var outcome = loader.CheckHoldings(bibId);
+        if (outcome == HoldingsOutcome.HasItems) return FlagResult.HasItems;
+        if (outcome != HoldingsOutcome.Empty) return FlagResult.Unverified;
+
+        await flags.SaveAsync(userEmail, bibId, bibId == left ? review.Pair.LeftTitle : review.Pair.RightTitle);
+        return FlagResult.Saved;
     }
 
     private string RenderRecord(RecordData record, int bibId) =>

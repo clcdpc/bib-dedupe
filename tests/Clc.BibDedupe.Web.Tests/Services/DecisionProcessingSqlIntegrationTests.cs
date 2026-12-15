@@ -2808,7 +2808,8 @@ public class DecisionProcessingSqlIntegrationTests
         unavailable.QueueVersion.Should().Equal(displayedVersion);
         (await store.GetAllAsync(OtherReviewer)).Should().ContainSingle();
         var page = new ReviewPageService(Mock.Of<IRecordLoader>(MockBehavior.Strict), repository, store,
-            Mock.Of<INextPairResolver>(MockBehavior.Strict), Mock.Of<IBibliographicLinkBuilder>(MockBehavior.Strict));
+            Mock.Of<INextPairResolver>(MockBehavior.Strict), Mock.Of<IBibliographicLinkBuilder>(MockBehavior.Strict),
+            new Microsoft.AspNetCore.DataProtection.EphemeralDataProtectionProvider());
         (await page.BuildAsync(OtherReviewer, 60, 70)).Should().BeNull();
         var remove = CreateDecisionsController(store, Mock.Of<IDecisionSubmissionService>(MockBehavior.Strict), OtherReviewer);
         (await remove.Remove(60, 70, Convert.ToBase64String(displayedVersion))).Should().BeOfType<OkResult>();

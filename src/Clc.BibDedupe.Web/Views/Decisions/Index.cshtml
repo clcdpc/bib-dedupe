@@ -17,6 +17,11 @@
     <div class="alert alert-danger" role="alert">@errorMessage</div>
 }
 
+@if (TempData["FlagRemoved"] is string removed)
+{
+    <div class="alert alert-success" role="status">@removed</div>
+}
+
 @if (Model.HasPendingBatch && batch is not null)
 {
     <div class="alert alert-info" role="status">
@@ -137,6 +142,30 @@ else
     {
         <p>No decisions are currently queued for processing.</p>
     }
+}
+
+@if (Model.Flags.Count > 0)
+{
+    <section id="deletion-review-flags" class="mt-4" aria-labelledby="flags-heading">
+        <h2 id="flags-heading" class="h4">Deletion-review flags (@Model.Flags.Count)</h2>
+        <p>These requests stay here for staff review. Submitting decisions does not apply or remove them.</p>
+        <ul class="list-unstyled">
+            @foreach (var flag in Model.Flags)
+            {
+                <li class="d-flex align-items-center flex-wrap gap-2 border-top py-2">
+                    <strong>Flagged for deletion review</strong>
+                    <span>Bib @await Html.PartialAsync("_BibIdLink", flag.BibId)</span>
+                    <span class="text-break">@flag.Title</span>
+                    <form asp-action="RemoveFlag" method="post" class="ms-auto">
+                        <input type="hidden" name="bibId" value="@flag.BibId" />
+                        <input type="hidden" name="flagVersion" value="@Convert.ToBase64String(flag.Version)" />
+                        <button type="submit" class="btn btn-sm btn-outline-danger"
+                                aria-label="Remove deletion-review flag for Bib @flag.BibId">Remove</button>
+                    </form>
+                </li>
+            }
+        </ul>
+    </section>
 }
 
 <form asp-action="Submit" method="post" id="submit-form" class="d-none">

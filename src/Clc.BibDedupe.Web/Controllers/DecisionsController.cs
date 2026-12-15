@@ -13,7 +13,8 @@ namespace Clc.BibDedupe.Web.Controllers;
 public class DecisionsController(
     IDecisionStore store,
     IDecisionSubmissionService submissionService,
-    IDecisionBatchHistoryService historyService) : Controller
+    IDecisionBatchHistoryService historyService,
+    IDeletionReviewFlagStore? flags = null) : Controller
 {
     private const string RefreshQueue = "Refresh the Decisions page and review the queue before trying again.";
 
@@ -25,10 +26,29 @@ public class DecisionsController(
             ? await store.GetAllAsync(email)
             : Enumerable.Empty<PairDecision>();
 
-        var model = DecisionIndexViewModel.Create(items, batch);
+        var model = DecisionIndexViewModel.Create(items, batch, flags is null ? [] : await flags.GetAllAsync(email));
         model.ContainerClass = "container-fluid";
 
         return View(model);
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> RemoveFlag([FromForm] int bibId, [FromForm] string? flagVersion)
+    {
+        var email = User.GetEmail();
+        if (flags is null || string.IsNullOrWhiteSpace(email) || !ModelState.IsValid || bibId <= 0 ||
+            !DecisionQueueSnapshot.TryParseVersion(flagVersion, out var version))
+        {
+            return QueueError(StatusCodes.Status400BadRequest, RefreshQueue);
+        }
+
+        if (await flags.RemoveAsync(email, bibId, version))
+            TempData["FlagRemoved"] = $"Removed the deletion-review flag for Bib {bibId}.";
+        else
+            TempData["Error"] = "The flag changed or was already removed. Review the current flags.";
+
+        return RedirectToAction(nameof(Index));
     }
 
     public async Task<IActionResult> Batches()

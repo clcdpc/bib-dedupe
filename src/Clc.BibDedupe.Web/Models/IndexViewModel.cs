@@ -2,8 +2,12 @@ using System.Collections.Generic;
 
 namespace Clc.BibDedupe.Web.Models
 {
+    public sealed record ReviewFlag(int BibId, bool Flagged = false, string? Token = null);
+
     public class IndexViewModel
     {
+        public ReviewFlag LeftFlag { get; set; } = new(0);
+        public ReviewFlag RightFlag { get; set; } = new(0);
         public int LeftBibId { get; set; }
         public int RightBibId { get; set; }
         public string? LeftTitle { get; set; }

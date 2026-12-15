@@ -239,7 +239,8 @@ public class MarcLinkTests
             decisions.Setup(s => s.GetAsync("user", 12, 34)).ReturnsAsync(new PairDecision { Pair = pair });
         links.Setup(l => l.BuildLink(12)).Returns("/configured?left=12&view=full");
         links.Setup(l => l.BuildLink(34)).Returns("/configured/right/34");
-        var service = new ReviewPageService(loader.Object, repo.Object, decisions.Object, Mock.Of<INextPairResolver>(), links.Object);
+        var service = new ReviewPageService(loader.Object, repo.Object, decisions.Object, Mock.Of<INextPairResolver>(),
+            links.Object, new Microsoft.AspNetCore.DataProtection.EphemeralDataProtectionProvider());
 
         var model = (await service.BuildAsync("user", 12, 34))!.Model;
         Assert.AreEqual(reReview, model.IsReReview);
