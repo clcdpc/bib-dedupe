@@ -5,15 +5,10 @@ using Microsoft.Extensions.Options;
 
 namespace Clc.BibDedupe.Web.Services;
 
-public class BibliographicLinkBuilder : IBibliographicLinkBuilder
+public class BibliographicLinkBuilder(
+    IOptions<BibliographicRecordLinkOptions> options,
+    IHttpContextAccessor accessor) : IBibliographicLinkBuilder
 {
-    private readonly IOptions<BibliographicRecordLinkOptions> options;
-
-    public BibliographicLinkBuilder(IOptions<BibliographicRecordLinkOptions> options)
-    {
-        this.options = options;
-    }
-
     public string? BuildLink(int bibId)
     {
         var template = options.Value.UrlTemplate;
@@ -23,6 +18,20 @@ public class BibliographicLinkBuilder : IBibliographicLinkBuilder
             return null;
         }
 
+        var link = FormatLink(template, bibId);
+        if (link.StartsWith('/') || Uri.TryCreate(link, UriKind.Absolute, out _))
+            return link;
+
+        // Resolve as on the canonical Pair List, independent of the current page and its trailing slash.
+        var pathBase = accessor.HttpContext?.Request.PathBase.ToUriComponent().TrimEnd('/');
+        if (link.StartsWith('?') || link.StartsWith('#'))
+            return pathBase + "/Pairs" + link;
+
+        return pathBase + "/" + (link.StartsWith("~/", StringComparison.Ordinal) ? link[2..] : link);
+    }
+
+    private static string FormatLink(string template, int bibId)
+    {
         var bibIdValue = bibId.ToString(CultureInfo.InvariantCulture);
 
         if (template.Contains(BibliographicRecordLinkOptions.Placeholder, StringComparison.Ordinal))

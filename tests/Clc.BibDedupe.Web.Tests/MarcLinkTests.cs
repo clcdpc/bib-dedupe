@@ -62,6 +62,64 @@ public class MarcLinkTests
         Assert.AreEqual("4", doc.QuerySelector(".i[data-marc-tag='856'][data-ind-pos='1']")!.TextContent);
     }
 
+    [DataTestMethod]
+    [DataRow("https://catalog.example.org/search?q=Les%20Mis%C3%A9rables")]
+    [DataRow("https://catalog.example.org/Les%20Mis%C3%A9rables")]
+    [DataRow("https://catalog.example.org/resource?q=Caf%C3%A9%20Music")]
+    [DataRow("https://catalog.example.org/resource?q=%E6%97%A5%E6%9C%AC%20History")]
+    [DataRow("https://catalog.example.org/resource#Les%20Mis%C3%A9rables")]
+    [DataRow("https://catalog.example.org/resource?token=a%2Bb%3D")]
+    [DataRow("https://catalog.example.org/resource?name=a%20b&name=c%20d")]
+    [DataRow("https://catalog.example.org/a%2Fb%3Fc")]
+    [DataRow("https://catalog.example.org/resource?q=%25")]
+    [DataRow("HTTPS://catalog.example.org/resource")]
+    [DataRow("https://catalog.example.org/Caf%c3%A9?q=a%2fb%3F&b=1&q=%25#end")]
+    [DataRow("http://bücher.example:8080/Caf%C3%A9")]
+    [DataRow("https://[::ffff:127.0.0.1]:443/Les%20Mis%c3%a9rables")]
+    [DataRow("https://books.example.org/catalog")]
+    [DataRow("https://books123.example.org/catalog")]
+    [DataRow("https://books.0xAB.example.org/catalog")]
+    [DataRow("https://books.example123.org/catalog")]
+    [DataRow("https://books.0xG./catalog")]
+    public void Resource_PreservesOriginalUrl(string url)
+    {
+        var xml = Record($"""<datafield tag="856">{Subfield(url)}</datafield>""");
+        using var doc = new HtmlParser().ParseDocument(MarcXmlRenderer.TransformFile(xml, Stylesheet));
+        AssertLink(doc.QuerySelectorAll(".val > a").Single(), url, url);
+    }
+
+    [DataTestMethod]
+    [DataRow("books.0xAB")]
+    [DataRow("books.0xab")]
+    [DataRow("books.0XAB")]
+    [DataRow("books.0xAB.")]
+    [DataRow("books.0x")]
+    [DataRow("books.0X.")]
+    [DataRow("books.123")]
+    [DataRow("books.123.")]
+    [DataRow("books.077")]
+    [DataRow("books.09")]
+    [DataRow("books.%30xAB")]
+    [DataRow("%65xample.org")]
+    [DataRow("0177.0.0.1")]
+    [DataRow("0x7f000001")]
+    [DataRow("127.1")]
+    [DataRow("127.0.0.256")]
+    [DataRow("[::1/64]")]
+    [DataRow("[::1]extra")]
+    [DataRow("[::1]]")]
+    [DataRow("[::1][::1]:443")]
+    [DataRow("[fe80::1%25eth0]")]
+    public void AmbiguousOrInvalidHost_RemainsText(string host)
+    {
+        var url = $"https://{host}/catalog";
+        var xml = Record($"""<datafield tag="856">{Subfield(url)}</datafield>""");
+        using var doc = new HtmlParser().ParseDocument(MarcXmlRenderer.TransformFile(xml, Stylesheet));
+        var value = doc.QuerySelectorAll(".sf > .val").Single();
+        Assert.AreEqual(url, value.TextContent);
+        Assert.AreEqual(0, value.ChildElementCount);
+    }
+
     [TestMethod]
     public void ResourceHosts_RequireUnambiguousHostAndPort()
     {
@@ -84,6 +142,11 @@ public class MarcLinkTests
             "not a URL", "https://example.org/a b", "https://example.org/\tpath", "https://example.org/\npath",
             " https://example.org/", "https://example.org/\u007f", "https://example.org/%xz",
             "https://example.org:99999/", @"https://example.org\path", "https://bad..host/",
+            "http:example.org", "https:/example.org", "http:////example.org", @"https:\\example.org",
+            "https://?book", "http://#book", "https://:80/", "https://example.org:-1/", "https://example.org:abc/",
+            "https://example.org/%", "https://example.org/?a=%a", "https://example.org/#%1z",
+            "https://example.org/%C3%A9%20%zz", "https://example.org/<book>", "https://example.org/a\"b",
+            "https://example.org/{book}", "https://example.org/a|b", "https://example.org/#one#two",
             "https://example.org/\" onclick=\"example", "https://example.org/<b>text</b>"];
         var xml = Record($"""<datafield tag="856">{string.Concat(invalid.Select(v => Subfield(v)))}</datafield>""");
         using var doc = new HtmlParser().ParseDocument(MarcXmlRenderer.TransformFile(xml, Stylesheet));

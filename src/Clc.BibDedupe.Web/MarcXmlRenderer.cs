@@ -53,29 +53,63 @@ namespace Clc.BibDedupe.Web
         {
             public bool IsResourceUrl(string value)
             {
-                if (value.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c == '\\') ||
-                    !Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
-                    (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
-                    !uri.IsWellFormedOriginalString())
+                var start = value.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ? "https://".Length
+                    : value.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ? "http://".Length : 0;
+                if (start == 0 || value.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c == '\\') ||
+                    !Uri.TryCreate(value, UriKind.Absolute, out var uri))
                 {
                     return false;
                 }
 
-                // Uri normalizes empty ports and abbreviated IPv4 addresses. Check the original authority.
-                var authority = value.AsSpan(uri.Scheme.Length + 3);
+                // Uri normalizes empty ports, abbreviated IPv4 and IPv6 prefixes. Inspect the original authority.
+                var authority = value.AsSpan(start);
                 var end = authority.IndexOfAny('/', '?', '#');
                 if (end >= 0)
+                {
+                    if (!IsValidSuffix(value, start + end))
+                        return false;
                     authority = authority[..end];
-                if (authority.IsEmpty || authority[^1] == ':' || authority.Contains('@'))
+                }
+                if (authority.IsEmpty || authority.ContainsAny('@', '%'))
                     return false;
+
+                var port = authority.LastIndexOf(':');
+                if (port > authority.LastIndexOf(']'))
+                {
+                    if (!ushort.TryParse(authority[(port + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out _))
+                        return false;
+                    authority = authority[..port];
+                }
 
                 return uri.HostNameType switch
                 {
-                    UriHostNameType.IPv4 => authority.StartsWith(uri.Host, StringComparison.Ordinal),
-                    UriHostNameType.IPv6 => !authority.Contains('%'),
-                    UriHostNameType.Dns => IsDnsHost(uri.Host),
+                    UriHostNameType.IPv4 => authority.SequenceEqual(uri.Host),
+                    UriHostNameType.IPv6 => authority.StartsWith("[") && authority.IndexOf(']') == authority.Length - 1,
+                    UriHostNameType.Dns => IsDnsHost(authority.ToString()),
                     _ => false
                 };
+            }
+
+            // .NET 8's IsWellFormedOriginalString can reject %20 alongside escaped UTF-8.
+            // Check escapes and literal URI characters without decoding or rewriting the MARC value.
+            private static bool IsValidSuffix(string value, int start)
+            {
+                var fragment = false;
+                for (var i = start; i < value.Length; i++)
+                {
+                    var c = value[i];
+                    if (c == '%')
+                    {
+                        if (!Uri.IsHexEncoding(value, i))
+                            return false;
+                        i += 2;
+                    }
+                    else if (c == '#' && !fragment)
+                        fragment = true;
+                    else if (char.IsAscii(c) && !char.IsAsciiLetterOrDigit(c) && !"-._~!$&'()*+,;=:@/?".Contains(c))
+                        return false;
+                }
+                return true;
             }
 
             private static bool IsDnsHost(string host)
@@ -83,9 +117,10 @@ namespace Clc.BibDedupe.Web
                 try
                 {
                     var ascii = new IdnMapping { UseStd3AsciiRules = true }.GetAscii(host).TrimEnd('.');
-                    // Browsers interpret a numeric final label as an IPv4 address.
+                    // WHATWG "ends in a number" includes 0x followed by zero or more hex digits.
                     var last = ascii[(ascii.LastIndexOf('.') + 1)..];
-                    return !last.All(char.IsAsciiDigit);
+                    return !last.All(char.IsAsciiDigit) &&
+                        !(last.StartsWith("0x", StringComparison.OrdinalIgnoreCase) && last[2..].All(char.IsAsciiHexDigit));
                 }
                 catch (ArgumentException)
                 {

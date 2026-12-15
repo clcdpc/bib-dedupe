@@ -488,6 +488,122 @@ test('MARC links open exact local destinations and preserve the comparison', asy
   }
 });
 
+async function checkNavigation(page, link, destination, keyboard = false) {
+  const context = page.context();
+  const original = page.url();
+  assert.equal(await link.evaluate(a => a.href), destination);
+  const requests = [];
+  const onResponse = response => {
+    if (response.request().isNavigationRequest()) requests.push([response.url(), response.status()]);
+  };
+  context.on('response', onResponse);
+  const [popup] = await Promise.all([
+    context.waitForEvent('page', { timeout: 10000 }),
+    keyboard ? link.press('Enter') : link.click()
+  ]);
+  await popup.waitForLoadState();
+  context.off('response', onResponse);
+  assert.deepEqual(requests, [[destination.split('#')[0], 200]]);
+  assert.equal(popup.url(), destination);
+  assert.equal(await popup.evaluate(() => window.opener), null);
+  assert.equal(context.pages().length, 2);
+  await popup.close();
+  assert.equal(page.url(), original);
+}
+
+test('Encoded 856 links retain their text, attributes and navigation in both panes', async t => {
+  const page = await open(t, '/review/1/2', { extraHTTPHeaders: { 'X-Test-Resources': '1' } });
+  await page.context().route('https://catalog.example.org/**', route => route.fulfill({ body: 'Catalog' }));
+  for (const side of ['left', 'right']) {
+    for (const url of ['https://catalog.example.org/search?q=Les%20Mis%C3%A9rables',
+      'https://catalog.example.org/Les%20Mis%c3%a9rables?name=a%2Fb&name=c%3Fd#Caf%C3%A9%20Music']) {
+      const value = page.locator('#' + side + 'Div .sf .val').getByText(url, { exact: true });
+      const link = page.locator('#' + side + 'Div .sf a').filter({ hasText: url });
+      assert.equal(await link.count(), 1, url);
+      assert.equal(await value.innerText(), url);
+      assert.equal(await link.getAttribute('href'), url);
+      await checkNavigation(page, link, url, side === 'right');
+    }
+  }
+});
+
+test('Numeric 856 host labels rejected by the browser stay plain text', async t => {
+  const page = await open(t, '/review/1/2', { extraHTTPHeaders: { 'X-Test-Resources': '1' } });
+  for (const host of ['books.0xAB', 'books.0Xab.', 'books.0x', 'books.09', 'books.0xAB.example.org']) {
+    const url = 'https://' + host + '/catalog';
+    const accepted = await page.evaluate(s => URL.canParse(s), url);
+    assert.equal(accepted, host === 'books.0xAB.example.org');
+    const values = page.locator('.sf .val').filter({ hasText: url });
+    assert.deepEqual(await values.allTextContents(), [url, url]);
+    assert.equal(await values.locator('a').count(), accepted ? 2 : 0, url);
+  }
+});
+
+const origin = 'http://127.0.0.1:5180';
+const external = 'https://leap.example.org/bib/';
+for (const [template, base, prefix, suffix = ''] of [
+  ['bib/{0}', '', origin + '/bib/'],
+  ['bib/{bibId}', '/library', origin + '/library/bib/'],
+  ['bib/', '/library', origin + '/library/bib/'],
+  ['?id={bibId}&view=full#details', '/library', origin + '/library/Pairs?id=', '&view=full#details'],
+  ['~/bib/{0}', '/library', origin + '/library/bib/'],
+  ['bib/{0}?view=a%2Fb&view=full#title', '/library', origin + '/library/bib/', '?view=a%2Fb&view=full#title'],
+  ['/bib/{0}', '/library', origin + '/bib/'],
+  ['/bib/{bibId}', '/library', origin + '/bib/'],
+  [external + '{0}', '/library', external],
+  [external + '{bibId}', '/library', external],
+  [external, '/library', external]
+]) {
+  test('Leap destinations from Pair List and Review for ' + template, async t => {
+    const page = await open(t, base + '/Pairs', { extraHTTPHeaders: { 'X-Test-Leap': template } });
+    await page.context().route(external + '**', route => route.fulfill({ body: 'Leap' }));
+    const pair = page.locator('.pairs-row').first();
+    for (const id of [1, 2]) {
+      await checkNavigation(page, pair.getByRole('link', { name: String(id), exact: true }), prefix + id + suffix);
+    }
+    await page.goto(base + '/review/1/2' + (base ? '/' : ''));
+    for (const [side, id] of [['left', 1], ['right', 2]]) {
+      const link = page.locator('#' + side + 'Div').getByRole('link', { name: String(id), exact: true });
+      await checkNavigation(page, link, prefix + id + suffix, true);
+    }
+  });
+}
+
+test('Leap links in batch history resolve from the application base', async t => {
+  const page = await open(t, '/library/Decisions/Batches', { extraHTTPHeaders: { 'X-Test-Leap': 'bib/{0}' } });
+  await page.locator('.batch-details-toggle').click();
+  const table = page.locator('.batch-history-table');
+  for (const id of [1, 2]) {
+    await checkNavigation(page, table.getByRole('link', { name: String(id), exact: true }), origin + '/library/bib/' + id);
+  }
+});
+
+test('Leap links in Decisions and re-review retain the pending decision', async t => {
+  const path = '/library/review/1/2';
+  const page = await open(t, path, { extraHTTPHeaders: { 'X-Test-Leap': 'bib/{0}' } });
+  await Promise.all([page.waitForURL(url => url.pathname !== path),
+    page.locator('.controls button[data-action="NotDuplicate"]').click()]);
+  await page.goto('/library/Decisions/');
+  const row = page.locator('#decision-table tbody tr');
+  assert.equal(await row.getAttribute('data-unavailable'), 'false');
+  for (const id of [1, 2]) {
+    await checkNavigation(page, row.getByRole('link', { name: String(id), exact: true }), origin + '/library/bib/' + id);
+  }
+  await page.goto(path);
+  const state = () => page.locator('.page').evaluate(p => ({ ...p.dataset }));
+  const before = await state();
+  assert.equal(before.reReview, 'true');
+  assert.equal(before.reReviewAction, 'NotDuplicate');
+  for (const [side, id] of [['left', 1], ['right', 2]]) {
+    const pane = page.locator('#' + side + 'Div');
+    await checkNavigation(page, pane.getByRole('link', { name: String(id), exact: true }), origin + '/library/bib/' + id, true);
+    await checkNavigation(page, pane.locator('.sf a').first(), origin + '/resource/' + id + '?format=audio&title=a%20book#part-2', true);
+    assert.deepEqual(await state(), before);
+  }
+  await page.reload();
+  assert.deepEqual(await state(), before);
+});
+
 test('MARC without Leap configuration keeps both IDs as text', async t => {
   const page = await open(t, '/review/1/2', { extraHTTPHeaders: { 'X-Test-No-Leap': '1' } });
   const ids = page.locator('tr:has(.t[data-marc-tag="001"]) .val');
