@@ -2,9 +2,17 @@
 <xsl:stylesheet version="1.0"
   xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
   xmlns:marc="http://www.loc.gov/MARC21/slim"
-  exclude-result-prefixes="marc">
+  xmlns:links="urn:clc:marc-links"
+  exclude-result-prefixes="marc links">
   <xsl:output method="html" encoding="utf-8" omit-xml-declaration="yes" indent="no"/>
   <xsl:strip-space elements="*"/>
+  <xsl:param name="bibId" select="''"/>
+  <xsl:param name="bibUrl" select="''"/>
+
+  <xsl:template name="link">
+    <xsl:param name="href"/>
+    <a href="{$href}" target="_blank" rel="noopener noreferrer"><xsl:value-of select="."/></a>
+  </xsl:template>
 
   <xsl:template match="/">
     <div class="marc-records">
@@ -66,7 +74,14 @@
             <td class="data">
               <div class="wrap">
                 <span class="val">
-                  <xsl:value-of select="."/>
+                  <xsl:choose>
+                    <xsl:when test="@tag='001' and $bibUrl != '' and string(.) = $bibId and not(*)">
+                      <xsl:call-template name="link">
+                        <xsl:with-param name="href" select="$bibUrl"/>
+                      </xsl:call-template>
+                    </xsl:when>
+                    <xsl:otherwise><xsl:value-of select="."/></xsl:otherwise>
+                  </xsl:choose>
                 </span>
               </div>
             </td>
@@ -128,7 +143,14 @@
 
                     <xsl:element name="span">
                       <xsl:attribute name="class">val</xsl:attribute>
-                      <xsl:value-of select="normalize-space(.)"/>
+                      <xsl:choose>
+                        <xsl:when test="../@tag='856' and @code='u' and not(*) and links:IsResourceUrl(string(.))">
+                          <xsl:call-template name="link">
+                            <xsl:with-param name="href" select="."/>
+                          </xsl:call-template>
+                        </xsl:when>
+                        <xsl:otherwise><xsl:value-of select="normalize-space(.)"/></xsl:otherwise>
+                      </xsl:choose>
                     </xsl:element>
                   </xsl:element>
                 </xsl:for-each>

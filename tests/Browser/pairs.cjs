@@ -1,9 +1,10 @@
 const { before, after, test } = require('node:test');
 const assert = require('node:assert/strict');
-const { chromium } = require('playwright');
+const { chromium, firefox } = require('playwright');
+const engine = process.env.BROWSER === 'firefox' ? firefox : chromium;
 
 let browser;
-before(async () => { browser = await chromium.launch(); });
+before(async () => { browser = await engine.launch(); });
 after(async () => { await browser.close(); });
 
 async function open(t, path = '/Pairs', options = {}) {
@@ -312,7 +313,7 @@ test('dragging across blank space or releasing outside the table does not activa
   await clickWithSmallMovement();
 });
 
-test('touch scrolling cancels row activation and the next tap opens Review', async t => {
+test('touch scrolling cancels row activation and the next tap opens Review', { skip: engine === firefox && 'Requires CDP' }, async t => {
   const { page, row, assertUnchanged } = await gestureFixture(t, { hasTouch: true });
   const session = await page.context().newCDPSession(page);
   const { x, y } = await row.locator('.work-title').first().boundingBox();
@@ -424,4 +425,103 @@ test('a tall summary stays readable and leaves Review reachable at high zoom', a
   const pane = page.locator('#leftDiv');
   await pane.scrollIntoViewIfNeeded();
   assert.ok(await pane.evaluate(el => el.clientHeight > 0 && el.getBoundingClientRect().top < innerHeight));
+});
+
+test('MARC links open exact local destinations and preserve the comparison', async t => {
+  const page = await open(t);
+  const pairLinks = await page.locator('.pairs-row').first().locator('.bib-id-link')
+    .evaluateAll(links => links.map(a => a.href));
+  await page.goto('/review/1/2');
+  await page.locator('.controls button:enabled').first().waitFor();
+  const review = page.url();
+  const state = () => page.evaluate(() => ({
+    pair: { ...document.querySelector('.page').dataset },
+    scroll: [...document.querySelectorAll('.tab-pane.active')].map(p => p.scrollTop),
+    available: [...document.querySelectorAll('.controls button')].map(b => !b.disabled)
+  }));
+  for (const [index, side] of ['left', 'right'].entries()) {
+    const id = index + 1;
+    const pane = page.locator('#' + side + 'Div');
+    const resource = 'http://127.0.0.1:5180/resource/' + id;
+    const destinations = [pairLinks[index], resource + '?format=audio&title=a%20book#part-2',
+      resource + '?format=ebook'];
+    if (side === 'left') destinations.push(resource + '?long=' + 'x'.repeat(200));
+    const links = pane.getByRole('link');
+    assert.equal(await links.count(), destinations.length);
+    assert.equal(await links.first().textContent(), String(id));
+    assert.equal(await pane.locator('.sf[data-marc-code=u][data-marc-tag="856"]').first()
+      .getAttribute('title'), '856 $u — URL');
+    const relative = pane.locator('.val').filter({ hasText: /^\/relative$/ });
+    assert.equal(await relative.count(), 1);
+    assert.equal(await relative.locator('a').count(), 0);
+
+    for (const key of [false, true]) {
+      if (key) await page.locator('button[data-tab="' + side + '-items"]').focus();
+      for (const [i, url] of destinations.entries()) {
+        const link = links.nth(i);
+        if (key) {
+          await page.keyboard.press('Tab');
+          // Firefox includes the scrollable pane itself in sequential keyboard navigation.
+          if (i === 0 && await pane.evaluate(p => document.activeElement === p)) {
+            await page.keyboard.press('Tab');
+          }
+          assert.ok(await link.evaluate(a => document.activeElement === a &&
+            getComputedStyle(a).outlineStyle !== 'none'));
+        } else {
+          await link.click({ trial: true });
+        }
+        assert.ok(await link.evaluate(a => getComputedStyle(a).textDecorationLine.includes('underline')));
+        // Let scroll synchronization settle. Each pane can have a different maximum scrollTop.
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const before = await state();
+        const [popup] = await Promise.all([page.context().waitForEvent('page'),
+          key ? page.keyboard.press('Enter') : link.click()]);
+        await popup.waitForLoadState();
+        assert.equal(popup.url(), url);
+        assert.equal(await popup.evaluate(() => window.opener), null);
+        assert.equal(page.context().pages().length, 2);
+        await popup.close();
+        assert.equal(page.url(), review);
+        assert.deepEqual(await state(), before);
+      }
+    }
+  }
+});
+
+test('MARC without Leap configuration keeps both IDs as text', async t => {
+  const page = await open(t, '/review/1/2', { extraHTTPHeaders: { 'X-Test-No-Leap': '1' } });
+  const ids = page.locator('tr:has(.t[data-marc-tag="001"]) .val');
+  assert.deepEqual(await ids.allTextContents(), ['1', '2']);
+  assert.equal(await ids.locator('a').count(), 0);
+  assert.equal(await page.locator('.sf a').count(), 5);
+});
+
+test('MARC resource text can be selected and copied and long links wrap in aligned rows', async t => {
+  const page = await open(t, '/review/1/2');
+  await page.locator('.menu .match-point-badge').last().hover();
+  await page.getByRole('tooltip').waitFor();
+  assert.equal(await page.getByRole('tooltip').innerText(), 'Value 1');
+  await page.mouse.move(0, 0);
+  await page.getByRole('tooltip').waitFor({ state: 'detached' });
+  const link = page.locator('#leftDiv .sf a').first();
+  assert.equal(await link.count(), 1);
+  await link.evaluate(a => {
+    getSelection().selectAllChildren(a);
+    document.addEventListener('copy', event => {
+      window.copied = getSelection().toString();
+      event.preventDefault();
+    }, { once: true });
+  });
+  await page.keyboard.press('Control+c');
+  assert.equal(await page.evaluate(() => window.copied), await link.textContent());
+  for (const width of [1440, 1024, 989, 768, 390, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const panes = page.locator('.tab-pane.active');
+    assert.ok(await panes.evaluateAll(items => items.every(p => p.scrollWidth <= p.clientWidth)), width + 'px');
+    assert.ok(await page.locator('#leftDiv .sf a').last().evaluate(a => a.getClientRects().length > 1));
+    const [left, right] = await panes.evaluateAll(items => items.map(p =>
+      [...p.querySelectorAll('tr')].map(row => [row.querySelector('.t').dataset.marcTag, row.offsetHeight])));
+    assert.deepEqual(left, right, width + 'px');
+  }
 });

@@ -41,7 +41,10 @@ node "$tools/node_modules/playwright/cli.js" install chromium
 node tests/Browser/pairs.cjs
 ```
 
-Stop the host with Ctrl+C after testing.
+The host adds synthetic 001 and 856 values with loopback destinations to the sample records.
+To run the same checks in Firefox, install it with the Playwright CLI and set
+`$env:BROWSER = 'firefox'` before running the Node command. The touch test uses Chromium's
+DevTools Protocol and is skipped in Firefox. Stop the host with Ctrl+C after testing.
 
 ## SQL Server integration tests
 
