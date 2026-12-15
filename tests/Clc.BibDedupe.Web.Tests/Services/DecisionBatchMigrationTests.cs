@@ -21,6 +21,33 @@ public class DecisionBatchMigrationTests
         """;
 
     [TestMethod]
+    public async Task DeletionReview_upgrade_and_repeat_preserve_existing_requests_and_decisions()
+    {
+        await using var database = await SqlTestDatabase.CreateAsync();
+        async Task Initialize()
+        {
+            var migration = await RunMigrationAsync(database);
+            Assert.AreEqual(0, migration.ExitCode, migration.Output);
+        }
+
+        await Initialize();
+        await using var db = database.CreateConnection();
+        const string table = "SELECT OBJECT_ID('BibDedupe.DeletionReviewFlags', 'U')";
+        Assert.IsNotNull(await db.ExecuteScalarAsync<int?>(table));
+        await db.ExecuteAsync("""
+            DROP TABLE BibDedupe.DeletionReviewFlags;
+            INSERT INTO BibDedupe.DecisionQueue (UserEmail, LeftBibId, RightBibId, ActionId)
+            VALUES (@Reviewer, 10, 20, 3);
+            """, new { Reviewer });
+        var before = await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer);
+        await Initialize();
+        await db.ExecuteAsync("INSERT INTO BibDedupe.DeletionReviewFlags (UserEmail, BibId) VALUES (@Reviewer, 10)", new { Reviewer });
+        await Initialize();
+        Assert.AreEqual(10, await db.ExecuteScalarAsync<int>("SELECT BibId FROM BibDedupe.DeletionReviewFlags"));
+        Assert.IsTrue(before.SetEquals(await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer)));
+    }
+
+    [TestMethod]
     public async Task Sqlcmd_Initializes_An_Empty_Database_Twice_And_Application_Writes_Work()
     {
         await using var database = await SqlTestDatabase.CreateAsync();

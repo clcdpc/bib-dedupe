@@ -172,6 +172,20 @@ BEGIN
 END
 GO
 
+-- Staff requests outlive both the pair and the catalog record.
+IF OBJECT_ID('BibDedupe.DeletionReviewFlags', 'U') IS NULL
+BEGIN
+    CREATE TABLE BibDedupe.DeletionReviewFlags (
+        UserEmail NVARCHAR(256) NOT NULL,
+        BibId INT NOT NULL CONSTRAINT CK_DeletionReviewFlags_BibId CHECK (BibId > 0),
+        CreatedAt DATETIMEOFFSET NOT NULL CONSTRAINT DF_DeletionReviewFlags_CreatedAt DEFAULT SYSDATETIMEOFFSET(),
+        Title NVARCHAR(512) NULL,
+        FlagVersion ROWVERSION NOT NULL,
+        CONSTRAINT PK_DeletionReviewFlags PRIMARY KEY (UserEmail, BibId)
+    );
+END
+GO
+
 IF OBJECT_ID('BibDedupe.DecisionQueue', 'U') IS NULL
 BEGIN
     CREATE TABLE BibDedupe.DecisionQueue (

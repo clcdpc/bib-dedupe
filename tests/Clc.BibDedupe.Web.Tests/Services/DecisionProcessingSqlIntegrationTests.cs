@@ -37,6 +37,97 @@ public class DecisionProcessingSqlIntegrationTests
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30);
 
     [TestMethod]
+    public async Task DeletionReview_concurrent_saves_and_versioned_removal_are_reviewer_scoped()
+    {
+        await using var database = await SqlTestDatabase.CreateAsync();
+        await using var db = database.CreateConnection();
+        await CreateSchemaAsync(db, includeReviewPairs: true);
+        async Task Save(string email)
+        {
+            await using var connection = database.CreateConnection();
+            await new SqlDeletionReviewFlagStore(connection).SaveAsync(email, 10, null);
+        }
+
+        await Task.WhenAll(Enumerable.Range(0, 12).Select(i => Save(i % 2 == 0 ? Reviewer : OtherReviewer)));
+        var flags = new SqlDeletionReviewFlagStore(db);
+        var original = (await flags.GetAllAsync(Reviewer)).Single();
+        Assert.AreEqual(10, original.BibId);
+        Assert.IsNull(original.Title);
+        Assert.AreNotEqual(default, original.CreatedAt);
+        await flags.SaveAsync(Reviewer, 10, "other pair");
+        Assert.IsFalse(await flags.RemoveAsync(OtherReviewer, 10, original.Version));
+        Assert.IsTrue(await flags.RemoveAsync(Reviewer, 10, original.Version));
+        Assert.IsFalse(await flags.RemoveAsync(Reviewer, 10, original.Version));
+        await flags.SaveAsync(Reviewer, 10, "replacement");
+        await Task.WhenAll(Save(Reviewer), flags.RemoveAsync(Reviewer, 10, original.Version));
+        Assert.AreEqual("replacement", (await flags.GetAllAsync(Reviewer)).Single().Title);
+        Assert.AreEqual(10, (await flags.GetAllAsync(OtherReviewer)).Single().BibId);
+        Assert.AreEqual(0, await new SqlDecisionStore(db).CountAsync(Reviewer));
+        Assert.AreEqual(0, await db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM Polaris.CatalogEffects"));
+    }
+
+    [TestMethod]
+    public async Task DeletionReview_flags_alone_never_dispatch_and_mixed_submission_only_executes_the_decision()
+    {
+        await using var database = await SqlTestDatabase.CreateAsync();
+        await using var db = database.CreateConnection();
+        await CreateSchemaAsync(db, "none", includeReviewPairs: true);
+        await db.ExecuteAsync("INSERT INTO Polaris.PolarisUsers VALUES (1, @Reviewer, 1)", new { Reviewer });
+        var flags = new SqlDeletionReviewFlagStore(db);
+        var repository = new BibDupePairRepository(db);
+        var actions = await repository.GetValidActionsAsync(10, 20, Reviewer);
+        await flags.SaveAsync(Reviewer, 20, "Right");
+        (await repository.GetValidActionsAsync(10, 20, Reviewer)).Should().BeEquivalentTo(actions);
+        Assert.IsNotNull(await repository.GetByBibIdsAsync(10, 20, OtherReviewer));
+        var jobs = new Mock<IBackgroundJobClient>(MockBehavior.Strict);
+        await using var submitDb = database.CreateConnection();
+        await submitDb.OpenAsync();
+        var tracker = new SqlDecisionBatchTracker(submitDb);
+        var service = new DecisionSubmissionService(tracker, new SqlDecisionProcessingExecutor(submitDb),
+            jobs.Object, NullLogger<DecisionSubmissionService>.Instance);
+        var empty = await service.SubmitAsync(Reviewer, new HashSet<string>());
+        Assert.AreEqual(DecisionSubmissionResult.NoDecisions().ErrorMessage, empty.ErrorMessage);
+        jobs.VerifyNoOtherCalls();
+        Assert.AreEqual(0, await db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM BibDedupe.DecisionBatches"));
+        Assert.AreEqual(0, await db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM Polaris.CatalogEffects"));
+
+        var decisions = new SqlDecisionStore(db);
+        Assert.IsTrue(await decisions.TryAddAsync(Reviewer, CreateDecision(10, 20, BibDupePairAction.KeepLeft)));
+        var snapshot = await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer);
+        Assert.AreEqual(1, snapshot.Count);
+        jobs.Setup(j => j.Create(It.IsAny<Job>(), It.IsAny<EnqueuedState>())).Returns("job-1");
+        Task<DecisionSubmissionResult> submission = null!;
+        await WithQueueLockedAsync(database, db, async () =>
+        {
+            submission = service.SubmitAsync(Reviewer, snapshot);
+            await flags.SaveAsync(Reviewer, 10, "Left");
+            Assert.IsFalse(submission.IsCompleted);
+        });
+        var result = await submission;
+        Assert.IsTrue(result.Success, result.ErrorMessage);
+        jobs.Verify(j => j.Create(It.Is<Job>(job => job.Type == typeof(DecisionProcessingJob)), It.IsAny<EnqueuedState>()), Times.Once);
+        var batchId = result.BatchStatus!.BatchId;
+        Assert.IsTrue(await tracker.TryClaimAsync(batchId, Reviewer, Guid.NewGuid(), DateTimeOffset.Now));
+        var summary = await new SqlDecisionProcessingExecutor(db).ExecuteAsync(batchId, Reviewer);
+        Assert.AreEqual(1, summary.SucceededCount);
+        Assert.AreEqual(1, summary.TotalDecisions);
+        Assert.IsTrue(await tracker.CompleteAsync(batchId, DateTimeOffset.Now));
+        (await db.QueryAsync<string>("SELECT Operation FROM Polaris.CatalogEffects ORDER BY Id"))
+            .Should().Equal("UnIndexBib", "Cat_ReassignBibRecordLinks", "IndexBib");
+        Assert.AreEqual(0, await decisions.CountAsync(Reviewer));
+        var history = (await new SqlDecisionBatchHistoryService(db).GetHistoryAsync(Reviewer)).Single();
+        Assert.AreEqual(BibDupePairAction.KeepLeft, history.Results.Single().Action);
+        await db.ExecuteAsync("DELETE FROM BibDedupe.Pairs");
+        Assert.AreEqual(0, await db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM Polaris.BibliographicRecords WHERE BibliographicRecordID = 20"));
+        await using var fresh = database.CreateConnection();
+        var reopened = new SqlDeletionReviewFlagStore(fresh);
+        var saved = (await reopened.GetAllAsync(Reviewer)).Single(f => f.BibId == 20);
+        Assert.AreEqual("Right", saved.Title);
+        Assert.IsTrue(await reopened.RemoveAsync(Reviewer, 20, saved.Version));
+        Assert.AreEqual(10, (await reopened.GetAllAsync(Reviewer)).Single().BibId);
+    }
+
+    [TestMethod]
     public async Task Concurrent_Submissions_Reserve_Once_Per_Reviewer_And_Find_Active_Batches_Before_Newer_History()
     {
         await using var database = await SqlTestDatabase.CreateAsync();
@@ -294,6 +385,8 @@ public class DecisionProcessingSqlIntegrationTests
         await using var database = await SqlTestDatabase.CreateAsync();
         await using var db = database.CreateConnection();
         await CreateSchemaAsync(db);
+        var flags = new SqlDeletionReviewFlagStore(db);
+        await flags.SaveAsync(Reviewer, 10, null);
         var store = new SqlDecisionStore(db);
         (await store.TryAddAsync(Reviewer, CreateDecision(10, 20, BibDupePairAction.Skip))).Should().BeTrue();
         var snapshot = await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer);
@@ -364,6 +457,7 @@ public class DecisionProcessingSqlIntegrationTests
             resubmitted.BatchStatus.JobId.Should().Be("retry-job");
         }
 
+        Assert.AreEqual(10, (await flags.GetAllAsync(Reviewer)).Single().BibId);
         interrupted.Verify(t => t.CancelUnclaimedAsync(id, It.IsAny<string>()), Times.Once);
         interrupted.Verify(t => t.GetByBatchIdAsync(It.IsAny<int>()), Times.Never);
     }
@@ -507,6 +601,8 @@ public class DecisionProcessingSqlIntegrationTests
         await using var database = await SqlTestDatabase.CreateAsync();
         await using var db = database.CreateConnection();
         await CreateSchemaAsync(db, finalStatusFailure ? "none" : "IndexBib");
+        var flags = new SqlDeletionReviewFlagStore(db);
+        await flags.SaveAsync(Reviewer, 20, null);
         await db.ExecuteAsync("""
             INSERT INTO Polaris.PolarisUsers VALUES (1, @Reviewer, 1);
             INSERT INTO BibDedupe.DecisionQueue (UserEmail, LeftBibId, RightBibId, ActionId)
@@ -628,6 +724,7 @@ public class DecisionProcessingSqlIntegrationTests
 
         (await db.QuerySingleAsync<(int? Low, int? High, bool? Succeeded)>(readMarkers, new { batch.BatchId })).Should().Be(markers);
         (await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer)).SetEquals(savedQueue).Should().BeTrue();
+        Assert.AreEqual(20, (await flags.GetAllAsync(Reviewer)).Single().BibId);
         (await db.QuerySingleAsync<int>("SELECT COUNT(*) FROM Polaris.BibliographicRecords WHERE BibliographicRecordID = 20"))
             .Should().Be(terminalFailure ? 1 : 0);
         (await db.QueryAsync<string>("SELECT Operation FROM Polaris.CatalogEffects ORDER BY Id"))
@@ -1054,6 +1151,9 @@ public class DecisionProcessingSqlIntegrationTests
         await using var database = await SqlTestDatabase.CreateAsync();
         await using var db = database.CreateConnection();
         await CreateSchemaAsync(db, "none", pauseProcessingReply: true);
+        var flags = new SqlDeletionReviewFlagStore(db);
+        await flags.SaveAsync(Reviewer, 20, null);
+        await flags.SaveAsync(Reviewer, 30, null);
         await db.ExecuteAsync("""
             INSERT INTO Polaris.PolarisUsers VALUES (1, @Reviewer, 1);
             INSERT INTO BibDedupe.DecisionBatches (UserEmail, JobId, StartedAt, CompletedAt)
@@ -1104,6 +1204,8 @@ public class DecisionProcessingSqlIntegrationTests
                 "SELECT Succeeded FROM BibDedupe.DecisionBatchResults WHERE BatchId = @BatchId ORDER BY ResultId", new { batch.BatchId }))
                 .Should().Equal(true, false);
             (await store.CountAsync(Reviewer)).Should().Be(0);
+            var remove = (await flags.GetAllAsync(Reviewer)).Single(f => f.BibId == 30);
+            Assert.IsTrue(await flags.RemoveAsync(Reviewer, 30, remove.Version));
             await db.ExecuteAsync($"KILL {processingSession}");
         }
         finally
@@ -1128,6 +1230,7 @@ public class DecisionProcessingSqlIntegrationTests
         (await ReadFinalHangfireStateAsync(storage, duplicateJobId)).Should().Be(SucceededState.StateName);
         (await store.CountAsync(Reviewer)).Should().Be(1);
         (await observerTracker.GetByBatchIdAsync(batch.BatchId)).Should().Be(completed);
+        Assert.AreEqual(20, (await flags.GetAllAsync(Reviewer)).Single().BibId);
         (await db.QueryAsync<string>("SELECT Operation FROM Polaris.CatalogEffects ORDER BY Id"))
             .Should().Equal("UnIndexBib", "Cat_ReassignBibRecordLinks", "IndexBib");
         notifications.Verify(n => n.NotifyCompletedAsync(Reviewer,
@@ -3068,6 +3171,7 @@ public class DecisionProcessingSqlIntegrationTests
         {
             "CREATE TABLE BibDedupe.Actions", "MERGE BibDedupe.Actions AS target", "CREATE TABLE BibDedupe.PairDecisions",
             "CREATE TABLE BibDedupe.DecisionQueue", "CREATE TABLE BibDedupe.DecisionBatches",
+            "CREATE TABLE BibDedupe.DeletionReviewFlags", "CREATE OR ALTER FUNCTION BibDedupe.GetValidPairActions",
             "CREATE TABLE BibDedupe.DecisionBatchResults", "CREATE OR ALTER PROCEDURE BibDedupe.Skip",
             "CREATE OR ALTER PROCEDURE BibDedupe.CancelUnclaimedDecisionBatch",
             "CREATE OR ALTER PROCEDURE BibDedupe.ProcessDecisionBatch"

@@ -116,6 +116,14 @@ For production deployments, make sure to:
 - Use a persistent SQL Server for both app data and Hangfire storage.
 - Configure HTTPS, reverse proxy settings, and host-level logging/monitoring.
 
+### Deletion-review flags
+
+Before deploying this version, run `sqlcmd -b -S <server> -i sql/BibDedupe_Initialize.sql` with the existing deployment identity and confirm success. The repeatable script adds `clcdb.BibDedupe.DeletionReviewFlags` for new and existing installations. Existing application reader and writer permissions cover it. Follow the batch upgrade procedure below for legacy installations.
+
+Review offers **Flag for deletion review** only with persistent storage and a successful Polaris lookup showing zero item rows. Saving checks holdings again. Each reviewer can flag a Bib ID once across all pairs. Decisions shows the saved title when available. The flag remains until its owner removes it, even if items appear, a pair disappears or a separate merge removes the bib. Removal affects only that request.
+
+The Decisions badge, totals and submission cover ordinary decisions only. Flags never enter batch processing or change catalog records. Sample data cannot establish eligibility.
+
 ### Decision batch upgrade
 
 1. Put the web application in maintenance mode on every instance to stop new submissions and queue edits. Record the application version and back up `clcdb` and Hangfire storage using your normal recovery procedure. Plan for any Polaris changes made after the backup.
