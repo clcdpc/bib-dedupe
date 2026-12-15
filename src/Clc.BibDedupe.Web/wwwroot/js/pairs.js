@@ -8,7 +8,12 @@ document.addEventListener('DOMContentLoaded', () => {
     press = null;
     const row = event.target.closest('.pairs-row');
     if (event.isPrimary && isPlainClick(event) && rows?.contains(row) && !event.target.closest(interactive)) {
-      press = { row, id: event.pointerId, x: event.clientX, y: event.clientY };
+      // Selection is live. Keep its endpoints so a later badge click can leave it unchanged.
+      const { anchorNode, anchorOffset, focusNode, focusOffset } = window.getSelection() ?? {};
+      press = {
+        row, id: event.pointerId, x: event.clientX, y: event.clientY,
+        selection: { anchorNode, anchorOffset, focusNode, focusOffset }
+      };
     }
   });
 
@@ -33,14 +38,16 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!press || !event.detail || (event.pointerId != null && event.pointerId !== press.id)) {
       return;
     }
-    const { row } = press;
+    const { row, selection: initial } = press;
     press = null;
     if (event.defaultPrevented || !isPlainClick(event) || !row.contains(event.target) || event.target.closest(interactive)) {
       return;
     }
 
     const selection = window.getSelection();
-    if (selection && !selection.isCollapsed && selection.containsNode(row, true)) {
+    if (selection && !selection.isCollapsed && selection.containsNode(row, true) &&
+        (selection.anchorNode !== initial.anchorNode || selection.anchorOffset !== initial.anchorOffset ||
+         selection.focusNode !== initial.focusNode || selection.focusOffset !== initial.focusOffset)) {
       return;
     }
 
