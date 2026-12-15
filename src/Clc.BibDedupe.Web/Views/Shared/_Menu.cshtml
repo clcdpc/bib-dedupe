@@ -16,41 +16,43 @@
     var showSummary = showMatchSummary || showHoldSummary;
 }
 <nav class="menu@(showSummary ? " menu--with-summary" : string.Empty)">
-    <div class="menu-links">
-        <a asp-controller="Pairs" asp-action="Index">Pair List</a>
-        <a asp-controller="Decisions" asp-action="Index">Decisions <span class="badge">@decisionCount</span></a>
-        <a asp-controller="Decisions" asp-action="Batches">Batch History</a>
-        @if (currentPair is null)
-        {
-            <span class="disabled" data-current-pair="true" aria-disabled="true">Current Pair</span>
-        }
-        else
-        {
-            <a asp-controller="Review" asp-action="Index" asp-route-leftBibId="@currentPair.LeftBibId" asp-route-rightBibId="@currentPair.RightBibId" data-current-pair="true">Current Pair</a>
-        }
-    </div>
-    @if (showSummary)
-    {
-        <div class="menu-summary">
-            @if (showMatchSummary)
+    <div class="menu-content">
+        <div class="menu-links">
+            <a asp-controller="Pairs" asp-action="Index">Pair List</a>
+            <a asp-controller="Decisions" asp-action="Index">Decisions <span class="badge">@decisionCount</span></a>
+            <a asp-controller="Decisions" asp-action="Batches">Batch History</a>
+            @if (currentPair is null)
             {
-                <div class="menu-match-summary" role="group" aria-label="@matchSummaryTitle">
-                    @await Html.PartialAsync("_MatchPoints", matchPoints)
-                </div>
+                <span class="disabled" data-current-pair="true" aria-disabled="true">Current Pair</span>
             }
-            @if (showHoldSummary && holdSummary is not null)
+            else
             {
-                <div class="menu-hold-summary" role="group" aria-label="Hold requests">
-                    <span class="menu-hold-summary__label">Holds</span>
-                    <span class="menu-hold-summary__counts">
-                        <span class="menu-hold-summary__count" aria-label="Left hold requests">L: @holdSummary.LeftHoldCount</span>
-                        <span class="menu-hold-summary__count" aria-label="Total hold requests">T: @holdSummary.TotalHoldCount</span>
-                        <span class="menu-hold-summary__count" aria-label="Right hold requests">R: @holdSummary.RightHoldCount</span>
-                    </span>
-                </div>
+                <a asp-controller="Review" asp-action="Index" asp-route-leftBibId="@currentPair.LeftBibId" asp-route-rightBibId="@currentPair.RightBibId" data-current-pair="true">Current Pair</a>
             }
         </div>
-    }
+        @if (showSummary)
+        {
+            <div class="menu-summary">
+                @if (showMatchSummary)
+                {
+                    <div class="menu-match-summary" role="group" aria-label="@matchSummaryTitle">
+                        @await Html.PartialAsync("_MatchPoints", matchPoints)
+                    </div>
+                }
+                @if (showHoldSummary && holdSummary is not null)
+                {
+                    <div class="menu-hold-summary" role="group" aria-label="Hold requests">
+                        <span class="menu-hold-summary__label">Holds</span>
+                        <span class="menu-hold-summary__counts">
+                            <span class="menu-hold-summary__count" aria-label="Left hold requests">L: @holdSummary.LeftHoldCount</span>
+                            <span class="menu-hold-summary__count" aria-label="Total hold requests">T: @holdSummary.TotalHoldCount</span>
+                            <span class="menu-hold-summary__count" aria-label="Right hold requests">R: @holdSummary.RightHoldCount</span>
+                        </span>
+                    </div>
+                }
+            </div>
+        }
+    </div>
     <div class="menu-signout">
         <form asp-controller="Account" asp-action="SignOut" method="post">
             <button type="submit" class="signout">Sign out</button>

@@ -22,6 +22,27 @@ dotnet test src/Clc.BibDedupe.sln --filter 'TestCategory!=SqlIntegration'
 
 An unfiltered run reports the SQL tests as skipped when the SQL test environment variables are unset.
 
+## Pair List and Review browser tests
+
+The optional browser suite uses Chromium for real navigation, keyboard input and layout measurements.
+Its loopback-only MVC host uses the application's compiled views, controllers, session stores and
+bundled test data with a synthetic reviewer and local Bib links. No SQL, Polaris or sign-in setup is needed.
+
+From the repository root, start the host with `dotnet run --project tests/Browser`.
+In another terminal, use Node.js 22 or newer and Playwright with Chromium. If Playwright is
+already available to Node, only the last command is needed. Otherwise install it outside the
+checkout, for example in PowerShell:
+
+```powershell
+$tools = Join-Path ([System.IO.Path]::GetTempPath()) 'bib-dedupe-browser'
+npm install --prefix $tools playwright@1.62.1
+$env:NODE_PATH = Join-Path $tools 'node_modules'
+node "$tools/node_modules/playwright/cli.js" install chromium
+node tests/Browser/pairs.cjs
+```
+
+Stop the host with Ctrl+C after testing.
+
 ## SQL Server integration tests
 
 The `SqlIntegration` tests cover queue locking and writes through Dapper, batch execution and recovery, Hangfire's SQL Server storage and workers, and fresh and existing database upgrades. Use a fresh SQL Server 2022 container bound to loopback. The tests create and drop uniquely named databases and use synthetic bibliographic data. Install `sqlcmd` on the host and put it on `PATH` for the migration tests. The container uses UTC. Run from a host in a different local time zone to exercise the recovery timestamp mismatch. An Eastern time zone that observes daylight saving also exercises both offsets in the repeated hour through the SQL-backed notification tests.

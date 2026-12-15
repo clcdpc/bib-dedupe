@@ -461,7 +461,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     window.showCopyFeedback = showCopyFeedback;
 
-    const matchBadges = document.querySelectorAll('.match-point-badge[data-match-values]');
+    const matchBadges = document.querySelectorAll('.match-point-badge[role="button"][data-match-values]');
     if (!matchBadges.length) {
         return;
     }

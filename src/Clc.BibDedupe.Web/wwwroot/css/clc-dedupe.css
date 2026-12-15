@@ -8,6 +8,8 @@ html, body {
     height: 100vh;
     display: flex;
     flex-direction: column;
+    overflow-x: hidden;
+    overflow-y: auto;
 }
 
 .page.initializing .frames,
@@ -21,7 +23,8 @@ html, body {
     grid-template-columns: 1fr 1fr;
     gap: 12px;
     padding: 0;
-    min-height: 0;
+    /* A wrapped menu in a short viewport must leave room for the tabs and record text. */
+    min-height: 8rem;
 }
 
     .frames .frame {
