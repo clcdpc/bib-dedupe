@@ -1,24 +1,41 @@
 document.addEventListener('DOMContentLoaded', () => {
   const rows = document.querySelector('.pairs-table tbody');
+  const interactive = 'a, button, input, select, textarea, label, summary, [role="button"], [role="link"], [contenteditable]';
+  const isPlainClick = event => event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
   let press;
-  rows?.addEventListener('pointerdown', (event) => {
-    press = { x: event.clientX, y: event.clientY };
+
+  document.addEventListener('pointerdown', (event) => {
+    press = null;
+    const row = event.target.closest('.pairs-row');
+    if (event.isPrimary && isPlainClick(event) && rows?.contains(row) && !event.target.closest(interactive)) {
+      press = { row, id: event.pointerId, x: event.clientX, y: event.clientY };
+    }
   });
 
+  // A drag stays disqualified even if it leaves the table and returns to its start.
+  // Keep an eligible press through pointerup for the browser's subsequent click.
+  function trackPress(event) {
+    if (!press || event.pointerId !== press.id) {
+      return;
+    }
+    const movedTooFar = sample => Math.hypot(sample.clientX - press.x, sample.clientY - press.y) > 5;
+    if (event.type === 'pointercancel' || movedTooFar(event) || event.getCoalescedEvents?.().some(movedTooFar) ||
+        (event.type === 'pointerup' && !press.row.contains(event.target))) {
+      press = null;
+    }
+  }
+  document.addEventListener('pointermove', trackPress);
+  document.addEventListener('pointerup', trackPress);
+  document.addEventListener('pointercancel', trackPress);
+  window.addEventListener('blur', () => { press = null; });
+
   rows?.addEventListener('click', (event) => {
-    // Chromium can send a click after dragging across blank space with no selection.
-    const start = press;
+    if (!press || !event.detail || (event.pointerId != null && event.pointerId !== press.id)) {
+      return;
+    }
+    const { row } = press;
     press = null;
-    if (event.detail && start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 5) {
-      return;
-    }
-
-    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
-      return;
-    }
-
-    const row = event.target.closest('.pairs-row');
-    if (!row || event.target.closest('a, button, input, select, textarea, label, summary, [role="button"], [role="link"], [contenteditable]')) {
+    if (event.defaultPrevented || !isPlainClick(event) || !row.contains(event.target) || event.target.closest(interactive)) {
       return;
     }
 
