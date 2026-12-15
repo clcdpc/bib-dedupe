@@ -673,11 +673,11 @@
                     const target = btn.dataset.tab;
                     buttons.forEach(b => b.classList.toggle('active', b === btn));
                     panes.forEach(p => p.classList.toggle('active', p.dataset.tab === target));
-                    updateCue('hover', null);
-                    updateCue('focus', document.activeElement);
                     if (target.endsWith('marc')) {
                         syncRowHeights(target === 'left-marc' ? rightDiv : leftDiv);
                     }
+                    updateCue('hover', document.querySelector('.tab-pane.active .marc-table tr:hover'));
+                    updateCue('focus', document.activeElement);
                 });
             });
         });

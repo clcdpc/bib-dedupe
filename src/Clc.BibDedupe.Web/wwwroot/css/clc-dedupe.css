@@ -75,6 +75,11 @@ html, body {
             display: block;
         }
 
+        /* Equalizing rows can introduce a scrollbar. Keep the measured wrapping width. */
+        .frame .tab-pane[data-tab$="-marc"] {
+            scrollbar-gutter: stable;
+        }
+
 .controls {
     display: flex;
     gap: 20px;

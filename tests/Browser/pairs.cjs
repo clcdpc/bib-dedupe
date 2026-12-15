@@ -7,8 +7,8 @@ let browser;
 before(async () => { browser = await engine.launch(); });
 after(async () => { await browser.close(); });
 
-async function open(t, path = '/Pairs', options = {}) {
-  const page = await browser.newPage({ baseURL: 'http://127.0.0.1:5180', ...options });
+async function open(t, path = '/Pairs', options = {}, instance = browser) {
+  const page = await instance.newPage({ baseURL: 'http://127.0.0.1:5180', ...options });
   page.setDefaultTimeout(10000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
@@ -768,12 +768,31 @@ test('MARC comparison keeps wrapped fields aligned through resize, hidden tabs a
   }
 });
 
+test('MARC comparison stays aligned when synchronizing heights introduces a scrollbar', async t => {
+  // Let the natural tables fit, but make the 254 synchronized rows overflow.
+  // Headless Chromium otherwise hides the scrollbar that changes the wrapping width.
+  const visible = await engine.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] });
+  t.after(() => visible.close());
+  const page = await open(t, '/review/1/2', {
+    extraHTTPHeaders: { 'X-Test-Comparison': 'normal' },
+    viewport: { width: 1000, height: 8000 }
+  }, visible);
+  await checkGeometry(page);
+});
+
 test('MARC comparison cues both rows from either pane and keeps focus independent of hover', async t => {
   const page = await comparison(t);
   const active = page.locator('.marc-cued');
   const expectCue = async value => {
     assert.deepEqual(await active.evaluateAll(rows => rows.map(r => r.querySelector('.val').textContent)), [value, value]);
   };
+  await page.locator('button[data-tab=left-items]').focus();
+  await field(page, 'right', 'SHARED').hover();
+  await expectCue('SHARED');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Enter');
+  await expectCue('SHARED');
   for (const side of ['left', 'right']) {
     const shared = field(page, side, 'SHARED');
     await shared.locator('.t').hover();
