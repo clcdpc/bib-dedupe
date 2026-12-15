@@ -54,6 +54,11 @@ Run `node --test tests/Browser/marc.test.cjs` without a browser or server for th
 rules. The browser suite also sends `X-Test-Comparison` to the loopback fixture to exercise
 both orientations, long fields, links, repeated notes, placeholders and hidden panes.
 
+Compare the [original occurrence order](Browser/marc-before.png) with the
+[aligned result](Browser/marc-after.png) in the synthetic fixture. Both ISBNs and
+`SHARED` line up, `ORDER` has two changed notes on the left and one on the right,
+and each `TIE` faces a blank.
+
 - The leader comes first, then tags in order. Within a tag, identical rendered values
   (control fields and leader) or both indicators and the ordered sequence of code/value
   pairs match first. The first copy matches the first copy, and so on. Link markup,
