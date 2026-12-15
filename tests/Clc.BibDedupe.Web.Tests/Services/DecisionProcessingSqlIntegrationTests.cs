@@ -37,6 +37,30 @@ public class DecisionProcessingSqlIntegrationTests
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30);
 
     [TestMethod]
+    public async Task PendingCount_Excludes_Flags_And_Reservations_Until_Released()
+    {
+        await using var database = await SqlTestDatabase.CreateAsync();
+        await using var db = database.CreateConnection();
+        await CreateSchemaAsync(db, includeReviewPairs: true);
+        var store = new SqlDecisionStore(db);
+        var tracker = new SqlDecisionBatchTracker(db);
+        await new SqlDeletionReviewFlagStore(db).SaveAsync(Reviewer, 10, "Left");
+        Assert.AreEqual(0, await store.CountPendingAsync(Reviewer));
+        Assert.IsTrue(await store.TryAddAsync(OtherReviewer, CreateDecision(10, 20, BibDupePairAction.Skip)));
+        Assert.IsTrue(await store.TryAddAsync(Reviewer, CreateDecision(10, 20, BibDupePairAction.NotDuplicate)));
+        Assert.AreEqual(1, await store.CountPendingAsync(Reviewer));
+        Assert.IsTrue(await store.TryAddAsync(Reviewer, CreateDecision(30, 40, BibDupePairAction.Skip)));
+        Assert.AreEqual(2, await store.CountPendingAsync(Reviewer));
+
+        var batch = await tracker.StartAsync(Reviewer, DateTimeOffset.Now, await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer));
+        Assert.AreEqual(2, await store.CountAsync(Reviewer));
+        Assert.AreEqual(0, await store.CountPendingAsync(Reviewer));
+        Assert.AreEqual(1, await store.CountPendingAsync(OtherReviewer));
+        Assert.IsTrue(await tracker.CancelUnclaimedAsync(batch!.BatchId, "Dispatch failed"));
+        Assert.AreEqual(2, await store.CountPendingAsync(Reviewer));
+    }
+
+    [TestMethod]
     public async Task DeletionReview_concurrent_saves_and_versioned_removal_are_reviewer_scoped()
     {
         await using var database = await SqlTestDatabase.CreateAsync();
@@ -120,6 +144,7 @@ public class DecisionProcessingSqlIntegrationTests
         (await db.QueryAsync<string>("SELECT Operation FROM Polaris.CatalogEffects ORDER BY Id"))
             .Should().Equal("UnIndexBib", "Cat_ReassignBibRecordLinks", "IndexBib");
         Assert.AreEqual(0, await decisions.CountAsync(Reviewer));
+        Assert.AreEqual(0, await decisions.CountPendingAsync(Reviewer));
         var history = (await new SqlDecisionBatchHistoryService(db).GetHistoryAsync(Reviewer)).Single();
         Assert.AreEqual(BibDupePairAction.KeepLeft, history.Results.Single().Action);
         await db.ExecuteAsync("DELETE FROM BibDedupe.Pairs");

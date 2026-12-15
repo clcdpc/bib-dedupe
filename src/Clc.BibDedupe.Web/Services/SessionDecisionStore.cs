@@ -11,9 +11,9 @@ public class SessionDecisionStore(IHttpContextAccessor accessor) : IDecisionStor
     private const string SessionKey = "DecisionCart";
     private ISession Session => accessor.HttpContext!.Session;
 
-    private List<PairDecision> Load()
+    private List<PairDecision> Load(string userId)
     {
-        var json = Session.GetString(SessionKey);
+        var json = Session.GetString($"{SessionKey}:{userId}");
         var items = string.IsNullOrEmpty(json) ? [] : JsonSerializer.Deserialize<List<PairDecision>>(json) ?? [];
         foreach (var item in items)
         {
@@ -22,17 +22,17 @@ public class SessionDecisionStore(IHttpContextAccessor accessor) : IDecisionStor
         return items;
     }
 
-    private void Save(List<PairDecision> items) =>
-        Session.SetString(SessionKey, JsonSerializer.Serialize(items));
+    private void Save(string userId, List<PairDecision> items) =>
+        Session.SetString($"{SessionKey}:{userId}", JsonSerializer.Serialize(items));
 
-    public Task<bool> TryAddAsync(string userId, PairDecision decision) => SaveAsync(decision, expectedVersion: null);
+    public Task<bool> TryAddAsync(string userId, PairDecision decision) => SaveAsync(userId, decision, expectedVersion: null);
 
     public Task<bool> UpdateAsync(string userId, PairDecision decision, byte[] expectedVersion) =>
-        expectedVersion is { Length: 16 } ? SaveAsync(decision, expectedVersion: expectedVersion) : Task.FromResult(false);
+        expectedVersion is { Length: 16 } ? SaveAsync(userId, decision, expectedVersion: expectedVersion) : Task.FromResult(false);
 
-    private Task<bool> SaveAsync(PairDecision decision, byte[]? expectedVersion)
+    private Task<bool> SaveAsync(string userId, PairDecision decision, byte[]? expectedVersion)
     {
-        var items = Load();
+        var items = Load(userId);
         var existing = items.FirstOrDefault(d =>
             d.Pair.LeftBibId == decision.Pair.LeftBibId &&
             d.Pair.RightBibId == decision.Pair.RightBibId);
@@ -51,16 +51,16 @@ public class SessionDecisionStore(IHttpContextAccessor accessor) : IDecisionStor
 
         DecisionConflictValidator.EnsureNoMergeConflicts(items);
 
-        Save(items);
+        Save(userId, items);
         return Task.FromResult(true);
     }
 
     public Task<IEnumerable<PairDecision>> GetAllAsync(string userId) =>
-        Task.FromResult<IEnumerable<PairDecision>>(Load());
+        Task.FromResult<IEnumerable<PairDecision>>(Load(userId));
 
     public Task<bool> RemoveAsync(string userId, int leftBibId, int rightBibId, byte[] expectedVersion)
     {
-        var items = Load();
+        var items = Load(userId);
         var removed = items.RemoveAll(d => d.Pair.LeftBibId == leftBibId && d.Pair.RightBibId == rightBibId
             && d.QueueVersion!.SequenceEqual(expectedVersion));
         if (removed == 0)
@@ -68,15 +68,18 @@ public class SessionDecisionStore(IHttpContextAccessor accessor) : IDecisionStor
             return Task.FromResult(false);
         }
 
-        Save(items);
+        Save(userId, items);
         return Task.FromResult(true);
     }
 
-    public Task<int> CountAsync(string userId) => Task.FromResult(Load().Count);
+    // Session mode has no batch processing or reservations.
+    public Task<int> CountPendingAsync(string userId) => CountAsync(userId);
+
+    public Task<int> CountAsync(string userId) => Task.FromResult(Load(userId).Count);
 
     public Task<PairDecision?> GetAsync(string userId, int leftBibId, int rightBibId)
     {
-        var items = Load();
+        var items = Load(userId);
         var decision = items.FirstOrDefault(d => d.Pair.LeftBibId == leftBibId && d.Pair.RightBibId == rightBibId);
         return Task.FromResult(decision?.Clone());
     }

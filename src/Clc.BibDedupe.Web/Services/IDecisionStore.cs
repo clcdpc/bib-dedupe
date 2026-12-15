@@ -10,4 +10,5 @@ public interface IDecisionStore
     Task<bool> RemoveAsync(string userId, int leftBibId, int rightBibId, byte[] expectedVersion);
     Task<bool> UpdateAsync(string userId, PairDecision decision, byte[] expectedVersion);
     Task<int> CountAsync(string userId);
+    Task<int> CountPendingAsync(string userId);
 }

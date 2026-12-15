@@ -24,6 +24,14 @@ public class DecisionsControllerTests
     private readonly Mock<IDecisionBatchHistoryService> _history = new(MockBehavior.Strict);
 
     [TestMethod]
+    public async Task PendingCount_Returns_Only_The_Authenticated_Reviewers_Count()
+    {
+        _store.Setup(s => s.CountPendingAsync(UserEmail)).ReturnsAsync(2);
+        var response = (await CreateController().PendingCount()).Should().BeOfType<OkObjectResult>().Subject;
+        JsonSerializer.Serialize(response.Value).Should().Be("""{"count":2}""");
+    }
+
+    [TestMethod]
     public async Task Index_Lists_Decisions_When_No_Batch_Is_Active()
     {
         var decisions = new[]

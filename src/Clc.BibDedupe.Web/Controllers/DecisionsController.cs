@@ -18,6 +18,16 @@ public class DecisionsController(
 {
     private const string RefreshQueue = "Refresh the Decisions page and review the queue before trying again.";
 
+    [HttpGet]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public async Task<IActionResult> PendingCount()
+    {
+        var email = User.GetEmail();
+        if (string.IsNullOrWhiteSpace(email)) return Forbid();
+
+        return Ok(new { count = await store.CountPendingAsync(email) });
+    }
+
     public async Task<IActionResult> Index()
     {
         var email = User.GetEmail();
