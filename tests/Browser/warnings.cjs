@@ -174,6 +174,16 @@ test('filters, rows, controls, re-review, flag removal and queue removal preserv
   }
 });
 
+test('filters on bookmarked Pair List routes bypass only that navigation', async t => {
+  const { page: editor, context } = await setup(t);
+  await save(editor);
+  const page = await context.newPage();
+  await page.goto('/library/Pairs/Index#filters');
+  await native(page);
+  await navigate(page, () => page.locator('#tom').selectOption({ index: 1 }));
+  await native(page);
+});
+
 test('another tab follows save, remove and submit, and a different reviewer remains empty', async t => {
   const { page, context } = await setup(t);
   const other = await context.newPage();
@@ -248,6 +258,20 @@ test('Review again and a cancelled tab close preserve the original decision', as
   await native(page);
 });
 
+test('a queue emptied in another tab closes the pending dialog without signing out', async t => {
+  const { page, context, posts } = await setup(t);
+  await save(page);
+  const other = await context.newPage();
+  await other.goto('/library/Decisions');
+  await signOut(page).click();
+  await review(page).waitFor();
+  await other.locator('.remove-form button').click();
+  await dialog(page).waitFor({ state: 'hidden' });
+  assert.equal(posts.length, 0);
+  assert.ok(await signOut(page).evaluate(b => b === document.activeElement));
+  await native(page, false);
+});
+
 test('sign-out checks the actual queue even when another tab cannot broadcast', async t => {
   const { page, context, posts } = await setup(t);
   const other = await context.newPage();
@@ -303,6 +327,26 @@ test('late refresh cannot overwrite a newer count and sign-out rechecks stale ze
   await native(page);
 });
 
+test('a slow sign-out cannot send a second POST or reopen the confirmation', async t => {
+  const { page, posts } = await setup(t);
+  await save(page);
+  await signOut(page).click();
+  // Hold the real request past the previous five-second unlock.
+  await page.route('**/Account/SignOut', async route => {
+    await new Promise(resolve => setTimeout(resolve, 7000));
+    await route.continue();
+  }, { times: 1 });
+  await anyway(page).evaluate(button => {
+    button.click();
+    setTimeout(() => document.querySelector('.signout').click(), 5300);
+    setTimeout(() => {
+      if (button.getClientRects().length) button.click();
+    }, 6000);
+  });
+  await page.getByText('Log in').waitFor({ timeout: 12000 });
+  assert.equal(posts.length, 1);
+});
+
 test('cancelled and interrupted sign-out leave the next exit protected', async t => {
   const { page, posts } = await setup(t);
   await save(page);
@@ -312,15 +356,19 @@ test('cancelled and interrupted sign-out leave the next exit protected', async t
   await anyway(page).click();
   await native(page);
   assert.equal(posts.length, 0);
-  await page.route('**/Account/SignOut', route => route.fulfill({ status: 204 }));
+  await page.route('**/Account/SignOut', route => route.fulfill({ status: 204 }), { times: 2 });
+  for (const attempt of [1, 2]) {
+    await signOut(page).click();
+    const [response] = await Promise.all([page.waitForResponse('**/Account/SignOut'), anyway(page).click()]);
+    assert.equal(response.status(), 204);
+    await page.getByText('Could not confirm sign-out.', { exact: false }).waitFor();
+    assert.equal(posts.length, attempt);
+    await native(page);
+  }
   await signOut(page).click();
-  const [request] = await Promise.all([page.waitForRequest('**/Account/SignOut'), anyway(page).click()]);
-  // Firefox reports the interrupted 204 navigation as NS_BINDING_ABORTED.
-  const response = await request.response();
-  if (response) assert.equal(response.status(), 204);
-  else assert.equal(request.failure().errorText, 'NS_BINDING_ABORTED');
-  assert.equal(posts.length, 1);
-  await native(page);
+  await click(page, anyway(page));
+  await page.getByText('Log in').waitFor();
+  assert.equal(posts.length, 3);
 });
 
 test('failed mutation and submission retain the queued decision and the warning', async t => {

@@ -1,6 +1,8 @@
 // Shared by the standard layout and the standalone Review page.
 window.pendingDecisions = (() => {
   const form = document.getElementById('signout-form');
+  const signOutButton = form.querySelector('button');
+  const signOutError = document.getElementById('signout-error');
   const { appBase, countUrl } = form.dataset;
   const dialog = document.getElementById('signout-modal');
   const modal = new bootstrap.Modal(dialog);
@@ -10,7 +12,6 @@ window.pendingDecisions = (() => {
   let latest;
   let intent;
   let checking = false;
-  let submitting = false;
   let confirmed = false;
 
   function beforeUnload(event) {
@@ -56,7 +57,10 @@ window.pendingDecisions = (() => {
       // A sign-out check must also follow any newer refresh started while it was waiting.
       if (request !== latest) return latest;
       if (value !== null) setCount(value);
-      if (dialog.classList.contains('show')) describe(value !== null);
+      if (dialog.classList.contains('show')) {
+        if (value === 0) modal.hide();
+        else describe(value !== null);
+      }
       return value;
     });
     latest = request;
@@ -86,7 +90,8 @@ window.pendingDecisions = (() => {
   window.addEventListener('pageshow', event => {
     if (event.persisted) {
       intent = null;
-      submitting = checking = false;
+      checking = false;
+      signOutButton.disabled = false;
       refresh();
     }
   });
@@ -99,7 +104,7 @@ window.pendingDecisions = (() => {
     const target = new URL(url, location.href);
     if (target.origin !== location.origin || !target.pathname.startsWith(appBase) || target.hash) return;
     const path = target.pathname.slice(appBase.length);
-    if (!/^(Pairs|Decisions(?:\/Batches|\/RemoveFlag)?|review(?:\/\d+\/\d+)?|Account\/SignOut)\/?$/i.test(path)) return;
+    if (path && !/^(Pairs|Decisions(?:\/Batches|\/RemoveFlag)?|review(?:\/\d+\/\d+)?)\/?$/i.test(path)) return;
     intent = event;
     setTimeout(() => { if (intent === event) intent = null; }, 250);
   }
@@ -119,34 +124,50 @@ window.pendingDecisions = (() => {
 
   window.addEventListener('submit', event => {
     const target = event.target;
-    if (event.defaultPrevented || (!target.matches('form[data-app-nav]') && target !== form)) return;
+    if (event.defaultPrevented || !target.matches('form[data-app-nav]')) return;
     const destination = event.submitter?.formTarget || target.target;
     if (destination && destination !== '_self') return;
     allowOnce(event.submitter?.hasAttribute('formaction') ? event.submitter.formAction : target.action, event);
   });
 
+  async function postSignOut(event) {
+    if (event.defaultPrevented || event.target !== form) return;
+    event.preventDefault();
+    signOutButton.disabled = true;
+    signOutError.hidden = true;
+    try {
+      // Keep the guard until the POST actually completes. The existing action
+      // redirects to Home after clearing the cookie. Load that page only once.
+      const response = await fetch(form.action, {
+        method: 'POST', body: new URLSearchParams(new FormData(form)), redirect: 'manual'
+      });
+      if (response.type !== 'opaqueredirect') throw new Error('Sign-out did not redirect');
+      navigate(appBase);
+    } catch {
+      signOutButton.disabled = false;
+      signOutError.hidden = false;
+      signOutButton.focus();
+    }
+  }
+
   function signOut() {
-    if (submitting || !form.reportValidity()) return;
-    submitting = confirmed = true;
+    if (signOutButton.disabled) return;
     modal.hide();
+    confirmed = true;
+    // Let validation and other submit handlers cancel before sending the form.
+    window.addEventListener('submit', postSignOut);
     try {
       form.requestSubmit();
     } finally {
+      window.removeEventListener('submit', postSignOut);
       confirmed = false;
-      // A no-content response can leave this page active.
-      setTimeout(() => { submitting = false; }, 5000);
     }
   }
 
   form.addEventListener('submit', async event => {
-    if (confirmed) {
-      confirmed = false;
-      queueMicrotask(() => { if (event.defaultPrevented) submitting = false; });
-      return;
-    }
-    if (event.defaultPrevented) return;
+    if (confirmed || event.defaultPrevented) return;
     event.preventDefault();
-    if (submitting || checking || dialog.classList.contains('show')) return;
+    if (signOutButton.disabled || checking || dialog.classList.contains('show')) return;
     checking = true;
     const current = await refresh();
     checking = false;
@@ -158,7 +179,7 @@ window.pendingDecisions = (() => {
     }
   });
   dialog.addEventListener('shown.bs.modal', () => review.focus());
-  dialog.addEventListener('hidden.bs.modal', () => form.querySelector('button').focus());
+  dialog.addEventListener('hidden.bs.modal', () => signOutButton.focus());
   document.getElementById('signout-anyway').addEventListener('click', signOut);
 
   return { changed, navigate, allowOnce };

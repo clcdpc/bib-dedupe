@@ -66,6 +66,10 @@ reads its own uncached count, also on focus, return to visibility, history resto
 and before sign-out. A visible tab checks once a minute for background recovery or
 missed notifications. Changes can take until the next successful check to appear.
 A failed check preserves the last known state and offers both sign-out choices.
+If a different tab empties the queue while the confirmation is open, the dialog
+closes without signing out. After approval the client posts the original form
+and antiforgery token once, waits for the redirect, then opens Home. An interrupted
+request leaves the warning in place and allows the reviewer to retry.
 
 Only a positive count installs the [native beforeunload warning](https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event).
 The browser controls the wording, may require prior interaction, and may skip the

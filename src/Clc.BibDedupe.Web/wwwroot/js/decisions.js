@@ -207,6 +207,8 @@ document.addEventListener('DOMContentLoaded', () => {
           body,
         });
 
+        // Reconcile the warning before presenting the updated queue.
+        await window.pendingDecisions.changed();
         if (!response.ok) {
           const data = await response.json().catch(() => ({}));
           const message = data.error || 'Unable to remove this decision while processing is in progress.';
@@ -223,10 +225,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
         updateSummaryDisplay(calculateSummary(getRows()));
       } catch (err) {
+        window.pendingDecisions.changed();
         console.error(err);
         setError(errorAlert, 'Unable to remove this decision.');
       } finally {
-        await window.pendingDecisions.changed();
         pending = false;
         updateControls();
       }
