@@ -1247,3 +1247,157 @@ test('MARC comparison preserves nested anchors, selection and focus in a changed
   await popup.waitForURL('**/resource/42');
   await popup.close();
 });
+
+function flagHeaders(left, right) {
+  return {
+    'X-Test-Comparison': 'normal', 'X-Test-Reviewer': crypto.randomUUID() + '@example.test',
+    'X-Test-Holdings-1': left, 'X-Test-Holdings-2': right
+  };
+}
+
+const flagButton = (page, id) => page.getByRole('button', { name: 'Flag for deletion review for Bib ' + id });
+const flagStatus = (page, id) => page.locator('.frame').nth(id - 1).getByText('Flagged for deletion review', { exact: true });
+
+async function checkFlagLayout(page) {
+  for (const width of [1440, 1024, 989, 768, 390, 320]) {
+    await page.setViewportSize({ width, height: width === 320 ? 230 : 650 });
+    await checkGeometry(page);
+    await checkTabLabels(page);
+    assert.ok(await page.locator('.tab-buttons').evaluateAll(bars =>
+      bars.every(b => b.scrollWidth <= b.clientWidth && b.scrollHeight <= b.clientHeight)));
+  }
+}
+
+for (const [left, right] of [['empty', 'items'], ['failed', 'empty'], ['empty', 'empty'], ['items', 'failed']]) {
+  test('deletion review headers and MARC alignment: ' + left + '/' + right, async t => {
+    const page = await open(t, '/review/1/2', {
+      extraHTTPHeaders: flagHeaders(left, right), colorScheme: right === 'empty' ? 'dark' : 'light'
+    });
+    for (const [id, outcome] of [[1, left], [2, right]]) {
+      assert.equal(await flagButton(page, id).count(), Number(outcome === 'empty'));
+    }
+    await checkFlagLayout(page);
+    for (const id of [1, 2]) {
+      if (![left, right].includes('empty') || [left, right][id - 1] !== 'empty') continue;
+      await page.setViewportSize({ width: 989, height: 550 });
+      await page.locator('#leftDiv').evaluate(p => { p.scrollTop = 243; });
+      await page.waitForFunction(() => rightDiv.scrollTop === 243);
+      const button = flagButton(page, id);
+      await page.locator('button[data-tab$="-items"]').nth(id - 1).focus();
+      await page.keyboard.press('Tab');
+      assert.ok(await button.evaluate(b => document.activeElement === b && getComputedStyle(b).outlineStyle !== 'none'));
+      await page.keyboard.press('Enter');
+      await flagStatus(page, id).waitFor();
+      assert.deepEqual(await checkGeometry(page), [243, 243]);
+      assert.equal(new URL(page.url()).pathname, '/review/1/2');
+      if (id === 1 && right === 'empty') assert.equal(await flagButton(page, 2).count(), 1);
+      await checkFlagLayout(page);
+      await page.reload();
+      await flagStatus(page, id).waitFor();
+    }
+  });
+}
+
+test('deletion review stays independent through re-review, removal and submission', async t => {
+  const path = '/library/review/1/2';
+  const headers = { ...flagHeaders('empty', 'empty'), 'X-Test-Leap': 'bib/{0}' };
+  const page = await open(t, path, { extraHTTPHeaders: headers });
+  await page.locator('[data-tab="right-items"].tab-button').click();
+  let requests = 0;
+  page.on('request', r => { if (r.url().endsWith('/review/flag')) requests++; });
+  await flagButton(page, 1).evaluate(b => { b.click(); b.click(); });
+  await flagStatus(page, 1).waitFor();
+  assert.equal(requests, 1);
+  assert.ok(await page.locator('#rightItems').isVisible());
+  await page.locator('[data-tab="right-marc"].tab-button').click();
+  await checkGeometry(page);
+  await page.goto('/library/Decisions');
+  const section = page.locator('#deletion-review-flags');
+  assert.ok(await page.locator('#submit-decisions').isDisabled());
+  assert.equal(await section.locator('li').count(), 1);
+  await checkNavigation(page, section.getByRole('link', { name: '1', exact: true }), origin + '/library/bib/1');
+  await page.goto(path);
+  await Promise.all([page.waitForURL(url => url.pathname !== path),
+    page.locator('.controls button[data-action="NotDuplicate"]').click()]);
+  await page.goto(path);
+  await flagStatus(page, 1).waitFor();
+  assert.equal(await page.locator('.page').getAttribute('data-re-review'), 'true');
+  await flagButton(page, 2).click();
+  await flagStatus(page, 2).waitFor();
+  await page.goto('/library/Decisions');
+  assert.equal(await section.locator('li').count(), 2);
+  assert.equal(await page.locator('.menu .badge').textContent(), '1');
+  await section.getByRole('button', { name: /Remove .*Bib 1$/ }).click();
+  await page.getByText('Removed the deletion-review flag for Bib 1.').waitFor();
+  assert.equal(await page.locator('#decision-table tbody tr').count(), 1);
+  await page.goto(path);
+  await flagButton(page, 1).waitFor();
+  await flagStatus(page, 2).waitFor();
+  await page.goto('/library/Decisions');
+  await page.locator('#submit-decisions').click();
+  assert.equal(await page.locator('#modal-total').textContent(), '1');
+  await Promise.all([page.waitForEvent('load'), page.locator('#confirm-submit').click()]);
+  assert.equal(await page.locator('#decision-table').count(), 0);
+  assert.ok(await page.locator('#submit-decisions').isDisabled());
+  await page.setExtraHTTPHeaders({ ...headers, 'X-Test-No-Leap': '1', 'X-Test-Holdings-2': 'failed' });
+  await page.reload();
+  assert.equal(await section.locator('a').count(), 0);
+  assert.match(await section.innerText(), /Bib 2/);
+  await section.getByRole('button', { name: /Remove .*Bib 2$/ }).click();
+  await page.getByText('Removed the deletion-review flag for Bib 2.').waitFor();
+  assert.equal(await section.count(), 0);
+  await page.goto(path);
+  assert.equal(await flagButton(page, 2).count(), 0);
+});
+
+test('deletion review POST requires authorization, antiforgery and the rendered target', async t => {
+  const headers = flagHeaders('empty', 'empty');
+  const page = await open(t, '/review/1/2', { extraHTTPHeaders: headers });
+  const token = await flagButton(page, 1).getAttribute('data-flag-token');
+  const csrf = await page.locator('#token-form input').inputValue();
+  const form = { leftBibId: 1, rightBibId: 2, bibId: 1, token };
+  const post = async (fields, extra = {}) => (await page.request.post('/review/flag', {
+    headers: { RequestVerificationToken: csrf, ...extra }, form: { ...form, ...fields }
+  })).status();
+  assert.equal(await post({}, { 'X-Test-Reviewer': 'anonymous' }), 401);
+  assert.equal(await post({}, { 'X-Test-Reviewer': 'denied' }), 403);
+  assert.equal(await post({}, { RequestVerificationToken: 'bad' }), 400);
+  assert.equal((await page.request.post('/review/flag', { form })).status(), 400);
+  assert.equal(await post({ bibId: 2 }), 400);
+  assert.equal(await post({ bibId: 999 }), 400);
+  assert.equal(await post({ rightBibId: 4 }), 400);
+  assert.equal(await post({ itemCount: 0 }, { 'X-Test-Holdings-1': 'items' }), 409);
+  assert.equal(await post({}, { 'X-Test-Holdings-1': 'failed' }), 503);
+  await page.goto('/Decisions');
+  assert.equal(await page.locator('#deletion-review-flags').count(), 0);
+  assert.deepEqual(await Promise.all([post({}), post({})]), [200, 200]);
+  await page.reload();
+  assert.equal(await page.locator('#deletion-review-flags li').count(), 1);
+  await page.setExtraHTTPHeaders({ ...headers, 'X-Test-Reviewer': 'different@example.test' });
+  await page.reload();
+  assert.equal(await page.locator('#deletion-review-flags').count(), 0);
+});
+
+test('deletion review reports changed holdings in one pane and preserves geometry', async t => {
+  const headers = flagHeaders('empty', 'empty');
+  const page = await browser.newPage({ baseURL: origin, extraHTTPHeaders: headers });
+  t.after(() => page.close());
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  page.on('console', m => {
+    if (m.type() === 'error' && !(m.location().url.endsWith('/review/flag') && /409|503/.test(m.text())))
+      errors.push(m.text());
+  });
+  await page.goto('/review/1/2');
+  for (const [value, text] of [['items', 'now has items'], ['failed', 'could not be verified']]) {
+    await page.setExtraHTTPHeaders({ ...headers, 'X-Test-Holdings-1': value });
+    await flagButton(page, 1).click({ timeout: 5000 });
+    await page.getByText(text).waitFor({ timeout: 5000 });
+    assert.equal(await flagStatus(page, 1).count(), 0);
+    await checkFlagLayout(page);
+  }
+  await flagButton(page, 2).click();
+  await flagStatus(page, 2).waitFor({ timeout: 5000 });
+  await checkGeometry(page);
+  assert.deepEqual(errors, []);
+});

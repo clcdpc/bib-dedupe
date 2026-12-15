@@ -396,6 +396,38 @@
     const isReReview = reviewMode === 'true';
     const reReviewAction = page ? page.dataset.reReviewAction || '' : '';
 
+    document.querySelectorAll('[data-flag-token]').forEach(button => {
+        const status = button.parentElement.querySelector('[role="status"]');
+        button.addEventListener('click', async () => {
+            if (button.disabled) return;
+            button.disabled = true;
+            status.textContent = '';
+            const failure = 'Unable to confirm the flag. Refresh Review and try again.';
+            try {
+                const response = await fetch(page.dataset.flagUrl, {
+                    method: 'POST',
+                    headers: { RequestVerificationToken: token, 'X-Requested-With': 'XMLHttpRequest' },
+                    body: new URLSearchParams({
+                        leftBibId: leftBibIdValue,
+                        rightBibId: rightBibIdValue,
+                        bibId: button.dataset.bibId,
+                        token: button.dataset.flagToken
+                    })
+                });
+                const result = await response.json();
+                if (response.ok && result.flagged === true) {
+                    button.remove();
+                    status.textContent = 'Flagged for deletion review';
+                    return;
+                }
+                status.textContent = result.error || failure;
+            } catch {
+                status.textContent = failure;
+            }
+            button.disabled = false;
+        });
+    });
+
     const actionButtons = Array.from(document.querySelectorAll('.controls button'));
 
     function getButtonLabel(btn) {

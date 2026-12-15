@@ -42,10 +42,44 @@ html, body {
 
         .frame .tab-buttons {
             display: flex;
+            flex-direction: column;
             margin: 0;
             padding: 0;
             border-bottom: 1px solid var(--frame-border);
         }
+
+            .record-tabs {
+                display: flex;
+                flex: 1;
+            }
+
+            .review-flag {
+                text-align: center;
+                overflow-wrap: anywhere;
+                background: var(--bg);
+                color: var(--val);
+                padding: 0.25rem;
+                font-size: 0.9rem;
+            }
+
+            .review-flag button {
+                color: inherit;
+                background: var(--grid);
+                border: 1px solid currentColor;
+                border-radius: 0.25rem;
+                padding: 0.2rem 0.4rem;
+                max-width: 100%;
+            }
+
+            .review-flag button:focus-visible {
+                outline: 2px solid currentColor;
+                outline-offset: 1px;
+            }
+
+            .review-flag [role="status"] {
+                display: block;
+                font-weight: 600;
+            }
 
             .frame .tab-buttons .tab-button {
                 flex: 1 1 auto;

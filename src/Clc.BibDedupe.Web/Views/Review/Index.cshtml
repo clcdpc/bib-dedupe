@@ -75,6 +75,7 @@
 <div class="action-toast-container" aria-live="polite" aria-atomic="true"></div>
 <div class="page"
      data-resolve-url="@Url.Action("Resolve")"
+     data-flag-url="@Url.Action("Flag")"
      data-review-url="@Url.Action("Index")"
      data-left-bib-id="@Model.LeftBibId"
      data-right-bib-id="@Model.RightBibId"
@@ -98,8 +99,11 @@
     <div class="frames">
         <div class="frame">
             <div class="tab-buttons">
-                <button class="tab-button active" type="button" data-tab="left-marc">MARC</button>
-                <button class="tab-button" type="button" data-tab="left-items">Items (@Model.LeftItems.Count)</button>
+                <div class="record-tabs">
+                    <button class="tab-button active" type="button" data-tab="left-marc">MARC</button>
+                    <button class="tab-button" type="button" data-tab="left-items">Items (@Model.LeftItems.Count)</button>
+                </div>
+                @await Html.PartialAsync("_DeletionReviewFlag", Model.LeftFlag)
             </div>
             <div class="tab-pane active" id="leftDiv" data-tab="left-marc">
                 @Html.Raw(Model.LeftBibXml)
@@ -110,8 +114,11 @@
         </div>
         <div class="frame">
             <div class="tab-buttons">
-                <button class="tab-button active" type="button" data-tab="right-marc">MARC</button>
-                <button class="tab-button" type="button" data-tab="right-items">Items (@Model.RightItems.Count)</button>
+                <div class="record-tabs">
+                    <button class="tab-button active" type="button" data-tab="right-marc">MARC</button>
+                    <button class="tab-button" type="button" data-tab="right-items">Items (@Model.RightItems.Count)</button>
+                </div>
+                @await Html.PartialAsync("_DeletionReviewFlag", Model.RightFlag)
             </div>
             <div class="tab-pane active" id="rightDiv" data-tab="right-marc">
                 @Html.Raw(Model.RightBibXml)
