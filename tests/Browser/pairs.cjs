@@ -141,15 +141,25 @@ async function gestureFixture(t, options) {
     if (/^\/review\//i.test(path)) reviews.push(path);
   });
 
-  async function assertUnchanged() {
+  async function assertCurrentPair(expected) {
     // Read fresh session state without reloading and resetting the gesture handlers.
     const response = await page.request.get('/Pairs');
+    const currentPair = await page.evaluate(html => new DOMParser().parseFromString(html, 'text/html')
+      .querySelector('[data-current-pair]').getAttribute('href'), await response.text());
+    assert.equal(currentPair, expected);
+  }
+
+  async function assertUnchanged() {
+    await assertCurrentPair('/review/3/4');
     assert.deepEqual(reviews, []);
     assert.equal(new URL(page.url()).pathname, '/Pairs');
     assert.equal(page.context().pages().length, 1);
-    const currentPair = await page.evaluate(html => new DOMParser().parseFromString(html, 'text/html')
-      .querySelector('[data-current-pair]').getAttribute('href'), await response.text());
-    assert.equal(currentPair, '/review/3/4');
+  }
+
+  async function assertOpenedOnce() {
+    await page.waitForURL('**/review/1/2');
+    assert.deepEqual(reviews, ['/review/1/2']);
+    await assertCurrentPair('/review/1/2');
   }
 
   async function clickWithSmallMovement() {
@@ -160,11 +170,62 @@ async function gestureFixture(t, options) {
     await page.mouse.down();
     await page.mouse.move(x + 2, y + 1);
     await page.mouse.up();
-    await page.waitForURL('**/review/1/2');
-    assert.deepEqual(reviews, ['/review/1/2']);
+    await assertOpenedOnce();
   }
-  return { page, row, assertUnchanged, clickWithSmallMovement };
+  return { page, row, assertUnchanged, assertOpenedOnce, clickWithSmallMovement };
 }
+
+for (const target of ['badge', 'nonselectable author', 'ordinary author', 'badge in another row']) {
+  test('title selection allows a subsequent click on ' + target, async t => {
+    const { page, row, assertUnchanged, assertOpenedOnce } = await gestureFixture(t);
+    const source = target === 'badge in another row' ? page.locator('.pairs-row').nth(1) : row;
+    const title = source.locator('.work-title').first();
+    const { x, y, height } = await title.boundingBox();
+    await page.mouse.move(x + 2, y + height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x + 38, y + height / 2, { steps: 8 });
+    await page.mouse.up();
+    assert.ok(await title.evaluate(el => getSelection().containsNode(el, true) && !getSelection().isCollapsed));
+    await assertUnchanged();
+
+    const cell = row.locator(target.startsWith('badge') ? '.match-point-badge' : '.work-author').first();
+    if (target === 'nonselectable author') {
+      await cell.evaluate(el => { el.style.userSelect = 'none'; });
+    }
+    await cell.evaluate(el => el.addEventListener('click', () => {
+      sessionStorage.collapsed = getSelection().isCollapsed;
+    }, { once: true }));
+    await cell.click();
+    await assertOpenedOnce();
+    assert.equal(await page.evaluate(() => sessionStorage.collapsed), String(target === 'ordinary author'));
+  });
+}
+
+test('creating, replacing or extending a selection within the drag threshold leaves Current Pair unchanged', async t => {
+  const { page, row, assertUnchanged } = await gestureFixture(t);
+  const titles = row.locator('.work-title');
+  await titles.evaluateAll(([left, right]) => {
+    left.textContent = 'Title one';
+    right.textContent = 'Title two';
+  });
+
+  // Control the exact boundaries between a real press and release so that
+  // drag cancellation cannot mask a missing selection check.
+  async function select(title, end, expected) {
+    const { x, y, height } = await title.boundingBox();
+    await page.mouse.move(x + 2, y + height / 2);
+    await page.mouse.down();
+    await title.evaluate((el, end) => getSelection().setBaseAndExtent(el.firstChild, 0, el.firstChild, end), end);
+    await page.mouse.up();
+    await assertUnchanged();
+    assert.equal(await title.evaluate(el => getSelection().anchorNode === el.firstChild && getSelection().toString()), expected);
+  }
+
+  await select(titles.first(), 5, 'Title');
+  await select(titles.last(), 5, 'Title'); // Same offsets and text, different nodes.
+  await select(titles.last(), 9, 'Title two');
+  await select(titles.first(), 9, 'Title one');
+});
 
 for (const [index, target] of ['left Bib', 'right Bib', 'nested Bib text', 'nested button text'].entries()) {
   test('releasing just outside ' + target + ' leaves Current Pair unchanged', async t => {
