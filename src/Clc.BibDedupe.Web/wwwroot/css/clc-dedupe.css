@@ -128,6 +128,10 @@ html, body {
         }
 
 :root {
+    --cue: #1d4ed8;
+    --cue-bg: #eff6ff;
+    --difference: #92400e;
+    --difference-bg: #fef3c7;
     --tag: #7c3aed; /* tag */
     --ind: #d97706; /* indicators */
     --code: #0d9488; /* $a,$b,... */
@@ -142,6 +146,10 @@ html, body {
 
 @media (prefers-color-scheme: dark) {
     :root {
+        --cue: #93c5fd;
+        --cue-bg: #172c42;
+        --difference: #fcd34d;
+        --difference-bg: #493614;
         --tag: #d8b4fe;
         --ind: #fbbf24;
         --code: #5eead4;
@@ -307,6 +315,21 @@ html, body {
         color: var(--placeholder-text);
     }
 
-    .marc-table tr.placeholder-row .wrap {
-        min-height: 1.2em;
+    .marc-table tr.marc-cued {
+        background: var(--cue-bg);
+        outline: 2px solid var(--cue);
+        outline-offset: -2px;
+    }
+
+    .marc-table tr:focus-visible {
+        outline-style: double;
+        outline-width: 3px;
+        outline-offset: -3px;
+    }
+
+    .marc-table .marc-difference {
+        background: var(--difference-bg);
+        outline: 1px dashed var(--difference);
+        outline-offset: -1px;
+        box-decoration-break: clone;
     }

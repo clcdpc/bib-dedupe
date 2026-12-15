@@ -68,6 +68,7 @@ test('only known nonrepeatable singletons correspond without a shared key', () =
   check([{ tag: '001', value: '1' }, { tag: '001', value: '2' }],
     [{ tag: '001', value: '2' }, { tag: '001', value: '3' }], [[0, null], [1, 0], [null, 1]]);
   check([data('856', ['u', 'one'])], [data('856', ['u', 'two'])], separate);
+  check([data('043', ['a', 'n-us---'])], [data('043', ['a', 'e-fr---'])], separate);
 });
 
 test('near matches require literal identifiers, source and indicators', () => {

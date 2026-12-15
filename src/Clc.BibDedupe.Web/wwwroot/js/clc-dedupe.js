@@ -134,6 +134,8 @@
     const INITIAL_DISABLE_MS = 1500;
 
     const page = document.querySelector('.page');
+    if (page?.dataset.reviewInitialized) return;
+    if (page) page.dataset.reviewInitialized = 'true';
     const toastContainer = document.querySelector('.action-toast-container');
     if (page) {
         page.classList.add('initializing');
@@ -567,28 +569,32 @@
     const leftDiv = document.getElementById('leftDiv');
     const rightDiv = document.getElementById('rightDiv');
 
-    function collectMap(tbody) {
-        const map = {};
-        tbody.querySelectorAll('tr').forEach(row => {
-            const tagEl = row.querySelector('.t');
-            const tag = tagEl && tagEl.dataset.marcTag;
-            if (!tag) return; // skip rows without a tag
-            (map[tag] ||= []).push(row);
-        });
-        return map;
+    const alignedRows = [];
+    const pairs = new WeakMap();
+    let hovered;
+    let focused;
+
+    function readField(row) {
+        const tag = row.querySelector('.t').dataset.marcTag;
+        const value = row.querySelector('.wrap > .val');
+        if (value) return { row, tag, value: value.textContent };
+
+        const indicators = Array.from(row.querySelectorAll('.i'), el => el.dataset.indVal);
+        const parts = [...row.querySelectorAll('.sf')];
+        const subfields = parts.map(el => [el.dataset.marcCode, el.querySelector('.val').textContent]);
+        return { row, tag, indicators, subfields, parts };
     }
 
     function createPlaceholder(tag) {
-        const tr = document.createElement('tr');
-        tr.classList.add('placeholder-row');
-        tr.dataset.placeholder = 'true';
-        tr.setAttribute('aria-hidden', 'true');
-        tr.innerHTML =
-            `<td class="tag"><span class="t" data-marc-tag="${tag}">${tag}</span></td>` +
-            `<td class="ind"><span class="i" data-marc-tag="${tag}" data-ind-pos="1" data-ind-val=" ">&nbsp;</span></td>` +
-            `<td class="ind"><span class="i" data-marc-tag="${tag}" data-ind-pos="2" data-ind-val=" ">&nbsp;</span></td>` +
-            `<td class="data"><div class="wrap"></div></td>`;
-        return tr;
+        const row = document.createElement('tr');
+        row.className = 'placeholder-row';
+        row.setAttribute('aria-hidden', 'true');
+        const marker = document.createElement('span');
+        marker.className = 't';
+        marker.dataset.marcTag = tag;
+        row.insertCell().append(marker);
+        row.insertCell().colSpan = 3;
+        return row;
     }
 
     function alignTables() {
@@ -596,55 +602,65 @@
         const rightBody = rightDiv.querySelector('tbody');
         if (!leftBody || !rightBody) return;
 
-        const leftMap = collectMap(leftBody);
-        const rightMap = collectMap(rightBody);
+        const fields = body => Array.from(body.rows, readField);
+        for (const [left, right] of MarcComparison.align(fields(leftBody), fields(rightBody))) {
+            const rows = [left?.row ?? createPlaceholder(right.tag), right?.row ?? createPlaceholder(left.tag)];
+            alignedRows.push(rows);
+            if (!left || !right) continue;
 
-        const tags = Array.from(new Set([...Object.keys(leftMap), ...Object.keys(rightMap)]))
-            .sort((a, b) => {
-                if (a === 'LDR') return b === 'LDR' ? 0 : -1;
-                if (b === 'LDR') return 1;
-                return parseInt(a, 10) - parseInt(b, 10);
-            });
-
-        leftBody.innerHTML = '';
-        rightBody.innerHTML = '';
-
-        tags.forEach(tag => {
-            const lrows = leftMap[tag] || [];
-            const rrows = rightMap[tag] || [];
-            const max = Math.max(lrows.length, rrows.length);
-            for (let i = 0; i < max; i++) {
-                leftBody.appendChild(lrows[i] || createPlaceholder(tag));
-                rightBody.appendChild(rrows[i] || createPlaceholder(tag));
+            for (const row of rows) {
+                pairs.set(row, rows);
+                if (!row.querySelector('a[href]')) row.tabIndex = 0;
             }
-        });
-        if (typeof initTooltips === 'function') {
-            initTooltips(leftDiv);
-            initTooltips(rightDiv);
+            if (left.subfields && right.subfields) {
+                const [a, b] = MarcComparison.differences(left.subfields, right.subfields);
+                a.forEach(i => left.parts[i].classList.add('marc-difference'));
+                b.forEach(i => right.parts[i].classList.add('marc-difference'));
+            }
         }
+        leftBody.replaceChildren(...alignedRows.map(rows => rows[0]));
+        rightBody.replaceChildren(...alignedRows.map(rows => rows[1]));
         syncRowHeights();
     }
 
-    function syncRowHeights() {
-        const leftRows = leftDiv.querySelectorAll('tbody tr');
-        const rightRows = rightDiv.querySelectorAll('tbody tr');
-        const len = Math.max(leftRows.length, rightRows.length);
-        for (let i = 0; i < len; i++) {
-            const l = leftRows[i];
-            const r = rightRows[i];
-            if (!l || !r) continue;
-            l.style.height = r.style.height = 'auto';
-            const h = Math.max(l.offsetHeight, r.offsetHeight);
-            l.style.height = r.style.height = `${h}px`;
+    function updateCue(type, target) {
+        const pair = pairs.get(target?.closest?.('tr'));
+        const previous = type === 'hover' ? hovered : focused;
+        if (pair === previous) return;
+        if (type === 'hover') hovered = pair;
+        else focused = pair;
+        if (previous && previous !== hovered && previous !== focused) {
+            previous.forEach(row => row.classList.remove('marc-cued'));
         }
+        pair?.forEach(row => row.classList.add('marc-cued'));
+    }
+
+    function bindCues(pane) {
+        pane.addEventListener('pointerover', e => updateCue('hover', e.target));
+        pane.addEventListener('pointerout', e => updateCue('hover', e.relatedTarget));
+        pane.addEventListener('focusin', e => updateCue('focus', e.target));
+        pane.addEventListener('focusout', e => updateCue('focus', e.relatedTarget));
+    }
+
+    function syncRowHeights(source = leftDiv) {
+        if (!leftDiv.clientWidth || !rightDiv.clientWidth) return;
+        const top = source.scrollTop;
+        // Batch writes and reads. offsetHeight can round down below a cell's
+        // natural minimum, accumulating a fraction of a pixel per visual row.
+        for (const [a, b] of alignedRows) a.style.height = b.style.height = '';
+        const heights = alignedRows.map(([a, b]) =>
+            Math.ceil(Math.max(a.getBoundingClientRect().height, b.getBoundingClientRect().height)));
+        alignedRows.forEach(([a, b], i) => {
+            a.style.height = b.style.height = heights[i] + 'px';
+        });
+        leftDiv.scrollTop = rightDiv.scrollTop = top;
     }
 
     function bindScrollSync(a, b) {
         a.addEventListener('scroll', () => {
-            if (a.__syncing) { a.__syncing = false; return; }
-            b.__syncing = true;
-            b.scrollTop = a.scrollTop;
-            b.scrollLeft = a.scrollLeft;
+            if (!a.clientWidth || !b.clientWidth) return;
+            if (b.scrollTop !== a.scrollTop) b.scrollTop = a.scrollTop;
+            if (b.scrollLeft !== a.scrollLeft) b.scrollLeft = a.scrollLeft;
         });
     }
 
@@ -657,8 +673,10 @@
                     const target = btn.dataset.tab;
                     buttons.forEach(b => b.classList.toggle('active', b === btn));
                     panes.forEach(p => p.classList.toggle('active', p.dataset.tab === target));
+                    updateCue('hover', null);
+                    updateCue('focus', document.activeElement);
                     if (target.endsWith('marc')) {
-                        syncRowHeights();
+                        syncRowHeights(target === 'left-marc' ? rightDiv : leftDiv);
                     }
                 });
             });
@@ -668,7 +686,9 @@
     alignTables();
     bindScrollSync(leftDiv, rightDiv);
     bindScrollSync(rightDiv, leftDiv);
-    window.addEventListener('resize', syncRowHeights);
+    bindCues(leftDiv);
+    bindCues(rightDiv);
+    window.addEventListener('resize', () => syncRowHeights());
     initTabs();
     if (page) {
         requestAnimationFrame(() => page.classList.remove('initializing'));

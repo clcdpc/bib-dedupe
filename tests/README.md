@@ -48,6 +48,35 @@ To run the same checks in Firefox, install it with the Playwright CLI and set
 `$env:BROWSER = 'firefox'` before running the Node command. The touch test uses Chromium's
 DevTools Protocol and is skipped in Firefox. Stop the host with Ctrl+C after testing.
 
+### MARC comparison rules and coverage
+
+Run `node --test tests/Browser/marc.test.cjs` without a browser or server for the matching
+rules. The browser suite also sends `X-Test-Comparison` to the loopback fixture to exercise
+both orientations, long fields, links, repeated notes, placeholders and hidden panes.
+
+- The leader comes first, then tags in order. Within a tag, identical rendered values
+  (control fields and leader) or both indicators and the ordered sequence of code/value
+  pairs match first. The first copy matches the first copy, and so on. Link markup,
+  attributes and styles are ignored. The comparison adds no text normalization.
+- Only two repeatable tags support near matches. [020](https://www.loc.gov/marc/bibliographic/bd020.html)
+  requires the same ISBN (`$a`). [037](https://www.loc.gov/marc/bibliographic/bd037.html)
+  requires the same stock number (`$a`) and source (`$b`). Each key part must occur once
+  and contain nonblank text. Indicators must agree. Each remaining key must occur just
+  once per side. Different ISBNs, suppliers and ambiguous candidates face blanks.
+- When both records have exactly one occurrence, the leader, 001, 003, 005, 008, 010,
+  040, 100, 110, 111, 130, 240, 245 and 263 also align by their nonrepeatable role.
+  All other tags require exact matches, including repeatable 006, 007, 043 and 856.
+- Left fields keep their order within each tag. As each pair is displayed, any still
+  pending right-only rows preceding its right field are shown first. The remaining
+  right-only rows follow in order. Reversing the panes can change display order but
+  preserves the same correspondences.
+- For paired data fields, identical code/value occurrences cancel one for one regardless
+  of position. The remaining parts get dashed outlines on the sides where they exist.
+  Reordering alone does not mark unchanged values or imply a pairing of changed notes.
+- Tab reaches a paired row through its links or, if there are none, the row itself.
+  Hover and focus independently outline both rows. When they identify different pairs,
+  both pairs stay visible until their respective interaction ends.
+
 ## SQL Server integration tests
 
 The `SqlIntegration` tests cover queue locking and writes through Dapper, batch execution and recovery, Hangfire's SQL Server storage and workers, and fresh and existing database upgrades. Use a fresh SQL Server 2022 container bound to loopback. The tests create and drop uniquely named databases and use synthetic bibliographic data. Install `sqlcmd` on the host and put it on `PATH` for the migration tests. The container uses UTC. Run from a host in a different local time zone to exercise the recovery timestamp mismatch. An Eastern time zone that observes daylight saving also exercises both offsets in the repeated hour through the SQL-backed notification tests.

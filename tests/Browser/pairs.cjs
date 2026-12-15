@@ -465,6 +465,10 @@ test('MARC links open exact local destinations and preserve the comparison', asy
           if (i === 0 && await pane.evaluate(p => document.activeElement === p)) {
             await page.keyboard.press('Tab');
           }
+          // Paired rows without links are now tab stops in the same table order.
+          while (await pane.evaluate(p => p.contains(document.activeElement) && document.activeElement.matches('tr'))) {
+            await page.keyboard.press('Tab');
+          }
           assert.ok(await link.evaluate(a => document.activeElement === a &&
             getComputedStyle(a).outlineStyle !== 'none'));
         } else {
@@ -671,4 +675,183 @@ test('MARC resource text can be selected and copied and long links wrap in align
       [...p.querySelectorAll('tr')].map(row => [row.querySelector('.t').dataset.marcTag, row.offsetHeight])));
     assert.deepEqual(left, right, width + 'px');
   }
+});
+
+function comparison(t, orientation = 'normal', options = {}) {
+  return open(t, '/review/1/2', { extraHTTPHeaders: { 'X-Test-Comparison': orientation }, ...options });
+}
+
+function field(page, side, value) {
+  return page.locator('#' + side + 'Div tr').filter({ has: page.getByText(value, { exact: true }) });
+}
+
+for (const orientation of ['normal', 'reverse']) {
+  test('MARC comparison preserves the rendered data and aligns real counterparts ' + orientation, async t => {
+    const page = await comparison(t, orientation);
+    const panes = page.locator('.tab-pane.active');
+    const original = await page.evaluate(async () => {
+      const html = await (await fetch(location.href)).text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      return [...doc.querySelectorAll('.marc-table')].map(table =>
+        [...table.rows].map(row => row.textContent).sort());
+    });
+    const verify = async () => {
+      const actual = await panes.evaluateAll(items => items.map(p =>
+        [...p.querySelectorAll('tr:not(.placeholder-row)')].map(row => row.textContent).sort()));
+      assert.deepEqual(actual, original);
+      const rows = await panes.evaluateAll(items => items.map(p =>
+        [...p.querySelectorAll('tr')].map(row => row.querySelector('.val')?.textContent ?? null)));
+      if (orientation === 'reverse') rows.reverse();
+      const [a, b] = rows;
+      assert.equal(a.length, b.length);
+      assert.equal(a.length, 254); // 10 pairs and 244 one-sided fields
+      for (const [i, value] of a.entries()) {
+        if (value === 'TIE' || value === 'EXTRA' || value?.startsWith('Note ') || value?.startsWith('Subject ')) {
+          assert.equal(b[i], null);
+        } else if (value === null) {
+          assert.match(b[i], /^(TIE|Note )/);
+        } else if (i >= 4) {
+          assert.equal(value, b[i]);
+        }
+      }
+      assert.equal(await page.locator('.placeholder-row:not([aria-hidden=true]), .placeholder-row[tabindex]').count(), 0);
+      assert.equal(await page.locator('.placeholder-row').count(), 244);
+      assert.equal(await page.locator('.marc-table .sf a').count(), 3);
+      assert.deepEqual(await page.locator('.marc-difference .val').allTextContents().then(values => values.sort()),
+        ['Description A', 'Description B ' + 'x'.repeat(125), 'Inserted']);
+    };
+    await verify();
+    await page.evaluate(() => { window.originalLink = document.querySelector('.marc-table a'); });
+    await page.addScriptTag({ url: '/js/clc-dedupe.js' });
+    await verify();
+    assert.ok(await page.evaluate(() => window.originalLink === document.querySelector('.marc-table a')));
+  });
+}
+
+async function checkGeometry(page) {
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const metrics = await page.locator('.tab-pane.active').evaluateAll(panes => {
+    const [left, right] = panes.map(p => [...p.querySelectorAll('tr')].map(r => r.getBoundingClientRect()));
+    return {
+      width: innerWidth,
+      positions: panes.map(p => p.scrollTop),
+      overflow: panes.some(p => p.scrollWidth > p.clientWidth),
+      drift: Math.max(...left.map((r, i) => Math.abs(r.top - right[i].top))),
+      height: Math.max(...left.map((r, i) => Math.abs(r.height - right[i].height)))
+    };
+  });
+  assert.ok(!metrics.overflow && metrics.drift < 1 && metrics.height < 1, JSON.stringify(metrics));
+  return metrics.positions;
+}
+
+test('MARC comparison keeps wrapped fields aligned through resize, hidden tabs and scrolling', async t => {
+  const page = await comparison(t);
+  await checkGeometry(page);
+  for (const width of [1600, 1440, 1200, 1073, 1024, 989, 871, 768, 390, 320, 1351]) {
+    await page.setViewportSize({ width, height: width === 320 ? 230 : 650 });
+    await checkGeometry(page);
+  }
+  for (const side of ['left', 'right']) {
+    await page.locator('button[data-tab=' + side + '-items]').click();
+    await page.setViewportSize({ width: side === 'left' ? 989 : 1200, height: 460 });
+    await page.locator('.marc-table:visible').first().locator('tr').first().scrollIntoViewIfNeeded();
+    await page.locator('.tab-pane.active .marc-table tr').nth(4).hover();
+    await page.mouse.wheel(0, 900);
+    await page.waitForFunction(() => document.querySelector('.tab-pane.active[id$=Div]').scrollTop > 0);
+    await page.locator('button[data-tab=' + side + '-marc]').click();
+    const [position] = await checkGeometry(page);
+    assert.ok(position > 0);
+    await page.locator('#' + side + 'Div').hover();
+    await page.mouse.wheel(0, 800);
+    await page.waitForFunction(y => leftDiv.scrollTop > y && leftDiv.scrollTop === rightDiv.scrollTop, position);
+    await checkGeometry(page);
+  }
+});
+
+test('MARC comparison cues both rows from either pane and keeps focus independent of hover', async t => {
+  const page = await comparison(t);
+  const active = page.locator('.marc-cued');
+  const expectCue = async value => {
+    assert.deepEqual(await active.evaluateAll(rows => rows.map(r => r.querySelector('.val').textContent)), [value, value]);
+  };
+  for (const side of ['left', 'right']) {
+    const shared = field(page, side, 'SHARED');
+    await shared.locator('.t').hover();
+    await expectCue('SHARED');
+    await shared.locator('.sf').first().hover();
+    await expectCue('SHARED');
+    await field(page, 'left', 'EXTRA').hover();
+    assert.equal(await active.count(), 0);
+    await shared.focus();
+    await page.keyboard.press('Tab');
+    const near = field(page, side, 'ORDER');
+    assert.ok(await near.evaluate(r => r === document.activeElement && r.matches(':focus-visible')));
+    await expectCue('ORDER');
+    await near.locator('.sf').last().hover();
+    await page.mouse.move(0, 0);
+    await expectCue('ORDER');
+    await shared.hover();
+    assert.equal(await active.count(), 4);
+    await page.keyboard.press('Shift+Tab');
+    await expectCue('SHARED');
+    await page.mouse.move(0, 0);
+    await page.keyboard.press('Shift+Tab');
+    await expectCue('0316154075');
+    await page.locator('button[data-tab=' + side + '-items]').click();
+    assert.equal(await active.count(), 0);
+    await page.locator('button[data-tab=' + side + '-marc]').click();
+    const links = page.locator('#' + side + 'Div .val a');
+    for (const link of [links.first(), links.last()]) {
+      await link.focus();
+      assert.equal(await active.count(), 2);
+      await link.hover();
+      assert.equal(await active.count(), 2);
+      await page.mouse.move(0, 0);
+      assert.equal(await active.count(), 2);
+      await page.locator('button[data-tab=' + side + '-marc]').focus();
+      assert.equal(await active.count(), 0);
+    }
+  }
+});
+
+for (const colorScheme of ['light', 'dark', 'forced']) {
+  test('MARC comparison differences remain visible while cued in ' + colorScheme, async t => {
+    const page = await comparison(t, 'normal', colorScheme === 'forced' ? { forcedColors: 'active' } : { colorScheme });
+    const near = field(page, 'right', 'ORDER');
+    const before = await near.boundingBox();
+    await near.locator('.sf').last().hover();
+    assert.deepEqual(await near.boundingBox(), before);
+    const changed = near.locator('.marc-difference');
+    assert.equal(await changed.count(), 1);
+    assert.ok(await changed.evaluate(el => el.getClientRects().length > 1 &&
+      getComputedStyle(el).outlineStyle !== 'none' && getComputedStyle(el.closest('tr')).outlineStyle !== 'none'));
+    await checkGeometry(page);
+  });
+}
+
+test('MARC comparison preserves nested anchors, selection and focus in a changed value', async t => {
+  const page = await open(t);
+  await page.setExtraHTTPHeaders({ 'X-Test-Comparison': 'normal' });
+  // Only 856 and 001 currently render links. Exercise a linked note before comparison starts.
+  await page.route('**/review/1/2', async route => {
+    const response = await route.fetch();
+    const html = (await response.text()).replace('>Description A</span>',
+      '><a href="/resource/42" target="_blank" rel="noopener noreferrer">Description A</a></span>');
+    await route.fulfill({ response, body: html });
+  });
+  await page.goto('/review/1/2');
+  const link = page.locator('#leftDiv .marc-difference a');
+  await field(page, 'left', 'SHARED').focus();
+  await page.keyboard.press('Tab');
+  assert.ok(await link.evaluate(a => a === document.activeElement &&
+    getComputedStyle(a).textDecorationLine.includes('underline') && getComputedStyle(a).outlineStyle !== 'none'));
+  await link.evaluate(a => getSelection().selectAllChildren(a));
+  await page.setViewportSize({ width: 989, height: 700 });
+  await checkGeometry(page);
+  assert.equal(await page.evaluate(() => getSelection().toString()), 'Description A');
+  assert.equal(await page.locator('.marc-cued').count(), 2);
+  await checkNavigation(page, link, origin + '/resource/42', true);
+  const [popup] = await Promise.all([page.context().waitForEvent('page'), link.click({ modifiers: ['Control'] })]);
+  await popup.waitForURL('**/resource/42');
+  await popup.close();
 });

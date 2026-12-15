@@ -1,7 +1,7 @@
 const MarcComparison = (() => {
     // Only compare differing singletons by tag when the tag itself defines one slot.
     const singletonTags = new Set([
-        'LDR', '001', '003', '005', '008', '010', '040', '043',
+        'LDR', '001', '003', '005', '008', '010', '040',
         '100', '110', '111', '130', '240', '245', '263'
     ]);
 

@@ -100,6 +100,37 @@ sealed class BrowserRecordLoader(TestFileRecordLoader samples, IHttpContextAcces
         record.Elements(marc + "controlfield").Single(f => (string?)f.Attribute("tag") == "001").Value = id.ToString();
         var url = $"http://127.0.0.1:5180/resource/{id}";
         XElement Subfield(string code, string value) => new(marc + "subfield", new XAttribute("code", code), value);
+        if (accessor.HttpContext!.Request.Headers.TryGetValue("X-Test-Comparison", out var orientation))
+        {
+            var first = extraField != (orientation == "reverse");
+            record.Elements(marc + "datafield").Remove();
+            void Field(string tag, params XElement[] parts) =>
+                record.Add(new XElement(marc + "datafield", new XAttribute("tag", tag), parts));
+            void Source(string key, params string[] notes) => Field("037",
+                [Subfield("a", key), Subfield("b", "Supplier"), .. notes.Select(n => Subfield("n", n))]);
+
+            Field("020", Subfield("a", first ? "9780316154079" : "0316154075"));
+            Field("020", Subfield("a", first ? "0316154075" : "9780316154079"));
+            if (first) Source("EXTRA");
+            Source("SHARED");
+            if (first)
+                Source("ORDER", "Inserted", "Unchanged", "Description A");
+            else
+                Source("ORDER", "Unchanged", "Description B " + new string('x', 125));
+            Source("TIE", first ? "A" : "B");
+            if (!first) Source("TIE", "C");
+            for (var i = 0; i < 100; i++)
+                Field("500", Subfield("a", $"Note {i} " + new string('x', first ? i * 2 : 13)));
+            if (first)
+                for (var i = 0; i < 40; i++) Field("650", Subfield("a", $"Subject {i}"));
+
+            // The renderer normalizes the invalid whitespace-padded value to the same visible text.
+            const string shared = "http://127.0.0.1:5180/resource/42";
+            Field("856", Subfield("u", first ? shared : $" {shared} "));
+            Field("856", Subfield("u", shared + "?long=" + new string('y', 220)));
+            data.BibXml = xml.ToString();
+            return;
+        }
         record.Add(new XElement(marc + "datafield", new XAttribute("tag", "856"),
             Subfield("u", url + "?format=audio&title=a%20book#part-2"), Subfield("y", "Check availability"),
             Subfield("u", "/relative"), Subfield("u", url + "?format=ebook")));
