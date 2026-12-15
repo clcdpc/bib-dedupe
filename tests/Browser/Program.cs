@@ -15,8 +15,13 @@ var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 });
 builder.WebHost.UseStaticWebAssets();
 builder.Services.AddControllersWithViews();
+builder.Services.AddAuthentication("Test").AddCookie("Test", options =>
+{
+    options.Events.OnRedirectToLogin = context => { context.Response.StatusCode = 401; return Task.CompletedTask; };
+    options.Events.OnRedirectToAccessDenied = context => { context.Response.StatusCode = 403; return Task.CompletedTask; };
+});
 builder.Services.AddAuthorization(options =>
-    options.AddPolicy("AuthorizedUser", policy => policy.RequireAuthenticatedUser()));
+    options.AddPolicy("AuthorizedUser", policy => policy.RequireAuthenticatedUser().RequireRole("Reviewer")));
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddDistributedMemoryCache();
 builder.Services.AddSession();
@@ -34,6 +39,7 @@ builder.Services.AddSingleton<IBibDupePairRepository, TestFileBibDupePairReposit
 builder.Services.AddSingleton<TestFileRecordLoader>();
 builder.Services.AddSingleton<IRecordLoader, BrowserRecordLoader>();
 builder.Services.AddSingleton<IDecisionStore, SessionDecisionStore>();
+builder.Services.AddSingleton<IDeletionReviewFlagStore, BrowserFlags>();
 builder.Services.AddSingleton<IDecisionSubmissionService, BrowserBatches>();
 builder.Services.AddSingleton<IDecisionBatchHistoryService, BrowserBatches>();
 builder.Services.AddSingleton<IPairAssignmentStore, InMemoryPairAssignmentStore>();
@@ -50,8 +56,11 @@ app.UseRouting();
 app.UseSession();
 app.Use(async (context, next) =>
 {
-    context.User = new ClaimsPrincipal(new ClaimsIdentity(
-        [new Claim(ClaimTypes.Email, "reviewer@example.test")], "BrowserTest"));
+    var email = context.Request.Headers["X-Test-Reviewer"].FirstOrDefault() ?? "reviewer@example.test";
+    if (email != "anonymous")
+        context.User = new ClaimsPrincipal(new ClaimsIdentity(
+            [new Claim(ClaimTypes.Email, email), new Claim(ClaimTypes.Role, email == "denied" ? "Guest" : "Reviewer")],
+            "BrowserTest"));
     await next();
 });
 app.UseAuthorization();
@@ -60,11 +69,56 @@ app.MapGet("/resource/{id:int}", (int id) => $"Resource {id}");
 app.MapDefaultControllerRoute();
 app.Run("http://127.0.0.1:5180");
 
-sealed class BrowserBatches : IDecisionSubmissionService, IDecisionBatchHistoryService
+sealed class BrowserFlags(IHttpContextAccessor accessor) : IDeletionReviewFlagStore
+{
+    private readonly Dictionary<(string Email, int Bib), DeletionReviewFlag> flags = new();
+
+    public Task<IReadOnlyList<DeletionReviewFlag>> GetAllAsync(string email)
+    {
+        lock (flags)
+            return Task.FromResult<IReadOnlyList<DeletionReviewFlag>>(flags.Where(f => f.Key.Email == email)
+                .Select(f => f.Value).ToList());
+    }
+
+    public async Task<IReadOnlySet<int>> GetFlaggedIdsAsync(string email, int left, int right) =>
+        (await GetAllAsync(email)).Select(f => f.BibId).ToHashSet();
+
+    public Task SaveAsync(string email, int bibId, string? title)
+    {
+        lock (flags)
+            flags.TryAdd((email, bibId), new DeletionReviewFlag
+            {
+                BibId = bibId,
+                Title = accessor.HttpContext!.Request.Headers.ContainsKey("X-Test-No-Title") ? null : title,
+                Version = Guid.NewGuid().ToByteArray(),
+                CreatedAt = DateTimeOffset.UtcNow
+            });
+        return Task.CompletedTask;
+    }
+
+    public Task<bool> RemoveAsync(string email, int bibId, byte[] version)
+    {
+        lock (flags)
+            return Task.FromResult(flags.TryGetValue((email, bibId), out var flag) &&
+                flag.Version.SequenceEqual(version) && flags.Remove((email, bibId)));
+    }
+}
+
+sealed class BrowserBatches(IDecisionStore store) : IDecisionSubmissionService, IDecisionBatchHistoryService
 {
     public Task<DecisionBatchStatus?> GetCurrentBatchAsync(string userEmail) => Task.FromResult<DecisionBatchStatus?>(null);
-    public Task<DecisionSubmissionResult> SubmitAsync(string userEmail, IReadOnlySet<string> expectedQueue) =>
-        throw new NotSupportedException();
+    public async Task<DecisionSubmissionResult> SubmitAsync(string userEmail, IReadOnlySet<string> expectedQueue)
+    {
+        var queued = (await store.GetAllAsync(userEmail)).ToList();
+        if (queued.Count == 0) return DecisionSubmissionResult.NoDecisions();
+        if (!expectedQueue.SetEquals(queued.Select(d =>
+                DecisionQueueSnapshot.Entry(d.Pair.LeftBibId, d.Pair.RightBibId, d.QueueVersion!))))
+            return DecisionSubmissionResult.QueueChanged();
+
+        foreach (var d in queued)
+            await store.RemoveAsync(userEmail, d.Pair.LeftBibId, d.Pair.RightBibId, d.QueueVersion!);
+        return DecisionSubmissionResult.Started(new DecisionBatchStatus { StartedAt = DateTimeOffset.UtcNow, JobId = "test" });
+    }
 
     public Task<IReadOnlyList<DecisionBatchHistory>> GetHistoryAsync(string userEmail)
     {
@@ -84,11 +138,25 @@ sealed class BrowserBatches : IDecisionSubmissionService, IDecisionBatchHistoryS
 
 sealed class BrowserRecordLoader(TestFileRecordLoader samples, IHttpContextAccessor accessor) : IRecordLoader
 {
+    public HoldingsOutcome CheckHoldings(int bibId) =>
+        accessor.HttpContext!.Request.Headers[$"X-Test-Holdings-{bibId}"].ToString() switch
+        {
+            "empty" => HoldingsOutcome.Empty,
+            "items" => HoldingsOutcome.HasItems,
+            _ => HoldingsOutcome.Unknown
+        };
+
     public async Task<(RecordData Left, RecordData Right)> LoadAsync(int leftBibId, int rightBibId)
     {
         var (left, right) = await samples.LoadAsync(leftBibId, rightBibId);
         AddLinks(left, leftBibId, true);
         AddLinks(right, rightBibId, false);
+        foreach (var (record, id) in new[] { (left, leftBibId), (right, rightBibId) })
+        {
+            if (!accessor.HttpContext!.Request.Headers.ContainsKey($"X-Test-Holdings-{id}")) continue;
+            record.Holdings = CheckHoldings(id);
+            if (record.Holdings != HoldingsOutcome.HasItems) record.Items.Clear();
+        }
         return (left, right);
     }
 

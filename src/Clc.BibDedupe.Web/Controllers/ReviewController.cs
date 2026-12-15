@@ -44,6 +44,24 @@ public class ReviewController(
         return View(reviewPage.Model);
     }
 
+    [HttpPost("flag")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> Flag([FromForm] int leftBibId, [FromForm] int rightBibId,
+        [FromForm] int bibId, [FromForm] string token)
+    {
+        if (!ModelState.IsValid) return BadRequest(new { error = "Refresh Review and try again." });
+
+        var result = await reviewPageService.FlagAsync(User.GetEmail(), leftBibId, rightBibId, bibId, token);
+        return result switch
+        {
+            FlagResult.Saved => Ok(new { flagged = true }),
+            FlagResult.HasItems => Conflict(new { error = "This bib now has items. Refresh Review to see them." }),
+            FlagResult.Unverified => StatusCode(503, new { error = "Holdings could not be verified. Try again." }),
+            FlagResult.Unavailable => Conflict(new { error = "This pair is no longer available. Refresh Review." }),
+            _ => BadRequest(new { error = "Refresh Review and try again." })
+        };
+    }
+
     [HttpPost("resolve")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> Resolve(

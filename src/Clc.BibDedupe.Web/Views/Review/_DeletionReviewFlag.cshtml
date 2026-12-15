@@ -1,0 +1,12 @@
+@model ReviewFlag
+@if (Model.Flagged || Model.Token is not null)
+{
+    <div class="review-flag">
+        @if (!Model.Flagged)
+        {
+            <button type="button" data-flag-token="@Model.Token" data-bib-id="@Model.BibId"
+                    aria-label="Flag for deletion review for Bib @Model.BibId">Flag for deletion review</button>
+        }
+        <span role="status" tabindex="-1">@(Model.Flagged ? "Flagged for deletion review" : "")</span>
+    </div>
+}

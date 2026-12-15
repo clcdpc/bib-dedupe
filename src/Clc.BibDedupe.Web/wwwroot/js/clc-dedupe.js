@@ -396,6 +396,47 @@
     const isReReview = reviewMode === 'true';
     const reReviewAction = page ? page.dataset.reReviewAction || '' : '';
 
+    document.querySelectorAll('[data-flag-token]').forEach(button => {
+        const status = button.parentElement.querySelector('[role="status"]');
+        function showStatus(message, saved = false) {
+            // A wrapped message can toggle the page scrollbar without a window resize.
+            const width = page.clientWidth;
+            const moveFocus = saved && document.activeElement === button;
+            if (saved) button.remove();
+            status.textContent = message;
+            if (moveFocus) status.focus({ preventScroll: true });
+            if (page.clientWidth !== width) syncRowHeights();
+        }
+
+        button.addEventListener('click', async () => {
+            if (button.getAttribute('aria-disabled') === 'true') return;
+            button.setAttribute('aria-disabled', 'true');
+            showStatus('');
+            const failure = 'Unable to confirm the flag. Refresh Review and try again.';
+            try {
+                const response = await fetch(page.dataset.flagUrl, {
+                    method: 'POST',
+                    headers: { RequestVerificationToken: token, 'X-Requested-With': 'XMLHttpRequest' },
+                    body: new URLSearchParams({
+                        leftBibId: leftBibIdValue,
+                        rightBibId: rightBibIdValue,
+                        bibId: button.dataset.bibId,
+                        token: button.dataset.flagToken
+                    })
+                });
+                const result = await response.json();
+                if (response.ok && result.flagged === true) {
+                    showStatus('Flagged for deletion review', true);
+                    return;
+                }
+                showStatus(result.error || failure);
+            } catch {
+                showStatus(failure);
+            }
+            button.removeAttribute('aria-disabled');
+        });
+    });
+
     const actionButtons = Array.from(document.querySelectorAll('.controls button'));
 
     function getButtonLabel(btn) {

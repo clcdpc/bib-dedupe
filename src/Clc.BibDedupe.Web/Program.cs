@@ -86,6 +86,7 @@ namespace Clc.BibDedupe.Web
                     .AddScoped(_ => new SqlConnection(processingConnection))
                     .AddScoped<IBibDupePairRepository, BibDupePairRepository>()
                     .AddScoped<IDecisionStore, SqlDecisionStore>()
+                    .AddScoped<IDeletionReviewFlagStore, SqlDeletionReviewFlagStore>()
                     .AddScoped<IPairAssignmentStore, SqlPairAssignmentStore>()
                     .AddScoped<IDecisionBatchTracker, SqlDecisionBatchTracker>()
                     .AddScoped<IDecisionBatchHistoryService, SqlDecisionBatchHistoryService>()

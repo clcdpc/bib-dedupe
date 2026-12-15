@@ -21,8 +21,8 @@ html, body {
     flex: 1 0 auto;
     display: grid;
     grid-template-columns: 1fr 1fr;
-    /* Share the taller tab bar and keep room for record text even at large minimum fonts. */
-    grid-template-rows: auto minmax(3lh, 1fr);
+    /* Share tab and flag heights independently, including when just one side wraps. */
+    grid-template-rows: auto auto minmax(3lh, 1fr);
     column-gap: 12px;
     padding: 0;
     /* A wrapped menu in a short viewport must leave room for the tabs and record text. */
@@ -34,18 +34,58 @@ html, body {
         box-sizing: border-box;
         border: 1px solid var(--frame-border);
         display: grid;
-        grid-row: span 2;
+        grid-row: span 3;
         grid-template-rows: subgrid;
         grid-template-columns: minmax(0, 1fr);
         overflow: hidden;
     }
 
         .frame .tab-buttons {
-            display: flex;
+            display: grid;
+            grid-row: span 2;
+            grid-template-rows: subgrid;
+            grid-template-columns: minmax(0, 1fr);
             margin: 0;
             padding: 0;
             border-bottom: 1px solid var(--frame-border);
         }
+
+            .record-tabs {
+                display: flex;
+            }
+
+            .review-flag {
+                align-self: center;
+                text-align: center;
+                overflow-wrap: anywhere;
+                background: var(--bg);
+                color: var(--val);
+                padding: 0.25rem;
+                font-size: 0.9rem;
+            }
+
+            .review-flag button {
+                color: inherit;
+                background: var(--grid);
+                border: 1px solid currentColor;
+                border-radius: 0.25rem;
+                padding: 0.2rem 0.4rem;
+                max-width: 100%;
+            }
+
+            .review-flag button[aria-disabled="true"] {
+                cursor: progress;
+            }
+
+            .review-flag :focus-visible {
+                outline: 2px solid currentColor;
+                outline-offset: 1px;
+            }
+
+            .review-flag [role="status"] {
+                display: block;
+                font-weight: 600;
+            }
 
             .frame .tab-buttons .tab-button {
                 flex: 1 1 auto;
