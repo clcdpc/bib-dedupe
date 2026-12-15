@@ -7,8 +7,8 @@ let browser;
 before(async () => { browser = await engine.launch(); });
 after(async () => { await browser.close(); });
 
-async function open(t, path = '/Pairs', options = {}) {
-  const page = await browser.newPage({ baseURL: 'http://127.0.0.1:5180', ...options });
+async function open(t, path = '/Pairs', options = {}, instance = browser) {
+  const page = await instance.newPage({ baseURL: 'http://127.0.0.1:5180', ...options });
   page.setDefaultTimeout(10000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
@@ -465,6 +465,10 @@ test('MARC links open exact local destinations and preserve the comparison', asy
           if (i === 0 && await pane.evaluate(p => document.activeElement === p)) {
             await page.keyboard.press('Tab');
           }
+          // Paired rows without links are now tab stops in the same table order.
+          while (await pane.evaluate(p => p.contains(document.activeElement) && document.activeElement.matches('tr'))) {
+            await page.keyboard.press('Tab');
+          }
           assert.ok(await link.evaluate(a => document.activeElement === a &&
             getComputedStyle(a).outlineStyle !== 'none'));
         } else {
@@ -671,4 +675,575 @@ test('MARC resource text can be selected and copied and long links wrap in align
       [...p.querySelectorAll('tr')].map(row => [row.querySelector('.t').dataset.marcTag, row.offsetHeight])));
     assert.deepEqual(left, right, width + 'px');
   }
+});
+
+function comparison(t, orientation = 'normal', options = {}) {
+  return open(t, '/review/1/2', { extraHTTPHeaders: { 'X-Test-Comparison': orientation }, ...options });
+}
+
+function field(page, side, value) {
+  return page.locator('#' + side + 'Div tr').filter({ has: page.getByText(value, { exact: true }) });
+}
+
+for (const orientation of ['normal', 'reverse']) {
+  test('MARC comparison preserves the rendered data and aligns real counterparts ' + orientation, async t => {
+    const page = await comparison(t, orientation);
+    const panes = page.locator('.tab-pane.active');
+    const original = await page.evaluate(async () => {
+      const html = await (await fetch(location.href)).text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      return [...doc.querySelectorAll('.marc-table')].map(table =>
+        [...table.rows].map(row => row.textContent).sort());
+    });
+    const verify = async () => {
+      const actual = await panes.evaluateAll(items => items.map(p =>
+        [...p.querySelectorAll('tr:not(.placeholder-row)')].map(row => row.textContent).sort()));
+      assert.deepEqual(actual, original);
+      const rows = await panes.evaluateAll(items => items.map(p =>
+        [...p.querySelectorAll('tr')].map(row => row.querySelector('.val')?.textContent ?? null)));
+      if (orientation === 'reverse') rows.reverse();
+      const [a, b] = rows;
+      assert.equal(a.length, b.length);
+      assert.equal(a.length, 254); // 10 pairs and 244 one-sided fields
+      for (const [i, value] of a.entries()) {
+        if (value === 'TIE' || value === 'EXTRA' || value?.startsWith('Note ') || value?.startsWith('Subject ')) {
+          assert.equal(b[i], null);
+        } else if (value === null) {
+          assert.match(b[i], /^(TIE|Note )/);
+        } else if (i >= 4) {
+          assert.equal(value, b[i]);
+        }
+      }
+      assert.equal(await page.locator('.placeholder-row:not([aria-hidden=true]), .placeholder-row[tabindex]').count(), 0);
+      assert.equal(await page.locator('.placeholder-row').count(), 244);
+      assert.equal(await page.locator('.marc-table .sf a').count(), 3);
+      assert.deepEqual(await page.locator('.marc-difference .val').allTextContents().then(values => values.sort()),
+        ['Description A', 'Description B ' + 'x'.repeat(125), 'Inserted']);
+    };
+    await verify();
+    await page.evaluate(() => { window.originalLink = document.querySelector('.marc-table a'); });
+    await page.addScriptTag({ url: '/js/clc-dedupe.js' });
+    await verify();
+    assert.ok(await page.evaluate(() => window.originalLink === document.querySelector('.marc-table a')));
+  });
+}
+
+async function checkGeometry(page) {
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const metrics = await page.locator('.tab-pane.active').evaluateAll(panes => {
+    const [left, right] = panes.map(p => [...p.querySelectorAll('tr')].map(r => r.getBoundingClientRect()));
+    const origins = panes.map(p => {
+      const bar = p.parentElement.querySelector('.tab-buttons').getBoundingClientRect();
+      return [bar.top, bar.bottom, p.getBoundingClientRect().top,
+        p.querySelector('.marc-table').getBoundingClientRect().top, p.querySelector('tr').getBoundingClientRect().top];
+    });
+    return {
+      width: innerWidth,
+      origins,
+      readable: panes.every(p => p.clientHeight >= parseFloat(getComputedStyle(p).lineHeight)),
+      positions: panes.map(p => p.scrollTop),
+      overflow: panes.some(p => p.scrollWidth > p.clientWidth),
+      drift: Math.max(...left.map((r, i) => Math.abs(r.top - right[i].top))),
+      height: Math.max(...left.map((r, i) => Math.abs(r.height - right[i].height)))
+    };
+  });
+  assert.ok(metrics.readable, JSON.stringify(metrics));
+  assert.ok(metrics.origins[0].every((y, i) => Math.abs(y - metrics.origins[1][i]) < 1), JSON.stringify(metrics));
+  assert.ok(!metrics.overflow && metrics.drift < 1 && metrics.height < 1, JSON.stringify(metrics));
+  return metrics.positions;
+}
+
+async function checkTabLabels(page) {
+  const labels = await page.getByRole('button', { name: /^(MARC|Items \(\d+\))$/ }).evaluateAll(buttons =>
+    buttons.map(button => {
+      const range = document.createRange();
+      range.selectNodeContents(button);
+      const lines = [...range.getClientRects()];
+      const box = button.getBoundingClientRect();
+      return {
+        text: button.textContent,
+        wrapped: lines.length > 1,
+        fits: button.parentElement.scrollWidth <= button.parentElement.clientWidth &&
+          lines.every(r => r.left >= box.left - 1 && r.right <= box.right + 1 &&
+            r.top >= box.top - 1 && r.bottom <= box.bottom + 1)
+      };
+    }));
+  assert.equal(labels.length, 4);
+  assert.ok(labels.every(label => label.fits), JSON.stringify(labels));
+  return labels.filter(label => label.wrapped).length;
+}
+
+test('MARC origins with unequal item counts and wrapping tabs', async t => {
+  const firefoxPrefs = { 'font.minimum-size.x-western': 18 };
+  const instance = await engine.launch(engine === firefox
+    ? { firefoxUserPrefs: firefoxPrefs } : { ignoreDefaultArgs: ['--hide-scrollbars'] });
+  t.after(() => instance.close());
+  const viewport = engine === firefox ? { width: 340, height: 650 } : { width: 320, height: 230 };
+  for (const [a, b, orientation] of [[1, 10], [1, 10, 'reverse'], [1, 1000], [1, 1000, 'reverse'], [0, 100], [10, 10]]) {
+    const counts = orientation ? [b, a] : [a, b];
+    await t.test(counts.join(' vs '), async t => {
+      const page = await open(t, '/review/1/2', {
+        viewport, extraHTTPHeaders: { 'X-Test-Comparison': orientation || 'normal', 'X-Test-Item-Counts': [a, b].join(',') }
+      }, instance);
+      assert.deepEqual(await page.locator('button[data-tab$="-items"]').allTextContents(),
+        counts.map(n => 'Items (' + n + ')'));
+      await checkGeometry(page);
+      await checkTabLabels(page);
+      for (const [side, fraction] of [['left', 0.5], ['right', 1]]) {
+        await page.locator('#' + side + 'Div').evaluate((p, f) => { p.scrollTop = p.scrollHeight * f; }, fraction);
+        await page.waitForFunction(() => leftDiv.scrollTop > 0 && leftDiv.scrollTop === rightDiv.scrollTop);
+        await checkGeometry(page);
+      }
+      if (a !== 1 || b !== 1000) return;
+
+      const wraps = new Set();
+      for (const side of ['left', 'right']) {
+        await page.locator('button[data-tab=' + side + '-items]').click();
+        await page.setViewportSize({ width: 1200, height: 650 });
+        assert.ok(await page.locator('#' + side + 'Items').isVisible());
+        assert.equal(await page.locator('.marc-table:visible').count(), 1);
+        await page.locator('button[data-tab=' + side + '-marc]').click();
+        await checkGeometry(page);
+        const wide = await page.locator('.tab-buttons').first().boundingBox();
+        for (const width of [390, 360, 350, 340, 330, 320, 300, 280, 260, 1200]) {
+          await page.setViewportSize({ width, height: viewport.height });
+          await checkGeometry(page);
+          wraps.add(await checkTabLabels(page));
+        }
+        assert.equal((await page.locator('.tab-buttons').first().boundingBox()).height, wide.height);
+      }
+      assert.deepEqual(wraps, new Set([0, 1, 2]));
+    });
+  }
+});
+
+if (engine === firefox) {
+  test('MARC panes remain readable below tall tabs at a large minimum font size', async t => {
+    const large = await firefox.launch({ firefoxUserPrefs: { 'font.minimum-size.x-western': 24 } });
+    t.after(() => large.close());
+    const page = await open(t, '/review/1/2', {
+      viewport: { width: 340, height: 230 },
+      extraHTTPHeaders: { 'X-Test-Comparison': 'normal', 'X-Test-Item-Counts': '1,1000' }
+    }, large);
+    for (const width of [340, 320]) {
+      await page.setViewportSize({ width, height: 230 });
+      await checkGeometry(page);
+      await checkTabLabels(page);
+      await page.locator('#leftDiv').scrollIntoViewIfNeeded();
+      await page.locator('#leftDiv').hover();
+      await page.mouse.wheel(0, 500);
+      await page.waitForFunction(() => leftDiv.scrollTop > 0 && leftDiv.scrollTop === rightDiv.scrollTop);
+      await checkGeometry(page);
+    }
+  });
+}
+
+for (const failure of ['blocked script', 'initialization exception']) {
+  test('MARC comparison recovers on reload after ' + failure, async t => {
+    const path = '/library/review/1/2';
+    const page = await browser.newPage({ baseURL: origin, extraHTTPHeaders: { 'X-Test-Comparison': 'normal' } });
+    t.after(() => page.close());
+    const errors = [], diagnostics = [], posts = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('console', message => {
+      if (message.type() === 'error') diagnostics.push(message.text());
+    });
+    await page.goto(path);
+    await Promise.all([page.waitForURL(url => url.pathname !== path),
+      page.locator('.controls button[data-action="NotDuplicate"]').click()]);
+    page.on('request', request => {
+      if (request.method() === 'POST') posts.push(request.url());
+    });
+    // Firefox may retry a failed speculative request when it reaches the script tag.
+    const script = '**/marc-comparison.js*';
+    await page.route(script, async route => {
+      if (failure === 'blocked script') return route.abort();
+      const response = await route.fetch();
+      await route.fulfill({
+        contentType: 'text/javascript',
+        headers: { 'Cache-Control': 'no-store' },
+        body: await response.text() +
+          '\nMarcComparison.differences = () => { throw new Error("injected failure"); };'
+      });
+    });
+
+    await page.goto(path);
+    const alert = page.getByRole('alert').filter({ hasText: /MARC comparison/i });
+    assert.ok(await alert.isVisible(), JSON.stringify({ errors, diagnostics }));
+    assert.doesNotMatch(await alert.innerText(), /injected failure|ReferenceError|TypeError/);
+    assert.ok(diagnostics.some(text => /MARC comparison/i.test(text)));
+    assert.equal(await page.locator('.frames:visible, .controls:visible').count(), 0);
+    assert.ok(await page.getByRole('link', { name: 'Pair List' }).isVisible());
+    assert.equal(await page.locator('[data-current-pair]').getAttribute('href'), path);
+    const state = () => page.locator('.page').evaluate(p => ({ ...p.dataset }));
+    const pending = await state();
+    assert.equal(pending.reReviewAction, 'NotDuplicate');
+    const decisionCount = page.getByRole('link', { name: /Decisions/ }).locator('.badge');
+    assert.equal(await decisionCount.textContent(), '1');
+
+    await page.unroute(script);
+    diagnostics.length = 0;
+    await alert.getByRole('link', { name: /reload/i }).click();
+    await page.locator('.controls button:enabled').first().waitFor();
+    assert.equal(page.url(), origin + path);
+    assert.equal(await alert.count(), 0);
+    assert.deepEqual(await state(), pending);
+    assert.equal(await decisionCount.textContent(), '1');
+    assert.equal(await page.locator('.marc-difference').count(), 3);
+    await checkGeometry(page);
+    assert.deepEqual(posts, []);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(diagnostics, []);
+  });
+}
+
+test('Reload Review keeps the assigned pair when another tab changes filters', async t => {
+  const context = await browser.newContext({ baseURL: origin });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  const script = '**/marc-comparison.js*';
+  await page.route(script, route => route.abort());
+  await page.goto('/library/review');
+  const current = page.locator('[data-current-pair]');
+  assert.equal(await current.getAttribute('href'), '/library/review/1/2');
+  await page.unroute(script);
+  // A fresh request to the generic Review route would now select a different pair.
+  const other = await context.newPage();
+  await other.goto('/library/Pairs?tom=3');
+  await other.close();
+  await page.getByRole('alert').getByText(/Reload Review/).click();
+  await page.locator('.marc-table').first().waitFor();
+  assert.equal(await current.getAttribute('href'), '/library/review/1/2');
+});
+
+test('MARC comparison keeps wrapped fields aligned through resize, hidden tabs and scrolling', async t => {
+  const page = await comparison(t);
+  await checkGeometry(page);
+  for (const width of [1600, 1440, 1200, 1073, 1024, 989, 871, 768, 390, 320, 1351]) {
+    await page.setViewportSize({ width, height: width === 320 ? 230 : 650 });
+    await checkGeometry(page);
+  }
+  for (const side of ['left', 'right']) {
+    await page.locator('button[data-tab=' + side + '-items]').click();
+    await page.setViewportSize({ width: side === 'left' ? 989 : 1200, height: 460 });
+    await page.locator('.marc-table:visible').first().locator('tr').first().scrollIntoViewIfNeeded();
+    await page.locator('.tab-pane.active .marc-table tr').nth(4).hover();
+    await page.mouse.wheel(0, 900);
+    await page.waitForFunction(() => document.querySelector('.tab-pane.active[id$=Div]').scrollTop > 0);
+    await page.locator('button[data-tab=' + side + '-marc]').click();
+    const [position] = await checkGeometry(page);
+    assert.ok(position > 0);
+    await page.locator('#' + side + 'Div').hover();
+    await page.mouse.wheel(0, 800);
+    await page.waitForFunction(y => leftDiv.scrollTop > y && leftDiv.scrollTop === rightDiv.scrollTop, position);
+    await checkGeometry(page);
+  }
+});
+
+// A correct first frame can still be undone by the other pane's queued scroll.
+async function settledScroll(page) {
+  return page.evaluate(async () => {
+    let previous, stable = 0;
+    for (let frame = 0; frame < 120; frame++) {
+      await new Promise(requestAnimationFrame);
+      const positions = [leftDiv, rightDiv].map(p => [p.scrollLeft, p.scrollTop]);
+      const current = JSON.stringify(positions);
+      stable = current === previous ? stable + 1 : 0;
+      if (stable === 4) return positions;
+      previous = current;
+    }
+    throw new Error('MARC scrolling did not settle at ' + previous);
+  });
+}
+
+async function checkScroll(page, y) {
+  assert.deepEqual(await settledScroll(page), [[0, y], [0, y]]);
+  assert.deepEqual(await checkGeometry(page), [y, y]);
+}
+
+const shortViewport = { width: 600, height: 305 };
+
+for (const side of ['left', 'right']) {
+  test('MARC scroll preserves twelve consecutive steps from ' + side, async t => {
+    const page = await comparison(t, 'normal', { viewport: shortViewport });
+    const pane = page.locator('#' + side + 'Div');
+    await checkScroll(page, 0);
+    await pane.evaluate(async p => {
+      for (let i = 0; i < 12; i++) {
+        p.scrollTop += 100;
+        await new Promise(requestAnimationFrame);
+      }
+    });
+    await checkScroll(page, 1200);
+  });
+
+  test('MARC scroll preserves rapid wheel movement and reversal from ' + side, async t => {
+    const page = await comparison(t, 'normal', { viewport: shortViewport });
+    const pane = page.locator('#' + side + 'Div');
+    assert.ok(await pane.evaluate(p => p.scrollHeight - p.clientHeight > 2000));
+    await pane.hover();
+    for (let i = 0; i < 20; i++) await page.mouse.wheel(0, 100);
+    await checkScroll(page, 2000);
+    for (let i = 0; i < 19; i++) await page.mouse.wheel(0, -100);
+    await checkScroll(page, 100);
+    await page.mouse.wheel(0, -100);
+    await checkScroll(page, 0);
+  });
+
+  test('MARC keyboard scrolling keeps both cued rows visible from ' + side, async t => {
+    const page = await comparison(t, 'normal', { viewport: shortViewport });
+    const pane = page.locator('#' + side + 'Div');
+    const stops = pane.locator('tr[tabindex], a[href]');
+    const verify = async index => {
+      await settledScroll(page);
+      await checkGeometry(page);
+      const result = await stops.nth(index).evaluate(stop => {
+        const index = stop.closest('tr').rowIndex;
+        const rows = [leftDiv, rightDiv].map(p => {
+          const row = p.querySelector('table').rows[index];
+          const box = row.getBoundingClientRect();
+          const top = p.getBoundingClientRect().top + p.clientTop;
+          const visible = Math.min(box.bottom, top + p.clientHeight) - Math.max(box.top, top);
+          return { cued: row.matches('.marc-cued'), visible, height: box.height };
+        });
+        return { focused: document.activeElement === stop, index, rows };
+      });
+      assert.ok(result.focused && result.rows.every(r => r.cued && r.visible >= Math.min(10, r.height)),
+        JSON.stringify(result));
+    };
+    await stops.first().focus();
+    await pane.hover();
+    await page.mouse.wheel(0, 100);
+    await checkScroll(page, 100);
+    await page.mouse.move(0, 0);
+    // Cross the nested 001 link, wrapped ORDER and 244 unpaired fields to the first 856.
+    for (let i = 0; i < 8; i++) await page.keyboard.press('Tab');
+    await verify(8);
+    await page.keyboard.press('Tab');
+    await verify(9);
+    for (let i = 0; i < 8; i++) await page.keyboard.press('Shift+Tab');
+    await verify(1);
+
+    const other = side === 'left' ? 'right' : 'left';
+    await page.locator('button[data-tab=' + other + '-items]').click();
+    await page.setViewportSize({ width: 390, height: 350 });
+    await page.locator('button[data-tab=' + other + '-marc]').click();
+    await stops.nth(6).focus();
+    await page.keyboard.press('Tab');
+    await verify(7);
+    // Force the next native focus scroll while the first one's echo can still be pending.
+    await page.setViewportSize(shortViewport);
+    await stops.first().focus();
+    await settledScroll(page);
+    await pane.evaluate(async p => {
+      const stops = p.querySelectorAll('tr[tabindex], a[href]');
+      stops[7].focus();
+      await new Promise(requestAnimationFrame);
+      stops[8].focus();
+    });
+    await verify(8);
+    await page.keyboard.press('Shift+Tab');
+    await verify(7);
+
+    // Both panes can have a pending native scroll when focus switches sides.
+    const switchFocus = () => page.evaluate(side => {
+      const other = side === 'left' ? rightDiv : leftDiv;
+      const pane = side === 'left' ? leftDiv : rightDiv;
+      other.querySelector('tr:last-child a').focus();
+      pane.querySelector('tr[tabindex]').focus();
+    }, side);
+    await switchFocus();
+    await verify(0);
+    // Repeat with the leader already visible, so it needs no native scroll event.
+    await switchFocus();
+    await verify(0);
+  });
+}
+
+test('MARC scroll alternates panes across resize, Items restoration and content bounds', async t => {
+  const page = await comparison(t, 'normal', { viewport: { width: 1600, height: 650 } });
+  await page.setViewportSize({ width: 989, height: 460 });
+  await checkScroll(page, 0);
+  const alternate = () => page.evaluate(async () => {
+    for (const pane of [leftDiv, rightDiv, leftDiv, rightDiv]) {
+      pane.scrollTop += 100;
+      await new Promise(requestAnimationFrame);
+    }
+  });
+  await alternate();
+  await checkScroll(page, 400);
+  await page.locator('button[data-tab=left-items]').click();
+  await page.setViewportSize(shortViewport);
+  await page.locator('#rightDiv').evaluate(p => { p.scrollTop = 900; });
+  await page.locator('button[data-tab=left-marc]').click();
+  await checkScroll(page, 900);
+  await alternate();
+  await checkScroll(page, 1300);
+  // Recalculate twice before either scroll event runs, then move the restored pane.
+  await page.evaluate(() => {
+    for (const y of [1400, 1500]) {
+      leftDiv.scrollTop = y;
+      window.dispatchEvent(new Event('resize'));
+    }
+    rightDiv.scrollTop += 100;
+  });
+  await checkScroll(page, 1600);
+  await page.evaluate(() => {
+    rightDiv.scrollTop += 100;
+    window.dispatchEvent(new Event('resize'));
+  });
+  await checkScroll(page, 1700);
+  const end = await page.evaluate(() => {
+    leftDiv.scrollTop = leftDiv.scrollHeight;
+    return leftDiv.scrollTop;
+  });
+  assert.ok(end > 2000);
+  await checkScroll(page, end);
+  await page.locator('#rightDiv').hover();
+  await page.mouse.wheel(0, -100);
+  await checkScroll(page, end - 100);
+});
+
+test('MARC scroll preserves both axes when the other pane clamps a fractional request', async t => {
+  const page = await comparison(t, 'normal', { viewport: shortViewport });
+  // Give the normally wrapping tables different horizontal scroll ranges.
+  await page.addStyleTag({ content: '#leftDiv::after, #rightDiv::after { content: ""; display: block; width: 800px }' +
+    '#rightDiv::after { width: 350px }' });
+  const limit = await page.evaluate(() => {
+    rightDiv.scrollLeft = rightDiv.scrollWidth;
+    const max = rightDiv.scrollLeft;
+    rightDiv.scrollLeft = 0;
+    return max;
+  });
+  await settledScroll(page);
+  const [x, y] = await page.evaluate(() => {
+    leftDiv.scrollTo(250.5, 410.75);
+    return [leftDiv.scrollLeft, leftDiv.scrollTop];
+  });
+  assert.ok(x > limit && limit > 0);
+  assert.deepEqual(await settledScroll(page), [[x, y], [limit, y]]);
+  await page.evaluate(() => { rightDiv.scrollTop = 600; });
+  assert.deepEqual(await settledScroll(page), [[x, 600], [limit, 600]]);
+  await page.evaluate(() => { rightDiv.scrollTo(20, 250); });
+  assert.deepEqual(await settledScroll(page), [[20, 250], [20, 250]]);
+
+  // Reverse the ranges. Resizing must not treat a clamped left pane as the source.
+  await page.addStyleTag({ content: '#leftDiv::after { width: 350px } #rightDiv::after { width: 800px }' });
+  await page.evaluate(() => { rightDiv.scrollLeft = 250; });
+  assert.deepEqual(await settledScroll(page), [[limit, 250], [250, 250]]);
+  await page.setViewportSize({ width: 599, height: 306 });
+  assert.equal((await settledScroll(page))[1][0], 250);
+  await page.evaluate(() => {
+    leftDiv.scrollTop = 1000;
+    rightDiv.scrollLeft = 30;
+    window.dispatchEvent(new Event('resize'));
+  });
+  assert.deepEqual(await settledScroll(page), [[30, 1000], [30, 1000]]);
+});
+
+test('MARC comparison stays aligned when synchronizing heights introduces a scrollbar', async t => {
+  // Let the natural tables fit, but make the 254 synchronized rows overflow.
+  // Headless Chromium otherwise hides the scrollbar that changes the wrapping width.
+  const visible = await engine.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] });
+  t.after(() => visible.close());
+  const page = await open(t, '/review/1/2', {
+    extraHTTPHeaders: { 'X-Test-Comparison': 'normal' },
+    viewport: { width: 1000, height: 8000 }
+  }, visible);
+  await checkGeometry(page);
+});
+
+test('MARC comparison cues both rows from either pane and keeps focus independent of hover', async t => {
+  const page = await comparison(t);
+  const active = page.locator('.marc-cued');
+  const expectCue = async value => {
+    assert.deepEqual(await active.evaluateAll(rows => rows.map(r => r.querySelector('.val').textContent)), [value, value]);
+  };
+  await page.locator('button[data-tab=left-items]').focus();
+  await field(page, 'right', 'SHARED').hover();
+  await expectCue('SHARED');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Enter');
+  await expectCue('SHARED');
+  for (const side of ['left', 'right']) {
+    const shared = field(page, side, 'SHARED');
+    await shared.locator('.t').hover();
+    await expectCue('SHARED');
+    await shared.locator('.sf').first().hover();
+    await expectCue('SHARED');
+    await field(page, 'left', 'EXTRA').hover();
+    assert.equal(await active.count(), 0);
+    await shared.focus();
+    await page.keyboard.press('Tab');
+    const near = field(page, side, 'ORDER');
+    assert.ok(await near.evaluate(r => r === document.activeElement && r.matches(':focus-visible')));
+    await expectCue('ORDER');
+    await near.locator('.sf').last().hover();
+    await page.mouse.move(0, 0);
+    await expectCue('ORDER');
+    await shared.hover();
+    assert.equal(await active.count(), 4);
+    await page.keyboard.press('Shift+Tab');
+    await expectCue('SHARED');
+    await page.mouse.move(0, 0);
+    await page.keyboard.press('Shift+Tab');
+    await expectCue('0316154075');
+    await page.locator('button[data-tab=' + side + '-items]').click();
+    assert.equal(await active.count(), 0);
+    await page.locator('button[data-tab=' + side + '-marc]').click();
+    const links = page.locator('#' + side + 'Div .val a');
+    for (const link of [links.first(), links.last()]) {
+      await link.focus();
+      assert.equal(await active.count(), 2);
+      await link.hover();
+      assert.equal(await active.count(), 2);
+      await page.mouse.move(0, 0);
+      assert.equal(await active.count(), 2);
+      await page.locator('button[data-tab=' + side + '-marc]').focus();
+      assert.equal(await active.count(), 0);
+    }
+  }
+});
+
+for (const colorScheme of ['light', 'dark', 'forced']) {
+  test('MARC comparison differences remain visible while cued in ' + colorScheme, async t => {
+    const page = await comparison(t, 'normal', colorScheme === 'forced' ? { forcedColors: 'active' } : { colorScheme });
+    const near = field(page, 'right', 'ORDER');
+    const before = await near.boundingBox();
+    await near.locator('.sf').last().hover();
+    assert.deepEqual(await near.boundingBox(), before);
+    const changed = near.locator('.marc-difference');
+    assert.equal(await changed.count(), 1);
+    assert.ok(await changed.evaluate(el => el.getClientRects().length > 1 &&
+      getComputedStyle(el).outlineStyle !== 'none' && getComputedStyle(el.closest('tr')).outlineStyle !== 'none'));
+    await checkGeometry(page);
+  });
+}
+
+test('MARC comparison preserves nested anchors, selection and focus in a changed value', async t => {
+  const page = await open(t);
+  await page.setExtraHTTPHeaders({ 'X-Test-Comparison': 'normal' });
+  // Only 856 and 001 currently render links. Exercise a linked note before comparison starts.
+  await page.route('**/review/1/2', async route => {
+    const response = await route.fetch();
+    const html = (await response.text()).replace('>Description A</span>',
+      '><a href="/resource/42" target="_blank" rel="noopener noreferrer">Description A</a></span>');
+    await route.fulfill({ response, body: html });
+  });
+  await page.goto('/review/1/2');
+  const link = page.locator('#leftDiv .marc-difference a');
+  await field(page, 'left', 'SHARED').focus();
+  await page.keyboard.press('Tab');
+  assert.ok(await link.evaluate(a => a === document.activeElement &&
+    getComputedStyle(a).textDecorationLine.includes('underline') && getComputedStyle(a).outlineStyle !== 'none'));
+  await link.evaluate(a => getSelection().selectAllChildren(a));
+  await page.setViewportSize({ width: 989, height: 700 });
+  await checkGeometry(page);
+  assert.equal(await page.evaluate(() => getSelection().toString()), 'Description A');
+  assert.equal(await page.locator('.marc-cued').count(), 2);
+  await checkNavigation(page, link, origin + '/resource/42', true);
+  const [popup] = await Promise.all([page.context().waitForEvent('page'), link.click({ modifiers: ['Control'] })]);
+  await popup.waitForURL('**/resource/42');
+  await popup.close();
 });
