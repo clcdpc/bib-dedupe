@@ -527,6 +527,37 @@ test('Encoded 856 links retain their text, attributes and navigation in both pan
   }
 });
 
+test('Only canonical IPv4 suffixes in IPv6 resource links allow navigation', async t => {
+  const page = await open(t, '/review/1/2', { extraHTTPHeaders: { 'X-Test-Resources': '1' } });
+  const original = page.url();
+  const requests = [];
+  await page.context().route(/^https:/, route => {
+    requests.push(route.request().url());
+    return route.fulfill({ body: 'Catalog' });
+  });
+  for (const url of ['https://[::ffff:192.0.2.09]/catalog', 'https://[::ffff:192.0.2.010]/catalog']) {
+    const values = page.locator('.sf .val').filter({ hasText: url });
+    assert.deepEqual(await values.allTextContents(), [url, url]);
+    assert.equal(await values.locator('a').count(), 0, url);
+    await values.first().click();
+  }
+  assert.deepEqual(requests, []);
+  assert.equal(page.context().pages().length, 1);
+  assert.equal(page.url(), original);
+
+  for (const [url, destination] of [
+    ['https://[::ffff:192.0.2.10]/catalog', 'https://[::ffff:c000:20a]/catalog'],
+    ['https://[::ffff:127.0.0.1]:8443/catalog', 'https://[::ffff:7f00:1]:8443/catalog'],
+    ['https://[::ffff:127.0.0.1]:443/Les%20Mis%c3%a9rables', 'https://[::ffff:7f00:1]/Les%20Mis%c3%a9rables']
+  ]) {
+    const links = page.getByRole('link', { name: url, exact: true });
+    assert.deepEqual(await links.allTextContents(), [url, url]);
+    assert.equal(await links.first().getAttribute('href'), url);
+    await checkNavigation(page, links.first(), destination);
+    assert.equal(requests.at(-1), destination);
+  }
+});
+
 test('Numeric 856 host labels rejected by the browser stay plain text', async t => {
   const page = await open(t, '/review/1/2', { extraHTTPHeaders: { 'X-Test-Resources': '1' } });
   for (const host of ['books.0xAB', 'books.0Xab.', 'books.0x', 'books.09', 'books.0xAB.example.org']) {

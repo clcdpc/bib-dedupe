@@ -84,10 +84,25 @@ namespace Clc.BibDedupe.Web
                 return uri.HostNameType switch
                 {
                     UriHostNameType.IPv4 => authority.SequenceEqual(uri.Host),
-                    UriHostNameType.IPv6 => authority.StartsWith("[") && authority.IndexOf(']') == authority.Length - 1,
+                    UriHostNameType.IPv6 => IsIPv6Host(authority),
                     UriHostNameType.Dns => IsDnsHost(authority.ToString()),
                     _ => false
                 };
+            }
+
+            private static bool IsIPv6Host(ReadOnlySpan<char> authority)
+            {
+                if (!authority.StartsWith("[") || authority.IndexOf(']') != authority.Length - 1)
+                    return false;
+
+                // Uri accepts some zero-prefixed IPv4 octets that browsers interpret differently.
+                if (!authority.Contains('.'))
+                    return true;
+
+                var octets = authority[(authority.LastIndexOf(':') + 1)..^1].ToString().Split('.');
+                return octets.Length == 4 && octets.All(octet =>
+                    (octet.Length == 1 || !octet.StartsWith('0')) &&
+                    byte.TryParse(octet, NumberStyles.None, CultureInfo.InvariantCulture, out _));
             }
 
             // .NET 8's IsWellFormedOriginalString can reject %20 alongside escaped UTF-8.

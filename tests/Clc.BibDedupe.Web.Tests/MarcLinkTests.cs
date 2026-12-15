@@ -76,6 +76,13 @@ public class MarcLinkTests
     [DataRow("https://catalog.example.org/Caf%c3%A9?q=a%2fb%3F&b=1&q=%25#end")]
     [DataRow("http://bücher.example:8080/Caf%C3%A9")]
     [DataRow("https://[::ffff:127.0.0.1]:443/Les%20Mis%c3%a9rables")]
+    [DataRow("https://[::ffff:192.0.2.10]/catalog")]
+    [DataRow("https://[::ffff:192.0.2.0]/catalog")]
+    [DataRow("https://[::ffff:192.0.2.255]/catalog")]
+    [DataRow("https://[::ffff:127.0.0.1]:8443/catalog")]
+    [DataRow("https://[0:0:0:0:0:ffff:192.0.2.10]/catalog")]
+    [DataRow("https://[::1]/catalog")]
+    [DataRow("https://[2001:db8::1]/catalog")]
     [DataRow("https://books.example.org/catalog")]
     [DataRow("https://books123.example.org/catalog")]
     [DataRow("https://books.0xAB.example.org/catalog")]
@@ -105,6 +112,20 @@ public class MarcLinkTests
     [DataRow("0x7f000001")]
     [DataRow("127.1")]
     [DataRow("127.0.0.256")]
+    [DataRow("[::ffff:192.0.2.09]")]
+    [DataRow("[::ffff:192.0.2.010]")]
+    [DataRow("[::ffff:192.0.2.00]")]
+    [DataRow("[::ffff:192.00.2.10]")]
+    [DataRow("[::ffff:0192.0.2.10]")]
+    [DataRow("[::ffff:192.0.02.10]")]
+    [DataRow("[::ffff:192.0.2.256]")]
+    [DataRow("[::ffff:192.0.2.010]:8443")]
+    [DataRow("[::ffff:192.0.10]")]
+    [DataRow("[::ffff:192.0.2.10.1]")]
+    [DataRow("[::ffff:192..2.10]")]
+    [DataRow("[::ffff:192.0.2.0xA]")]
+    [DataRow("[::ffff:192.0.2.\u0661]")]
+    [DataRow("[2001:db8::010.0.2.10]")]
     [DataRow("[::1/64]")]
     [DataRow("[::1]extra")]
     [DataRow("[::1]]")]
@@ -118,6 +139,8 @@ public class MarcLinkTests
         var value = doc.QuerySelectorAll(".sf > .val").Single();
         Assert.AreEqual(url, value.TextContent);
         Assert.AreEqual(0, value.ChildElementCount);
+        Assert.AreEqual(1, value.Attributes.Length);
+        Assert.IsNull(doc.QuerySelector("a"));
     }
 
     [TestMethod]

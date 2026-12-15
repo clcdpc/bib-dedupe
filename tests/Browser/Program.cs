@@ -114,6 +114,11 @@ sealed class BrowserRecordLoader(TestFileRecordLoader samples, IHttpContextAcces
                 Subfield("u", "https://books.0Xab./catalog"),
                 Subfield("u", "https://books.0x/catalog"),
                 Subfield("u", "https://books.09/catalog"),
+                Subfield("u", "https://[::ffff:192.0.2.09]/catalog"),
+                Subfield("u", "https://[::ffff:192.0.2.010]/catalog"),
+                Subfield("u", "https://[::ffff:192.0.2.10]/catalog"),
+                Subfield("u", "https://[::ffff:127.0.0.1]:8443/catalog"),
+                Subfield("u", "https://[::ffff:127.0.0.1]:443/Les%20Mis%c3%a9rables"),
                 Subfield("u", "https://books.0xAB.example.org/catalog")));
         data.BibXml = xml.ToString();
     }
