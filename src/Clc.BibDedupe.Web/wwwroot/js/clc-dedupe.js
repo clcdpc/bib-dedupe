@@ -620,7 +620,7 @@
         }
         leftBody.replaceChildren(...alignedRows.map(rows => rows[0]));
         rightBody.replaceChildren(...alignedRows.map(rows => rows[1]));
-        syncRowHeights();
+        syncRowHeights(leftDiv);
     }
 
     function updateCue(type, target) {
@@ -642,9 +642,20 @@
         pane.addEventListener('focusout', e => updateCue('focus', e.relatedTarget));
     }
 
-    function syncRowHeights(source = leftDiv) {
+    const scrollPositions = new Map([[leftDiv, {}], [rightDiv, {}]]);
+
+    function applyScroll(pane, axis, value) {
+        if (pane[axis] !== value) pane[axis] = value;
+        // The browser may clamp or round the requested coordinate.
+        scrollPositions.get(pane)[axis] = pane[axis];
+    }
+
+    function syncRowHeights(source) {
         if (!leftDiv.clientWidth || !rightDiv.clientWidth) return;
-        const top = source.scrollTop;
+        // On resize, preserve pending vertical input and leave horizontal scrolling
+        // alone. On tab restoration the pane that stayed visible supplies both axes.
+        const rightMoved = rightDiv.scrollTop !== scrollPositions.get(rightDiv).scrollTop;
+        const top = (source ?? (rightMoved ? rightDiv : leftDiv)).scrollTop;
         // Batch writes and reads. offsetHeight can round down below a cell's
         // natural minimum, accumulating a fraction of a pixel per visual row.
         for (const [a, b] of alignedRows) a.style.height = b.style.height = '';
@@ -653,14 +664,35 @@
         alignedRows.forEach(([a, b], i) => {
             a.style.height = b.style.height = heights[i] + 'px';
         });
-        leftDiv.scrollTop = rightDiv.scrollTop = top;
+        for (const pane of [leftDiv, rightDiv]) {
+            applyScroll(pane, 'scrollTop', top);
+            if (source) applyScroll(pane, 'scrollLeft', source.scrollLeft);
+        }
     }
 
     function bindScrollSync(a, b) {
+        // An already visible focus target needs no native scroll. Cancel any
+        // pending movement from the previous pane before it can hide the pair.
+        a.addEventListener('focusin', e => {
+            if (pairs.has(e.target.closest('tr')) && b.clientWidth &&
+                b.scrollTop !== scrollPositions.get(b).scrollTop) {
+                applyScroll(b, 'scrollTop', a.scrollTop);
+            }
+        });
         a.addEventListener('scroll', () => {
             if (!a.clientWidth || !b.clientWidth) return;
-            if (b.scrollTop !== a.scrollTop) b.scrollTop = a.scrollTop;
-            if (b.scrollLeft !== a.scrollLeft) b.scrollLeft = a.scrollLeft;
+            // Scroll events can be delayed or coalesced. Only forward axes that
+            // have moved since we last read or set this pane's position.
+            const position = scrollPositions.get(a);
+            for (const axis of ['scrollTop', 'scrollLeft']) {
+                const value = a[axis];
+                if (value === position[axis]) continue;
+                position[axis] = value;
+                // Focus may already have scrolled the opposite pane. Let its
+                // queued event propagate that newer movement.
+                if (b[axis] !== scrollPositions.get(b)[axis]) continue;
+                applyScroll(b, axis, value);
+            }
         });
     }
 

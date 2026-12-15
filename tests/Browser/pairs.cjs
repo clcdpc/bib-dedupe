@@ -940,6 +940,207 @@ test('MARC comparison keeps wrapped fields aligned through resize, hidden tabs a
   }
 });
 
+// A correct first frame can still be undone by the other pane's queued scroll.
+async function settledScroll(page) {
+  return page.evaluate(async () => {
+    let previous, stable = 0;
+    for (let frame = 0; frame < 120; frame++) {
+      await new Promise(requestAnimationFrame);
+      const positions = [leftDiv, rightDiv].map(p => [p.scrollLeft, p.scrollTop]);
+      const current = JSON.stringify(positions);
+      stable = current === previous ? stable + 1 : 0;
+      if (stable === 4) return positions;
+      previous = current;
+    }
+    throw new Error('MARC scrolling did not settle at ' + previous);
+  });
+}
+
+async function checkScroll(page, y) {
+  assert.deepEqual(await settledScroll(page), [[0, y], [0, y]]);
+  assert.deepEqual(await checkGeometry(page), [y, y]);
+}
+
+const shortViewport = { width: 600, height: 305 };
+
+for (const side of ['left', 'right']) {
+  test('MARC scroll preserves twelve consecutive steps from ' + side, async t => {
+    const page = await comparison(t, 'normal', { viewport: shortViewport });
+    const pane = page.locator('#' + side + 'Div');
+    await checkScroll(page, 0);
+    await pane.evaluate(async p => {
+      for (let i = 0; i < 12; i++) {
+        p.scrollTop += 100;
+        await new Promise(requestAnimationFrame);
+      }
+    });
+    await checkScroll(page, 1200);
+  });
+
+  test('MARC scroll preserves rapid wheel movement and reversal from ' + side, async t => {
+    const page = await comparison(t, 'normal', { viewport: shortViewport });
+    const pane = page.locator('#' + side + 'Div');
+    assert.ok(await pane.evaluate(p => p.scrollHeight - p.clientHeight > 2000));
+    await pane.hover();
+    for (let i = 0; i < 20; i++) await page.mouse.wheel(0, 100);
+    await checkScroll(page, 2000);
+    for (let i = 0; i < 19; i++) await page.mouse.wheel(0, -100);
+    await checkScroll(page, 100);
+    await page.mouse.wheel(0, -100);
+    await checkScroll(page, 0);
+  });
+
+  test('MARC keyboard scrolling keeps both cued rows visible from ' + side, async t => {
+    const page = await comparison(t, 'normal', { viewport: shortViewport });
+    const pane = page.locator('#' + side + 'Div');
+    const stops = pane.locator('tr[tabindex], a[href]');
+    const verify = async index => {
+      await settledScroll(page);
+      await checkGeometry(page);
+      const result = await stops.nth(index).evaluate(stop => {
+        const index = stop.closest('tr').rowIndex;
+        const rows = [leftDiv, rightDiv].map(p => {
+          const row = p.querySelector('table').rows[index];
+          const box = row.getBoundingClientRect();
+          const top = p.getBoundingClientRect().top + p.clientTop;
+          const visible = Math.min(box.bottom, top + p.clientHeight) - Math.max(box.top, top);
+          return { cued: row.matches('.marc-cued'), visible, height: box.height };
+        });
+        return { focused: document.activeElement === stop, index, rows };
+      });
+      assert.ok(result.focused && result.rows.every(r => r.cued && r.visible >= Math.min(10, r.height)),
+        JSON.stringify(result));
+    };
+    await stops.first().focus();
+    await pane.hover();
+    await page.mouse.wheel(0, 100);
+    await checkScroll(page, 100);
+    await page.mouse.move(0, 0);
+    // Cross the nested 001 link, wrapped ORDER and 244 unpaired fields to the first 856.
+    for (let i = 0; i < 8; i++) await page.keyboard.press('Tab');
+    await verify(8);
+    await page.keyboard.press('Tab');
+    await verify(9);
+    for (let i = 0; i < 8; i++) await page.keyboard.press('Shift+Tab');
+    await verify(1);
+
+    const other = side === 'left' ? 'right' : 'left';
+    await page.locator('button[data-tab=' + other + '-items]').click();
+    await page.setViewportSize({ width: 390, height: 350 });
+    await page.locator('button[data-tab=' + other + '-marc]').click();
+    await stops.nth(6).focus();
+    await page.keyboard.press('Tab');
+    await verify(7);
+    // Force the next native focus scroll while the first one's echo can still be pending.
+    await page.setViewportSize(shortViewport);
+    await stops.first().focus();
+    await settledScroll(page);
+    await pane.evaluate(async p => {
+      const stops = p.querySelectorAll('tr[tabindex], a[href]');
+      stops[7].focus();
+      await new Promise(requestAnimationFrame);
+      stops[8].focus();
+    });
+    await verify(8);
+    await page.keyboard.press('Shift+Tab');
+    await verify(7);
+
+    // Both panes can have a pending native scroll when focus switches sides.
+    const switchFocus = () => page.evaluate(side => {
+      const other = side === 'left' ? rightDiv : leftDiv;
+      const pane = side === 'left' ? leftDiv : rightDiv;
+      other.querySelector('tr:last-child a').focus();
+      pane.querySelector('tr[tabindex]').focus();
+    }, side);
+    await switchFocus();
+    await verify(0);
+    // Repeat with the leader already visible, so it needs no native scroll event.
+    await switchFocus();
+    await verify(0);
+  });
+}
+
+test('MARC scroll alternates panes across resize, Items restoration and content bounds', async t => {
+  const page = await comparison(t, 'normal', { viewport: { width: 1600, height: 650 } });
+  await page.setViewportSize({ width: 989, height: 460 });
+  await checkScroll(page, 0);
+  const alternate = () => page.evaluate(async () => {
+    for (const pane of [leftDiv, rightDiv, leftDiv, rightDiv]) {
+      pane.scrollTop += 100;
+      await new Promise(requestAnimationFrame);
+    }
+  });
+  await alternate();
+  await checkScroll(page, 400);
+  await page.locator('button[data-tab=left-items]').click();
+  await page.setViewportSize(shortViewport);
+  await page.locator('#rightDiv').evaluate(p => { p.scrollTop = 900; });
+  await page.locator('button[data-tab=left-marc]').click();
+  await checkScroll(page, 900);
+  await alternate();
+  await checkScroll(page, 1300);
+  // Recalculate twice before either scroll event runs, then move the restored pane.
+  await page.evaluate(() => {
+    for (const y of [1400, 1500]) {
+      leftDiv.scrollTop = y;
+      window.dispatchEvent(new Event('resize'));
+    }
+    rightDiv.scrollTop += 100;
+  });
+  await checkScroll(page, 1600);
+  await page.evaluate(() => {
+    rightDiv.scrollTop += 100;
+    window.dispatchEvent(new Event('resize'));
+  });
+  await checkScroll(page, 1700);
+  const end = await page.evaluate(() => {
+    leftDiv.scrollTop = leftDiv.scrollHeight;
+    return leftDiv.scrollTop;
+  });
+  assert.ok(end > 2000);
+  await checkScroll(page, end);
+  await page.locator('#rightDiv').hover();
+  await page.mouse.wheel(0, -100);
+  await checkScroll(page, end - 100);
+});
+
+test('MARC scroll preserves both axes when the other pane clamps a fractional request', async t => {
+  const page = await comparison(t, 'normal', { viewport: shortViewport });
+  // Give the normally wrapping tables different horizontal scroll ranges.
+  await page.addStyleTag({ content: '#leftDiv::after, #rightDiv::after { content: ""; display: block; width: 800px }' +
+    '#rightDiv::after { width: 350px }' });
+  const limit = await page.evaluate(() => {
+    rightDiv.scrollLeft = rightDiv.scrollWidth;
+    const max = rightDiv.scrollLeft;
+    rightDiv.scrollLeft = 0;
+    return max;
+  });
+  await settledScroll(page);
+  const [x, y] = await page.evaluate(() => {
+    leftDiv.scrollTo(250.5, 410.75);
+    return [leftDiv.scrollLeft, leftDiv.scrollTop];
+  });
+  assert.ok(x > limit && limit > 0);
+  assert.deepEqual(await settledScroll(page), [[x, y], [limit, y]]);
+  await page.evaluate(() => { rightDiv.scrollTop = 600; });
+  assert.deepEqual(await settledScroll(page), [[x, 600], [limit, 600]]);
+  await page.evaluate(() => { rightDiv.scrollTo(20, 250); });
+  assert.deepEqual(await settledScroll(page), [[20, 250], [20, 250]]);
+
+  // Reverse the ranges. Resizing must not treat a clamped left pane as the source.
+  await page.addStyleTag({ content: '#leftDiv::after { width: 350px } #rightDiv::after { width: 800px }' });
+  await page.evaluate(() => { rightDiv.scrollLeft = 250; });
+  assert.deepEqual(await settledScroll(page), [[limit, 250], [250, 250]]);
+  await page.setViewportSize({ width: 599, height: 306 });
+  assert.equal((await settledScroll(page))[1][0], 250);
+  await page.evaluate(() => {
+    leftDiv.scrollTop = 1000;
+    rightDiv.scrollLeft = 30;
+    window.dispatchEvent(new Event('resize'));
+  });
+  assert.deepEqual(await settledScroll(page), [[30, 1000], [30, 1000]]);
+});
+
 test('MARC comparison stays aligned when synchronizing heights introduces a scrollbar', async t => {
   // Let the natural tables fit, but make the 254 synchronized rows overflow.
   // Headless Chromium otherwise hides the scrollbar that changes the wrapping width.
