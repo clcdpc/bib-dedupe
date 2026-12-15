@@ -63,7 +63,9 @@ public class PapiRecordLoaderTests
     private static PapiClient Client(string json, int status = 200) =>
         new(new HttpClient(new ResponseHandler(json, status)), null)
         {
-            Hostname = "https://example.invalid", AccessID = "fixture", AccessKey = "fixture"
+            Hostname = "https://example.invalid",
+            AccessID = "fixture",
+            AccessKey = "fixture"
         };
 
     private sealed class ResponseHandler(string json, int status) : HttpMessageHandler

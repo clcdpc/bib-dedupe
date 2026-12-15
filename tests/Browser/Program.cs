@@ -69,7 +69,7 @@ app.MapGet("/resource/{id:int}", (int id) => $"Resource {id}");
 app.MapDefaultControllerRoute();
 app.Run("http://127.0.0.1:5180");
 
-sealed class BrowserFlags : IDeletionReviewFlagStore
+sealed class BrowserFlags(IHttpContextAccessor accessor) : IDeletionReviewFlagStore
 {
     private readonly Dictionary<(string Email, int Bib), DeletionReviewFlag> flags = new();
 
@@ -88,7 +88,10 @@ sealed class BrowserFlags : IDeletionReviewFlagStore
         lock (flags)
             flags.TryAdd((email, bibId), new DeletionReviewFlag
             {
-                BibId = bibId, Title = title, Version = Guid.NewGuid().ToByteArray(), CreatedAt = DateTimeOffset.UtcNow
+                BibId = bibId,
+                Title = accessor.HttpContext!.Request.Headers.ContainsKey("X-Test-No-Title") ? null : title,
+                Version = Guid.NewGuid().ToByteArray(),
+                CreatedAt = DateTimeOffset.UtcNow
             });
         return Task.CompletedTask;
     }

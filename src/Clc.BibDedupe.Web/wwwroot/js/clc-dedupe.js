@@ -398,10 +398,20 @@
 
     document.querySelectorAll('[data-flag-token]').forEach(button => {
         const status = button.parentElement.querySelector('[role="status"]');
+        function showStatus(message, saved = false) {
+            // A wrapped message can toggle the page scrollbar without a window resize.
+            const width = page.clientWidth;
+            const moveFocus = saved && document.activeElement === button;
+            if (saved) button.remove();
+            status.textContent = message;
+            if (moveFocus) status.focus({ preventScroll: true });
+            if (page.clientWidth !== width) syncRowHeights();
+        }
+
         button.addEventListener('click', async () => {
-            if (button.disabled) return;
-            button.disabled = true;
-            status.textContent = '';
+            if (button.getAttribute('aria-disabled') === 'true') return;
+            button.setAttribute('aria-disabled', 'true');
+            showStatus('');
             const failure = 'Unable to confirm the flag. Refresh Review and try again.';
             try {
                 const response = await fetch(page.dataset.flagUrl, {
@@ -416,15 +426,14 @@
                 });
                 const result = await response.json();
                 if (response.ok && result.flagged === true) {
-                    button.remove();
-                    status.textContent = 'Flagged for deletion review';
+                    showStatus('Flagged for deletion review', true);
                     return;
                 }
-                status.textContent = result.error || failure;
+                showStatus(result.error || failure);
             } catch {
-                status.textContent = failure;
+                showStatus(failure);
             }
-            button.disabled = false;
+            button.removeAttribute('aria-disabled');
         });
     });
 

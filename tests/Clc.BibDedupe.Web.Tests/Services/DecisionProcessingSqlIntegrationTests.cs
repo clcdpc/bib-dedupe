@@ -54,9 +54,14 @@ public class DecisionProcessingSqlIntegrationTests
         Assert.AreEqual(10, original.BibId);
         Assert.IsNull(original.Title);
         Assert.AreNotEqual(default, original.CreatedAt);
+        (await flags.GetFlaggedIdsAsync(Reviewer, 10, 20)).Should().Equal(10);
+        (await flags.GetFlaggedIdsAsync(Reviewer, 30, 10)).Should().Equal(10);
+        (await flags.GetFlaggedIdsAsync(Reviewer, 30, 40)).Should().BeEmpty();
         await flags.SaveAsync(Reviewer, 10, "other pair");
         Assert.IsFalse(await flags.RemoveAsync(OtherReviewer, 10, original.Version));
         Assert.IsTrue(await flags.RemoveAsync(Reviewer, 10, original.Version));
+        (await flags.GetFlaggedIdsAsync(Reviewer, 10, 20)).Should().BeEmpty();
+        (await flags.GetFlaggedIdsAsync(OtherReviewer, 10, 20)).Should().Equal(10);
         Assert.IsFalse(await flags.RemoveAsync(Reviewer, 10, original.Version));
         await flags.SaveAsync(Reviewer, 10, "replacement");
         await Task.WhenAll(Save(Reviewer), flags.RemoveAsync(Reviewer, 10, original.Version));

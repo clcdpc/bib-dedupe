@@ -1263,6 +1263,8 @@ async function checkFlagLayout(page) {
     await page.setViewportSize({ width, height: width === 320 ? 230 : 650 });
     await checkGeometry(page);
     await checkTabLabels(page);
+    const heights = await page.locator('.record-tabs').evaluateAll(tabs => tabs.map(t => t.getBoundingClientRect().height));
+    assert.equal(heights[0], heights[1]);
     assert.ok(await page.locator('.tab-buttons').evaluateAll(bars =>
       bars.every(b => b.scrollWidth <= b.clientWidth && b.scrollHeight <= b.clientHeight)));
   }
@@ -1278,7 +1280,7 @@ for (const [left, right] of [['empty', 'items'], ['failed', 'empty'], ['empty', 
     }
     await checkFlagLayout(page);
     for (const id of [1, 2]) {
-      if (![left, right].includes('empty') || [left, right][id - 1] !== 'empty') continue;
+      if ([left, right][id - 1] !== 'empty') continue;
       await page.setViewportSize({ width: 989, height: 550 });
       await page.locator('#leftDiv').evaluate(p => { p.scrollTop = 243; });
       await page.waitForFunction(() => rightDiv.scrollTop === 243);
@@ -1288,6 +1290,7 @@ for (const [left, right] of [['empty', 'items'], ['failed', 'empty'], ['empty', 
       assert.ok(await button.evaluate(b => document.activeElement === b && getComputedStyle(b).outlineStyle !== 'none'));
       await page.keyboard.press('Enter');
       await flagStatus(page, id).waitFor();
+      assert.ok(await flagStatus(page, id).evaluate(s => s === document.activeElement));
       assert.deepEqual(await checkGeometry(page), [243, 243]);
       assert.equal(new URL(page.url()).pathname, '/review/1/2');
       if (id === 1 && right === 'empty') assert.equal(await flagButton(page, 2).count(), 1);
@@ -1322,6 +1325,7 @@ test('deletion review stays independent through re-review, removal and submissio
   await page.goto(path);
   await flagStatus(page, 1).waitFor();
   assert.equal(await page.locator('.page').getAttribute('data-re-review'), 'true');
+  await page.setExtraHTTPHeaders({ ...headers, 'X-Test-No-Title': '1' });
   await flagButton(page, 2).click();
   await flagStatus(page, 2).waitFor();
   await page.goto('/library/Decisions');
@@ -1343,6 +1347,7 @@ test('deletion review stays independent through re-review, removal and submissio
   await page.reload();
   assert.equal(await section.locator('a').count(), 0);
   assert.match(await section.innerText(), /Bib 2/);
+  assert.doesNotMatch(await section.innerText(), /Right Title/);
   await section.getByRole('button', { name: /Remove .*Bib 2$/ }).click();
   await page.getByText('Removed the deletion-review flag for Bib 2.').waitFor();
   assert.equal(await section.count(), 0);
@@ -1380,8 +1385,9 @@ test('deletion review POST requires authorization, antiforgery and the rendered 
 
 test('deletion review reports changed holdings in one pane and preserves geometry', async t => {
   const headers = flagHeaders('empty', 'empty');
-  const page = await browser.newPage({ baseURL: origin, extraHTTPHeaders: headers });
-  t.after(() => page.close());
+  const instance = await engine.launch(engine === chromium ? { ignoreDefaultArgs: ['--hide-scrollbars'] } : {});
+  t.after(() => instance.close());
+  const page = await instance.newPage({ baseURL: origin, extraHTTPHeaders: headers, viewport: { width: 390, height: 200 } });
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   page.on('console', m => {
@@ -1389,11 +1395,18 @@ test('deletion review reports changed holdings in one pane and preserves geometr
       errors.push(m.text());
   });
   await page.goto('/review/1/2');
+  // Leave just enough room for the headers. An error can introduce a page scrollbar
+  // without a window resize, changing the wrapping width of both MARC tables.
+  const minimum = await page.locator('.page').evaluate(p => p.scrollHeight);
+  await page.setViewportSize({ width: 390, height: minimum + 1 });
+  await checkGeometry(page);
   for (const [value, text] of [['items', 'now has items'], ['failed', 'could not be verified']]) {
     await page.setExtraHTTPHeaders({ ...headers, 'X-Test-Holdings-1': value });
-    await flagButton(page, 1).click({ timeout: 5000 });
+    await flagButton(page, 1).press('Enter', { timeout: 5000 });
     await page.getByText(text).waitFor({ timeout: 5000 });
+    assert.ok(await flagButton(page, 1).evaluate(b => b === document.activeElement));
     assert.equal(await flagStatus(page, 1).count(), 0);
+    await checkGeometry(page);
     await checkFlagLayout(page);
   }
   await flagButton(page, 2).click();

@@ -42,8 +42,11 @@ public class PapiRecordLoader(IPapiClient papi) : IRecordLoader
         try
         {
             var response = papi.HoldingsGet(bibId);
-            if (response is { Exception: null, Response: { StatusCode: HttpStatusCode.OK, IsSuccessStatusCode: true } http,
-                    Data: { BibHoldingsGetRows: { } rows } data } &&
+            if (response is
+                {
+                    Exception: null, Response: { StatusCode: HttpStatusCode.OK, IsSuccessStatusCode: true } http,
+                    Data: { BibHoldingsGetRows: { } rows } data
+                } &&
                 string.IsNullOrWhiteSpace(data.ErrorMessage) && rows.All(row => row is not null) &&
                 (data.PAPIErrorCode == 0 || data.PAPIErrorCode == rows.Count) &&
                 CompleteResponse(http.Content, data.PAPIErrorCode, rows.Count))
