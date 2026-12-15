@@ -6,6 +6,8 @@ namespace Clc.BibDedupe.Web.Services;
 
 public class TestFileRecordLoader : IRecordLoader
 {
+    public HoldingsOutcome CheckHoldings(int bibId) => HoldingsOutcome.Unknown;
+
     private readonly string leftXml;
     private readonly string rightXml;
     private readonly Random rng = new();
