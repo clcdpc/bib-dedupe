@@ -65,6 +65,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (typeof filterForm.requestSubmit === 'function') {
         filterForm.requestSubmit();
       } else {
+        window.pendingDecisions.allowOnce(filterForm.action);
         filterForm.submit();
       }
     });

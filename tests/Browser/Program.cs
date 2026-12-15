@@ -15,8 +15,14 @@ var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 });
 builder.WebHost.UseStaticWebAssets();
 builder.Services.AddControllersWithViews();
-builder.Services.AddAuthentication("Test").AddCookie("Test", options =>
+builder.Services.AddAuthentication("Cookies").AddCookie("Cookies", options =>
 {
+    // Exercise AccountController's actual sign-out POST without an external identity provider.
+    options.Events.OnSigningOut = context =>
+    {
+        context.HttpContext.Session.SetString("SignedOut", "true");
+        return Task.CompletedTask;
+    };
     options.Events.OnRedirectToLogin = context => { context.Response.StatusCode = 401; return Task.CompletedTask; };
     options.Events.OnRedirectToAccessDenied = context => { context.Response.StatusCode = 403; return Task.CompletedTask; };
 });
@@ -57,7 +63,9 @@ app.UseSession();
 app.Use(async (context, next) =>
 {
     var email = context.Request.Headers["X-Test-Reviewer"].FirstOrDefault() ?? "reviewer@example.test";
-    if (email != "anonymous")
+    if (context.Request.Headers.ContainsKey("X-Test-Login"))
+        context.Session.Remove("SignedOut");
+    if (email != "anonymous" && context.Session.GetString("SignedOut") is null)
         context.User = new ClaimsPrincipal(new ClaimsIdentity(
             [new Claim(ClaimTypes.Email, email), new Claim(ClaimTypes.Role, email == "denied" ? "Guest" : "Reviewer")],
             "BrowserTest"));

@@ -7,6 +7,7 @@
 @{
     var email = Context.User.GetEmail();
     var decisionCount = await DecisionStore.CountAsync(email);
+    var pendingCount = decisionCount == 0 ? 0 : await DecisionStore.CountPendingAsync(email);
     var currentPair = await CurrentPairStore.GetAsync(email);
     var matchPoints = (ViewData["MatchPoints"] as IEnumerable<PairMatch>)?.ToList();
     var matchSummaryTitle = ViewData["MatchSummaryTitle"] as string ?? "Match Types";
@@ -18,16 +19,16 @@
 <nav class="menu@(showSummary ? " menu--with-summary" : string.Empty)">
     <div class="menu-content">
         <div class="menu-links">
-            <a asp-controller="Pairs" asp-action="Index">Pair List</a>
-            <a asp-controller="Decisions" asp-action="Index">Decisions <span class="badge">@decisionCount</span></a>
-            <a asp-controller="Decisions" asp-action="Batches">Batch History</a>
+            <a data-app-nav asp-controller="Pairs" asp-action="Index">Pair List</a>
+            <a data-app-nav asp-controller="Decisions" asp-action="Index">Decisions <span class="badge">@decisionCount</span></a>
+            <a data-app-nav asp-controller="Decisions" asp-action="Batches">Batch History</a>
             @if (currentPair is null)
             {
                 <span class="disabled" data-current-pair="true" aria-disabled="true">Current Pair</span>
             }
             else
             {
-                <a asp-controller="Review" asp-action="Index" asp-route-leftBibId="@currentPair.LeftBibId" asp-route-rightBibId="@currentPair.RightBibId" data-current-pair="true">Current Pair</a>
+                <a data-app-nav asp-controller="Review" asp-action="Index" asp-route-leftBibId="@currentPair.LeftBibId" asp-route-rightBibId="@currentPair.RightBibId" data-current-pair="true">Current Pair</a>
             }
         </div>
         @if (showSummary)
@@ -54,8 +55,29 @@
         }
     </div>
     <div class="menu-signout">
-        <form asp-controller="Account" asp-action="SignOut" method="post">
+        <form asp-controller="Account" asp-action="SignOut" method="post" id="signout-form"
+              data-pending-count="@pendingCount" data-count-url="@Url.Action("PendingCount", "Decisions")"
+              data-app-base="@Url.Content("~/")">
             <button type="submit" class="signout">Sign out</button>
         </form>
     </div>
 </nav>
+<div class="modal" id="signout-modal" tabindex="-1" aria-labelledby="signout-title"
+     aria-describedby="signout-message signout-saved" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title h5" id="signout-title">Sign out with pending decisions?</h2>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <p id="signout-message" aria-live="polite"></p>
+                <p class="mb-0" id="signout-saved">Your decisions will remain saved in your queue when you sign back in.</p>
+            </div>
+            <div class="modal-footer">
+                <a data-app-nav class="btn btn-primary" asp-controller="Decisions" asp-action="Index">Review decisions</a>
+                <button type="button" class="btn btn-secondary" id="signout-anyway">Sign out anyway</button>
+            </div>
+        </div>
+    </div>
+</div>

@@ -316,7 +316,7 @@ function showActionToast(data) {
     if (data.reviewUrl) {
         reviewButton.addEventListener('click', () => {
             clearTimeout(hideTimer);
-            window.location.href = data.reviewUrl;
+            window.pendingDecisions.navigate(data.reviewUrl);
         });
     } else {
         reviewButton.disabled = true;

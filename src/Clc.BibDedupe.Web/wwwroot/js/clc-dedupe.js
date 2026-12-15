@@ -280,7 +280,7 @@
         if (data.reviewUrl) {
             reviewButton.addEventListener('click', () => {
                 clearTimeout(hideTimer);
-                window.location.href = data.reviewUrl;
+                window.pendingDecisions.navigate(data.reviewUrl);
             });
         } else {
             reviewButton.disabled = true;
@@ -572,10 +572,12 @@
                 const data = await response.json().catch(() => ({}));
                 if (!response.ok) {
                     const message = data.error || 'Unable to save this decision. Remove any conflicting merges and try again.';
+                    window.pendingDecisions.changed();
                     window.alert(message);
                     setButtonsLocked(false);
                     return;
                 }
+                window.pendingDecisions.changed('saved');
                 const badge = document.querySelector('.menu .badge');
                 if (badge && !data.reReview) {
                     badge.textContent = (parseInt(badge.textContent || '0', 10) + 1).toString();
@@ -599,8 +601,9 @@
                     target: data.reReview ? 'list' : 'review'
                 });
                 const nextUrl = data.nextPairUrl || reviewUrl || window.location.href;
-                window.location.href = nextUrl;
+                window.pendingDecisions.navigate(nextUrl);
             } catch (err) {
+                window.pendingDecisions.changed();
                 console.error(err);
                 setButtonsLocked(false);
             }

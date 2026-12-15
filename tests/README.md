@@ -48,6 +48,33 @@ To run the same checks in Firefox, install it with the Playwright CLI and set
 `$env:BROWSER = 'firefox'` before running the Node command. The touch test uses Chromium's
 DevTools Protocol and is skipped in Firefox. Stop the host with Ctrl+C after testing.
 
+### Pending decision warnings
+
+Run `node tests/Browser/warnings.cjs` with the same host and browser settings.
+The fixture signs out through the application's antiforgery-protected POST and uses
+a test-only identity on the next login. The tests use real keyboard input and browser
+dialog events for close and reload. They do not depend on the browser's wording.
+
+The menu badge counts all queue rows. The warning counts only the signed-in reviewer's
+unsubmitted rows. A reservation covers the entire queue until the batch completes or
+fails. Any remaining rows then count again. Flags and batch history are separate.
+The sample-data session store partitions its queue by reviewer and has no reservations.
+
+Review and the shared layout start with a server count. Queue actions notify other tabs
+through a PathBase-specific BroadcastChannel carrying only an invalidation. Each tab
+reads its own uncached count, also on focus, return to visibility, history restoration
+and before sign-out. A visible tab checks once a minute for background recovery or
+missed notifications. Changes can take until the next successful check to appear.
+A failed check preserves the last known state and offers both sign-out choices.
+
+Only a positive count installs the [native beforeunload warning](https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event).
+The browser controls the wording, may require prior interaction, and may skip the
+prompt on mobile or during OS termination. Refresh, Back, Forward and address-bar
+navigation can trigger the same prompt as closing a tab. Firefox may exclude a page
+with this listener from its back-forward cache. Mark same-tab application links and
+forms with `data-app-nav` and use `pendingDecisions.navigate` for scripted navigation.
+Keep the path check in sync with the corresponding MVC routes.
+
 ### MARC comparison rules and coverage
 
 Run `node --test tests/Browser/marc.test.cjs` without a browser or server for the matching

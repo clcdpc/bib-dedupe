@@ -256,6 +256,12 @@ body {
   }
 }
 
+/* Keep a recent save or copy notification from covering the sign-out actions. */
+body:has(#signout-modal.show) .action-toast-container,
+body:has(#signout-modal.show) .action-toast-container-position {
+  visibility: hidden;
+}
+
 .action-toast-container {
   position: fixed;
   top: 16px;

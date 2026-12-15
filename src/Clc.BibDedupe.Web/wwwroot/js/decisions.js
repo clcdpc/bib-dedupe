@@ -166,15 +166,18 @@ document.addEventListener('DOMContentLoaded', () => {
         });
 
         if (!response.ok) {
+          window.pendingDecisions.changed();
           const data = await response.json().catch(() => ({}));
           const message = data.error || 'Unable to submit decisions at this time.';
           showSubmissionError(message);
           return;
         }
 
+        window.pendingDecisions.changed('submitted');
         modal.hide();
         window.location.reload();
       } catch (err) {
+        window.pendingDecisions.changed();
         console.error(err);
         showSubmissionError('An unexpected error occurred.');
       } finally {
@@ -223,6 +226,7 @@ document.addEventListener('DOMContentLoaded', () => {
         console.error(err);
         setError(errorAlert, 'Unable to remove this decision.');
       } finally {
+        await window.pendingDecisions.changed();
         pending = false;
         updateControls();
       }
