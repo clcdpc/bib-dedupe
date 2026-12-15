@@ -103,6 +103,10 @@ sealed class BrowserRecordLoader(TestFileRecordLoader samples, IHttpContextAcces
         if (accessor.HttpContext!.Request.Headers.TryGetValue("X-Test-Comparison", out var orientation))
         {
             var first = extraField != (orientation == "reverse");
+            var counts = accessor.HttpContext.Request.Headers["X-Test-Item-Counts"].ToString().Split(',');
+            if (counts.Length == 2 && int.TryParse(counts[first ? 0 : 1], out var count) && count is >= 0 and <= 1000)
+                data.Items = Enumerable.Repeat(data.Items[0], count).ToList();
+
             record.Elements(marc + "datafield").Remove();
             void Field(string tag, params XElement[] parts) =>
                 record.Add(new XElement(marc + "datafield", new XAttribute("tag", tag), parts));

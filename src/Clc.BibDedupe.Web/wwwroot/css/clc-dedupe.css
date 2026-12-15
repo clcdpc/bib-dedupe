@@ -18,23 +18,25 @@ html, body {
 }
 
 .frames {
-    flex: 1 1 auto;
+    flex: 1 0 auto;
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 12px;
+    /* Share the taller tab bar and keep room for record text even at large minimum fonts. */
+    grid-template-rows: auto minmax(3lh, 1fr);
+    column-gap: 12px;
     padding: 0;
     /* A wrapped menu in a short viewport must leave room for the tabs and record text. */
     min-height: 8rem;
 }
 
     .frames .frame {
-        width: 100%;
-        height: 100%;
         background: var(--bg);
         box-sizing: border-box;
         border: 1px solid var(--frame-border);
-        display: flex;
-        flex-direction: column;
+        display: grid;
+        grid-row: span 2;
+        grid-template-rows: subgrid;
+        grid-template-columns: minmax(0, 1fr);
         overflow: hidden;
     }
 
@@ -47,7 +49,7 @@ html, body {
 
             .frame .tab-buttons .tab-button {
                 flex: 1 1 auto;
-                padding: 4px 8px;
+                padding: 4px min(8px, 5%);
                 background: var(--grid);
                 border: none;
                 border-right: 1px solid var(--frame-border);
@@ -57,6 +59,7 @@ html, body {
 
             .frame .tab-buttons .tab-button:last-child {
                 border-right: 0;
+                overflow-wrap: anywhere;
             }
 
             .frame .tab-buttons .tab-button.active {
@@ -66,7 +69,8 @@ html, body {
             }
 
         .frame .tab-pane {
-            flex: 1 1 auto;
+            /* Size the scroll area independently of the full table height. */
+            contain: size;
             overflow: auto;
             display: none;
         }

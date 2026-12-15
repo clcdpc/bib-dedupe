@@ -89,6 +89,11 @@
         ViewData["HoldSummary"] = new HoldSummary(Model.LeftHoldCount, Model.TotalHoldCount, Model.RightHoldCount);
     }
     @await Html.PartialAsync("_Menu")
+    <div id="comparison-error" class="alert alert-danger" role="alert" hidden>
+        The MARC comparison could not be initialized.
+        <a class="btn btn-outline-danger" asp-controller="Review" asp-action="Index"
+           asp-route-leftBibId="@Model.LeftBibId" asp-route-rightBibId="@Model.RightBibId">Reload Review</a>
+    </div>
     <form id="token-form" method="post" asp-antiforgery="true" class="token-form"></form>
     <div class="frames">
         <div class="frame">

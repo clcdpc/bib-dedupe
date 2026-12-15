@@ -732,17 +732,189 @@ async function checkGeometry(page) {
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const metrics = await page.locator('.tab-pane.active').evaluateAll(panes => {
     const [left, right] = panes.map(p => [...p.querySelectorAll('tr')].map(r => r.getBoundingClientRect()));
+    const origins = panes.map(p => {
+      const bar = p.parentElement.querySelector('.tab-buttons').getBoundingClientRect();
+      return [bar.top, bar.bottom, p.getBoundingClientRect().top,
+        p.querySelector('.marc-table').getBoundingClientRect().top, p.querySelector('tr').getBoundingClientRect().top];
+    });
     return {
       width: innerWidth,
+      origins,
+      readable: panes.every(p => p.clientHeight >= parseFloat(getComputedStyle(p).lineHeight)),
       positions: panes.map(p => p.scrollTop),
       overflow: panes.some(p => p.scrollWidth > p.clientWidth),
       drift: Math.max(...left.map((r, i) => Math.abs(r.top - right[i].top))),
       height: Math.max(...left.map((r, i) => Math.abs(r.height - right[i].height)))
     };
   });
+  assert.ok(metrics.readable, JSON.stringify(metrics));
+  assert.ok(metrics.origins[0].every((y, i) => Math.abs(y - metrics.origins[1][i]) < 1), JSON.stringify(metrics));
   assert.ok(!metrics.overflow && metrics.drift < 1 && metrics.height < 1, JSON.stringify(metrics));
   return metrics.positions;
 }
+
+async function checkTabLabels(page) {
+  const labels = await page.getByRole('button', { name: /^(MARC|Items \(\d+\))$/ }).evaluateAll(buttons =>
+    buttons.map(button => {
+      const range = document.createRange();
+      range.selectNodeContents(button);
+      const lines = [...range.getClientRects()];
+      const box = button.getBoundingClientRect();
+      return {
+        text: button.textContent,
+        wrapped: lines.length > 1,
+        fits: button.parentElement.scrollWidth <= button.parentElement.clientWidth &&
+          lines.every(r => r.left >= box.left - 1 && r.right <= box.right + 1 &&
+            r.top >= box.top - 1 && r.bottom <= box.bottom + 1)
+      };
+    }));
+  assert.equal(labels.length, 4);
+  assert.ok(labels.every(label => label.fits), JSON.stringify(labels));
+  return labels.filter(label => label.wrapped).length;
+}
+
+test('MARC origins with unequal item counts and wrapping tabs', async t => {
+  const firefoxPrefs = { 'font.minimum-size.x-western': 18 };
+  const instance = await engine.launch(engine === firefox
+    ? { firefoxUserPrefs: firefoxPrefs } : { ignoreDefaultArgs: ['--hide-scrollbars'] });
+  t.after(() => instance.close());
+  const viewport = engine === firefox ? { width: 340, height: 650 } : { width: 320, height: 230 };
+  for (const [a, b, orientation] of [[1, 10], [1, 10, 'reverse'], [1, 1000], [1, 1000, 'reverse'], [0, 100], [10, 10]]) {
+    const counts = orientation ? [b, a] : [a, b];
+    await t.test(counts.join(' vs '), async t => {
+      const page = await open(t, '/review/1/2', {
+        viewport, extraHTTPHeaders: { 'X-Test-Comparison': orientation || 'normal', 'X-Test-Item-Counts': [a, b].join(',') }
+      }, instance);
+      assert.deepEqual(await page.locator('button[data-tab$="-items"]').allTextContents(),
+        counts.map(n => 'Items (' + n + ')'));
+      await checkGeometry(page);
+      await checkTabLabels(page);
+      for (const [side, fraction] of [['left', 0.5], ['right', 1]]) {
+        await page.locator('#' + side + 'Div').evaluate((p, f) => { p.scrollTop = p.scrollHeight * f; }, fraction);
+        await page.waitForFunction(() => leftDiv.scrollTop > 0 && leftDiv.scrollTop === rightDiv.scrollTop);
+        await checkGeometry(page);
+      }
+      if (a !== 1 || b !== 1000) return;
+
+      const wraps = new Set();
+      for (const side of ['left', 'right']) {
+        await page.locator('button[data-tab=' + side + '-items]').click();
+        await page.setViewportSize({ width: 1200, height: 650 });
+        assert.ok(await page.locator('#' + side + 'Items').isVisible());
+        assert.equal(await page.locator('.marc-table:visible').count(), 1);
+        await page.locator('button[data-tab=' + side + '-marc]').click();
+        await checkGeometry(page);
+        const wide = await page.locator('.tab-buttons').first().boundingBox();
+        for (const width of [390, 360, 350, 340, 330, 320, 300, 280, 260, 1200]) {
+          await page.setViewportSize({ width, height: viewport.height });
+          await checkGeometry(page);
+          wraps.add(await checkTabLabels(page));
+        }
+        assert.equal((await page.locator('.tab-buttons').first().boundingBox()).height, wide.height);
+      }
+      assert.deepEqual(wraps, new Set([0, 1, 2]));
+    });
+  }
+});
+
+if (engine === firefox) {
+  test('MARC panes remain readable below tall tabs at a large minimum font size', async t => {
+    const large = await firefox.launch({ firefoxUserPrefs: { 'font.minimum-size.x-western': 24 } });
+    t.after(() => large.close());
+    const page = await open(t, '/review/1/2', {
+      viewport: { width: 340, height: 230 },
+      extraHTTPHeaders: { 'X-Test-Comparison': 'normal', 'X-Test-Item-Counts': '1,1000' }
+    }, large);
+    for (const width of [340, 320]) {
+      await page.setViewportSize({ width, height: 230 });
+      await checkGeometry(page);
+      await checkTabLabels(page);
+      await page.locator('#leftDiv').scrollIntoViewIfNeeded();
+      await page.locator('#leftDiv').hover();
+      await page.mouse.wheel(0, 500);
+      await page.waitForFunction(() => leftDiv.scrollTop > 0 && leftDiv.scrollTop === rightDiv.scrollTop);
+      await checkGeometry(page);
+    }
+  });
+}
+
+for (const failure of ['blocked script', 'initialization exception']) {
+  test('MARC comparison recovers on reload after ' + failure, async t => {
+    const path = '/library/review/1/2';
+    const page = await browser.newPage({ baseURL: origin, extraHTTPHeaders: { 'X-Test-Comparison': 'normal' } });
+    t.after(() => page.close());
+    const errors = [], diagnostics = [], posts = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('console', message => {
+      if (message.type() === 'error') diagnostics.push(message.text());
+    });
+    await page.goto(path);
+    await Promise.all([page.waitForURL(url => url.pathname !== path),
+      page.locator('.controls button[data-action="NotDuplicate"]').click()]);
+    page.on('request', request => {
+      if (request.method() === 'POST') posts.push(request.url());
+    });
+    // Firefox may retry a failed speculative request when it reaches the script tag.
+    const script = '**/marc-comparison.js*';
+    await page.route(script, async route => {
+      if (failure === 'blocked script') return route.abort();
+      const response = await route.fetch();
+      await route.fulfill({
+        contentType: 'text/javascript',
+        headers: { 'Cache-Control': 'no-store' },
+        body: await response.text() +
+          '\nMarcComparison.differences = () => { throw new Error("injected failure"); };'
+      });
+    });
+
+    await page.goto(path);
+    const alert = page.getByRole('alert').filter({ hasText: /MARC comparison/i });
+    assert.ok(await alert.isVisible(), JSON.stringify({ errors, diagnostics }));
+    assert.doesNotMatch(await alert.innerText(), /injected failure|ReferenceError|TypeError/);
+    assert.ok(diagnostics.some(text => /MARC comparison/i.test(text)));
+    assert.equal(await page.locator('.frames:visible, .controls:visible').count(), 0);
+    assert.ok(await page.getByRole('link', { name: 'Pair List' }).isVisible());
+    assert.equal(await page.locator('[data-current-pair]').getAttribute('href'), path);
+    const state = () => page.locator('.page').evaluate(p => ({ ...p.dataset }));
+    const pending = await state();
+    assert.equal(pending.reReviewAction, 'NotDuplicate');
+    const decisionCount = page.getByRole('link', { name: /Decisions/ }).locator('.badge');
+    assert.equal(await decisionCount.textContent(), '1');
+
+    await page.unroute(script);
+    diagnostics.length = 0;
+    await alert.getByRole('link', { name: /reload/i }).click();
+    await page.locator('.controls button:enabled').first().waitFor();
+    assert.equal(page.url(), origin + path);
+    assert.equal(await alert.count(), 0);
+    assert.deepEqual(await state(), pending);
+    assert.equal(await decisionCount.textContent(), '1');
+    assert.equal(await page.locator('.marc-difference').count(), 3);
+    await checkGeometry(page);
+    assert.deepEqual(posts, []);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(diagnostics, []);
+  });
+}
+
+test('Reload Review keeps the assigned pair when another tab changes filters', async t => {
+  const context = await browser.newContext({ baseURL: origin });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  const script = '**/marc-comparison.js*';
+  await page.route(script, route => route.abort());
+  await page.goto('/library/review');
+  const current = page.locator('[data-current-pair]');
+  assert.equal(await current.getAttribute('href'), '/library/review/1/2');
+  await page.unroute(script);
+  // A fresh request to the generic Review route would now select a different pair.
+  const other = await context.newPage();
+  await other.goto('/library/Pairs?tom=3');
+  await other.close();
+  await page.getByRole('alert').getByText(/Reload Review/).click();
+  await page.locator('.marc-table').first().waitFor();
+  assert.equal(await current.getAttribute('href'), '/library/review/1/2');
+});
 
 test('MARC comparison keeps wrapped fields aligned through resize, hidden tabs and scrolling', async t => {
   const page = await comparison(t);

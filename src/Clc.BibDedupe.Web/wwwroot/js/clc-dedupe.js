@@ -683,13 +683,21 @@
         });
     }
 
-    alignTables();
-    bindScrollSync(leftDiv, rightDiv);
-    bindScrollSync(rightDiv, leftDiv);
-    bindCues(leftDiv);
-    bindCues(rightDiv);
-    window.addEventListener('resize', () => syncRowHeights());
-    initTabs();
+    try {
+        alignTables();
+        bindScrollSync(leftDiv, rightDiv);
+        bindScrollSync(rightDiv, leftDiv);
+        bindCues(leftDiv);
+        bindCues(rightDiv);
+        window.addEventListener('resize', () => syncRowHeights());
+        initTabs();
+    } catch (error) {
+        console.error('MARC comparison initialization failed', error);
+        setButtonsLocked(true);
+        page.querySelector('.frames').hidden = true;
+        page.querySelector('.controls').hidden = true;
+        document.getElementById('comparison-error').hidden = false;
+    }
     if (page) {
         requestAnimationFrame(() => page.classList.remove('initializing'));
     }
