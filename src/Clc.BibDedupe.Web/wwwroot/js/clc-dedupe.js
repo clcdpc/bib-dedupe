@@ -563,7 +563,9 @@
                 queueVersion: page?.dataset.queueVersion ?? ''
             });
             const currentPairUrl = window.location.href;
-            if (!window.dispatchEvent(new Event('decision-start', { cancelable: true }))) return;
+            if (!window.dispatchEvent(new CustomEvent('decision-start', {
+                cancelable: true, detail: { save: true }
+            }))) return;
             let response;
             let nextUrl;
             try {

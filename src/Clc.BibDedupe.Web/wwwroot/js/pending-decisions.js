@@ -14,25 +14,14 @@
   let latest;
   let observation = 0;
   let mutationStart;
-  let intent;
   let signOutCheck;
   let postingTo;
-
-  function beforeUnload(event) {
-    const navigation = intent;
-    intent = null;
-    if (navigation && !navigation.source.defaultPrevented &&
-        !navigation.attempt?.defaultPrevented && !navigation.attempt?.signal.aborted) return;
-    event.preventDefault();
-    event.returnValue = true;
-  }
 
   function setCount(value) {
     // Even a repeated count can describe a different set of decisions.
     observation++;
     count = value;
-    if (count === unavailable || count > 0) window.addEventListener('beforeunload', beforeUnload);
-    else window.removeEventListener('beforeunload', beforeUnload);
+    form.setExitProtection(count === unavailable || count > 0);
   }
 
   function describe(current) {
@@ -69,7 +58,7 @@
   function clearSession() {
     // Superseded reads must also tell any waiting confirmation to stop.
     latest = signedOut;
-    intent = null;
+    delete form.dataset.saveState;
     setCount(null);
     modal.hide();
     message.textContent = '';
@@ -82,7 +71,12 @@
       // A sign-out check must also follow any newer refresh started while it was waiting.
       if (request !== latest) return latest;
       if (value === signedOut) return clearSession();
-      if (value !== unavailable) setCount(value);
+      if (value !== unavailable) {
+        // A read during a save may predate its commit. Only a subsequent
+        // read can settle an unknown outcome after decision-change.
+        if (form.dataset.saveState === 'uncertain') delete form.dataset.saveState;
+        setCount(value);
+      }
       if (dialog.classList.contains('show')) {
         if (value === 0) modal.hide();
         else describe(value !== unavailable);
@@ -136,7 +130,6 @@
   });
   window.addEventListener('pageshow', event => {
     if (event.persisted) {
-      intent = null;
       signOutCheck = null;
       signOutButton.disabled = false;
       refresh();
@@ -145,56 +138,10 @@
   // Recovery can release a reservation without any tab initiating a mutation.
   setInterval(() => { if (!document.hidden) refresh(); }, 60000);
 
-  // A single unload can consume an intent. Check cancellation even for later
-  // event listeners, and expire unused intents when the document stays put.
-  function allowOnce(url, event) {
-    intent = null;
-    const target = new URL(url, location.href);
-    if (target.origin !== location.origin || !target.pathname.startsWith(appBase)) return;
-    // A fragment (even an empty #) on the current document won't unload it.
-    if (target.href.includes('#') && target.pathname === location.pathname &&
-        target.search === location.search) return;
-    const path = target.pathname.slice(appBase.length);
-    if (path && !/^(Pairs|Decisions(?:\/Batches|\/Remove|\/RemoveFlag)?|review(?:\/\d+\/\d+)?)\/?$/i.test(path)) return;
-    expectNavigation(event);
-  }
-
-  function expectNavigation(event) {
-    const next = { source: event };
-    intent = next;
-    setTimeout(() => { if (intent === next) intent = null; }, 250);
-  }
-
-  // A Navigation API handler may cancel the navigation after the click or
-  // submit succeeded. Never transfer that exemption to a second attempt.
-  window.navigation?.addEventListener('navigate', event => {
-    if (!intent) return;
-    if (intent.attempt) intent = null;
-    else intent.attempt = event;
-  });
-
-  window.addEventListener('app-navigation', event => allowOnce(event.detail, event));
-  // Submission reloads this document directly, regardless of its MVC route spelling.
-  window.addEventListener('submission-reload', expectNavigation);
-
-  window.addEventListener('click', event => {
-    const link = event.target.closest('a[data-app-nav]');
-    if (!link || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey ||
-        event.shiftKey || event.altKey || link.hasAttribute('download') || (link.target && link.target !== '_self')) return;
-    allowOnce(link.href, event);
-    if (link === review) modal.hide();
-  });
-
   window.addEventListener('submit', event => {
-    const target = event.target;
-    if (event.defaultPrevented || !target.matches('form[data-app-nav]')) return;
-    if (target.matches('.remove-form')) {
-      if (signOutButton.disabled) return event.preventDefault();
-      signOutCheck = null;
-    }
-    const destination = event.submitter?.formTarget || target.target;
-    if (destination && destination !== '_self') return;
-    allowOnce(event.submitter?.hasAttribute('formaction') ? event.submitter.formAction : target.action, event);
+    if (event.defaultPrevented || !event.target.matches('form.remove-form[data-app-nav]')) return;
+    if (signOutButton.disabled) return event.preventDefault();
+    signOutCheck = null;
   });
 
   function reconcileConfirmation(attempt, pending) {
@@ -284,7 +231,8 @@
     signOutCheck = null;
     if (count === null) {
       location.assign(appBase);
-    } else if (current === 0) {
+    } else if (current === 0 || (current === unavailable && count === 0)) {
+      // CheckSignOut can sign out an empty queue or supply a current confirmation.
       signOut(form.action);
     } else {
       describe(current !== unavailable);

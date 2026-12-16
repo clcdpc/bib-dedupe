@@ -82,12 +82,19 @@ during a write and declines writes during an enhanced sign-out POST. A native fo
 submission can stop without a cancellation event. The fallback filters rapid repeat
 clicks but relies on the server check and leaves queue operations usable.
 Each write finishes with `decision-change` and does not wait for a background refresh.
+An accepted Review save protects exits immediately, even if the warning script
+loads mid-save or a concurrent read finds zero. The guard tracks the save separately
+from the count. If the response is lost, protection lasts until a successful
+post-save count or a confirmed end of the session.
 Successful AJAX removal includes the remaining executable count, so an uncontested
 last removal clears the native warning immediately. Every accepted count, even a
 repeat, advances the tab's observation number. If a count read during removal or
 submission disagrees with the result, the tab keeps exit protection for any positive
-count until a fresh read resolves the conflict. Successful submission dispatches
-`submission-reload` immediately before reloading the current document. This uses
+count until a fresh read resolves the conflict. Only a direct JSON acknowledgment
+with `submitted: true` publishes a submission count of zero and dispatches
+`submission-reload` immediately before reloading the current document. An ambiguous
+response triggers a count refresh, keeps the current document open and requires
+a fresh view of Decisions before submitting again. The intentional reload uses
 the same single-use cancellation checks as other navigation, independent of the
 Decisions route spelling. If the removal count is unavailable, the removal still succeeds and the next
 successful refresh reconciles the warning. Ordinary Remove forms
@@ -97,7 +104,9 @@ carrying only an invalidation. Each tab
 reads its own uncached count, also on focus, return to visibility, history restoration
 and before sign-out. A visible tab checks once a minute for background recovery or
 missed notifications. Changes can take until the next successful check to appear.
-A failed check preserves the last known state and offers both sign-out choices.
+A failed preliminary GET preserves the last known state. With a last known zero,
+the browser posts to `CheckSignOut` for the current result. A positive or unknown
+last count still offers both sign-out choices.
 A positive `CheckSignOut` response requires confirmation. If a count request overlaps
 the POST, the tab protects the exit immediately and starts a new read. A fresh zero
 dismisses the need for a dialog without signing out. A failed read keeps the server

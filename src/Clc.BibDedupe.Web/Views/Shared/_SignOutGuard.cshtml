@@ -4,14 +4,95 @@
         const form = document.currentScript.closest('form');
         const button = form.querySelector('button');
         const unlock = () => { button.disabled = false; };
+        // Review can save before the async count script loads. Both use this
+        // single listener and the same one-use internal navigation exemptions.
+        const { appBase } = form.dataset;
+        let intent;
+        function beforeUnload(event) {
+            const navigation = intent;
+            intent = null;
+            if (navigation && !navigation.source.defaultPrevented &&
+                    !navigation.attempt?.defaultPrevented && !navigation.attempt?.signal.aborted) return;
+            event.preventDefault();
+            event.returnValue = true;
+        }
+
+        form.setExitProtection = required => {
+            if (required || form.dataset.saveState) {
+                window.addEventListener('beforeunload', beforeUnload);
+            } else {
+                intent = null;
+                window.removeEventListener('beforeunload', beforeUnload);
+            }
+        };
+
+        // A single unload can consume an intent. Check cancellation even for later
+        // event listeners, and expire unused intents when the document stays put.
+        function allowOnce(url, event) {
+            intent = null;
+            const target = new URL(url, location.href);
+            if (target.origin !== location.origin || !target.pathname.startsWith(appBase)) return;
+            // A fragment (even an empty #) on the current document won't unload it.
+            if (target.href.includes('#') && target.pathname === location.pathname &&
+                    target.search === location.search) return;
+            const path = target.pathname.slice(appBase.length);
+            if (path && !/^(Pairs|Decisions(?:\/Batches|\/Remove|\/RemoveFlag)?|review(?:\/\d+\/\d+)?)\/?$/i.test(path)) return;
+            expectNavigation(event);
+        }
+
+        function expectNavigation(event) {
+            const next = { source: event };
+            intent = next;
+            setTimeout(() => { if (intent === next) intent = null; }, 250);
+        }
+
+        // A Navigation API handler may cancel the navigation after the click or
+        // submit succeeded. Never transfer that exemption to a second attempt.
+        window.navigation?.addEventListener('navigate', event => {
+            if (!intent) return;
+            if (intent.attempt) intent = null;
+            else intent.attempt = event;
+        });
+
+        window.addEventListener('app-navigation', event => allowOnce(event.detail, event));
+        // Submission reloads this document directly, regardless of its MVC route spelling.
+        window.addEventListener('submission-reload', expectNavigation);
+
+        window.addEventListener('click', event => {
+            const link = event.target.closest('a[data-app-nav]');
+            if (!link || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey ||
+                    event.shiftKey || event.altKey || link.hasAttribute('download') || (link.target && link.target !== '_self')) return;
+            allowOnce(link.href, event);
+            const dialog = link.closest('#signout-modal');
+            if (dialog) bootstrap.Modal.getInstance(dialog)?.hide();
+        });
+
+        window.addEventListener('submit', event => {
+            const target = event.target;
+            if (event.defaultPrevented || !target.matches('form[data-app-nav]')) return;
+            const destination = event.submitter?.formTarget || target.target;
+            if (destination && destination !== '_self') return;
+            allowOnce(event.submitter?.hasAttribute('formaction') ? event.submitter.formAction : target.action, event);
+        });
+
         // Only observable writes hold the guard. A native POST can be stopped
         // without any cancellation event, so leave its check to CheckSignOut.
         window.addEventListener('decision-start', event => {
-            if (button.disabled) event.preventDefault();
-            else button.disabled = true;
+            if (event.defaultPrevented) return;
+            if (button.disabled) return event.preventDefault();
+            button.disabled = true;
+            // The async warning script may start before the save response arrives.
+            if (event.detail?.save) {
+                form.dataset.saveState = 'saving';
+                form.setExitProtection(true);
+            }
         });
         window.addEventListener('decision-change', ({ detail }) => {
             unlock();
+            if (form.dataset.saveState === 'saving') {
+                if (detail?.saved) delete form.dataset.saveState;
+                else form.dataset.saveState = 'uncertain';
+            }
             // Keep the initial snapshot current if the async warning script is still loading.
             const remaining = detail?.pendingCount;
             if (Number.isSafeInteger(remaining) && remaining >= 0) form.dataset.pendingCount = remaining;
@@ -19,6 +100,7 @@
         });
         form.addEventListener('submit', event => {
             if (button.disabled) event.preventDefault();
+            else if (!event.defaultPrevented) expectNavigation(event);
         });
         // Debounce rapid pointer clicks on the native form only. This never
         // disables the button or participates in the decision-start guard.
@@ -29,6 +111,11 @@
         button.addEventListener('click', event => {
             if (event.detail && event.timeStamp - lastNativePost < 250) event.preventDefault();
         });
-        window.addEventListener('pageshow', event => { if (event.persisted) unlock(); });
+        window.addEventListener('pageshow', event => {
+            if (event.persisted) {
+                intent = null;
+                unlock();
+            }
+        });
     })();
 </script>

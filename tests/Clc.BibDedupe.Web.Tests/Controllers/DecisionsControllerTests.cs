@@ -167,13 +167,15 @@ public class DecisionsControllerTests
     }
 
     [TestMethod]
-    public async Task Submit_Returns_The_Batch_Start_Time_For_Ajax_Requests()
+    public async Task Submit_Acknowledges_Success_With_The_Batch_Start_Time_For_Ajax_Requests()
     {
         _submission.Setup(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" })))).ReturnsAsync(DecisionSubmissionResult.Started(ActiveBatch));
 
         var ok = (await CreateController(ajax: true).Submit(Snapshot)).Should().BeOfType<OkObjectResult>().Subject;
 
-        var startedAt = JsonSerializer.SerializeToElement(ok.Value).GetProperty("startedAt").GetDateTimeOffset();
+        var payload = JsonSerializer.SerializeToElement(ok.Value);
+        payload.GetProperty("submitted").GetBoolean().Should().BeTrue();
+        var startedAt = payload.GetProperty("startedAt").GetDateTimeOffset();
         startedAt.EqualsExact(StartedAt).Should().BeTrue();
         _submission.Verify(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" }))), Times.Once);
     }
@@ -203,6 +205,7 @@ public class DecisionsControllerTests
 
         response.StatusCode.Should().Be(expectedStatus);
         var payload = JsonSerializer.SerializeToElement(response.Value);
+        payload.TryGetProperty("submitted", out _).Should().BeFalse();
         payload.GetProperty("error").GetString().Should().Be(rejection.ErrorMessage);
         payload.GetProperty("startedAt").Deserialize<DateTimeOffset?>().Should().Be(rejection.BatchStatus?.StartedAt);
         _submission.Verify(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" }))), Times.Once);

@@ -147,7 +147,7 @@ public class DecisionsController(
         }
 
         return isAjaxRequest
-            ? Ok(new { startedAt = result.BatchStatus?.StartedAt })
+            ? Ok(new { submitted = true, startedAt = result.BatchStatus?.StartedAt })
             : RedirectToAction(nameof(Index));
     }
 

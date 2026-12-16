@@ -946,6 +946,67 @@ async function checkClose(page, warn) {
   assert.deepEqual(seen, warn ? ['beforeunload'] : []);
 }
 
+for (const scenario of ['delayed response', 'overlapping zero', 'late initialization']) {
+  test('first save protects close through ' + scenario, async t => {
+    const script = Promise.withResolvers();
+    const late = scenario === 'late initialization';
+    const { page, context } = await setup(t, undefined, late ? { delay: route => script.resolve(route) } : {});
+    if (!late) await waitForInitialCount(page);
+    await pending(context, 0);
+    const write = await pauseRequest(page, '/review/resolve', () => page.click(resolveButton));
+    if (scenario === 'overlapping zero') {
+      const finish = await focusRead(page, 0);
+      await finish();
+    }
+    assert.equal(await page.locator('#signout-form').getAttribute('data-pending-count'), '0');
+    assert.equal((await write.fetch()).status(), 200);
+    await pending(context, 1);
+    await checkClose(page, true);
+    if (late) {
+      await page.route('**/PendingCount', route => route.fulfill({ json: {} }));
+      await (await script.promise).continue();
+      await waitForInitialCount(page);
+      await checkClose(page, true);
+    }
+  });
+}
+
+test('cancelled advancement keeps the first save protected before warning initialization', async t => {
+  const { page, context } = await setup(t, undefined, { delay: () => {} });
+  await page.evaluate(() => navigation.addEventListener('navigate', e => e.preventDefault(), { once: true }));
+  await page.click(resolveButton);
+  await page.waitForSelector('#signout-form[data-pending-count="1"] button:enabled');
+  await pending(context, 1);
+  await checkClose(page, true);
+  delete page.expectedDialog;
+  await click(page, menu(page, 'Decisions'));
+  await page.locator('.remove-form').waitFor();
+  await native(page);
+});
+
+for (const committed of [true, false]) {
+  test('first save with failed reconciliation stays protected until a fresh count, committed=' + committed, async t => {
+    const { page, context, errors } = await setup(t);
+    await waitForInitialCount(page);
+    const write = await pauseRequest(page, '/review/resolve', () => page.click(resolveButton));
+    if (committed) assert.equal((await write.fetch()).status(), 200);
+    const seen = page.expectedDialog = [];
+    const refresh = await pauseRequest(page, '/PendingCount', () => committed ? write.abort() :
+      write.fulfill({ status: 409, json: { error: 'Queue changed' } }));
+    delete page.expectedDialog;
+    assert.deepEqual(seen, ['alert']);
+    await deliver(page, refresh, { json: {} });
+    await pending(context, committed ? 1 : 0);
+    assert.ok(await signOut(page).isEnabled());
+    assert.ok(errors.every(msg => /409|ERR_FAILED|Failed to fetch|NetworkError/.test(msg)), errors.join('\n'));
+    errors.length = 0;
+    await checkClose(page, true);
+    const recover = await focusRead(page, committed ? 1 : 0);
+    await recover();
+    await checkClose(page, committed);
+  });
+}
+
 for (const first of ['sign-out', 'save']) {
   test('queue mutation cancels sign-out through save delivery, first=' + first, async t => {
     const { page, context, posts } = await setup(t);
@@ -965,6 +1026,7 @@ for (const first of ['sign-out', 'save']) {
     await navigate(page, () => saveRequest.fulfill({ response }));
     assert.equal(page.url(), baseURL + '/library/review/3/4');
     await pending(context, 1);
+    await native(page);
     assert.equal(await dialog(page).count(), 0);
     assert.equal(checks.length + posts.length, 0);
     await signOut(page).click();
@@ -1053,6 +1115,44 @@ async function confirmWithOpenEditor(page, editor, errors) {
   assert.equal(refresh.status(), 401);
   assert.ok(errors.every(msg => /401/.test(msg)), errors.join('\n'));
   errors.length = 0;
+}
+
+for (const result of ['empty', 'unannounced save', 'unavailable']) {
+  test('failed count GET after zero defers sign-out to CheckSignOut: ' + result, async t => {
+    const { page, context, posts } = await setup(t, '/library/Pairs', { countTimeout: true });
+    await waitForInitialCount(page);
+    await pending(context, 0);
+    const checks = trackPosts(page, '/Account/CheckSignOut');
+    await page.route('**/PendingCount', route => route.fulfill({ status: 503 }));
+    if (result === 'unavailable') await page.setExtraHTTPHeaders(countTimeout);
+    if (result === 'unannounced save') {
+      const editor = await context.newPage();
+      await editor.addInitScript(() => { delete window.BroadcastChannel; });
+      await editor.goto('/library/review/1/2');
+      await save(editor);
+      await pending(context, 1);
+    }
+    const [get] = await Promise.all([page.waitForResponse('**/PendingCount'),
+      signOut(page).evaluate(button => { button.click(); button.click(); })]);
+    assert.equal(get.status(), 503);
+    await page.locator('#signout-modal.show, a:has-text("Log in")').first().waitFor();
+    assert.equal(checks.length, 1);
+    assert.equal(posts.length, 0);
+    if (result === 'empty') {
+      assert.equal(await dialog(page).count(), 0);
+    } else {
+      const message = await dialog(page).innerText();
+      assert.doesNotMatch(message, /0 decisions/);
+      assert.match(message, result === 'unavailable' ? /could not confirm/i : /1 decision waiting to be submitted/);
+      await pending(context, result === 'unavailable' ? 0 : 1);
+      await native(page);
+      await navigate(page, () => anyway(page).evaluate(button => { button.click(); button.click(); }));
+      assert.equal(posts.length, 1);
+    }
+    await page.getByText('Log in').waitFor();
+    assert.equal(checks.length, 1);
+    assert.equal((await context.request.get(countUrl)).status(), 401);
+  });
 }
 
 for (const order of ['no overlap', 'zero before POST response', 'zero after reconciliation']) {
@@ -1371,6 +1471,50 @@ test('a delayed removal cannot restore a warning after a newer 401', async t => 
   errors.length = 0;
 });
 
+for (const [outcome, reply] of [
+  ['rejected', { status: 409, json: { error: 'Queue changed' } }],
+  ['redirect to HTML', { status: 302, headers: { location: '/library/Pairs' }, body: '' }],
+  ['HTML', { contentType: 'text/html', body: '{"submitted":true}' }],
+  ['malformed JSON', { contentType: 'application/json', body: '{' }],
+  ['missing acknowledgment', { json: { startedAt: null } }],
+  ['invalid acknowledgment', { json: { submitted: 'true' } }],
+  ['lost acknowledgment after commit', null]
+]) {
+  test('unconfirmed submission never reports success or reloads: ' + outcome, async t => {
+    const { page, context, errors } = await setup(t);
+    await save(page);
+    await click(page, menu(page, 'Decisions'));
+    await waitForInitialCount(page);
+    await page.click('#submit-decisions');
+    await page.waitForSelector('#submitModal:focus');
+    await page.evaluate(() => {
+      window.changes = [];
+      window.addEventListener('decision-change', e => changes.push(e.detail.pendingCount));
+      window.addEventListener('submission-reload', () => changes.push('reload'));
+      // Keep the original page open even if the app incorrectly attempts a reload.
+      navigation.addEventListener('navigate', e => e.preventDefault(), { once: true });
+    });
+    const posts = trackPosts(page, '/Decisions/Submit');
+    const submit = await pauseRequest(page, '/Decisions/Submit', () => page.click('#confirm-submit'));
+    if (!reply) assert.equal((await submit.fetch()).status(), 200);
+    const refresh = await pauseRequest(page, '/PendingCount', () => reply ? submit.fulfill(reply) : submit.abort());
+    await deliver(page, refresh, { json: {} });
+    await pending(context, reply ? 1 : 0);
+    assert.ok(errors.every(msg => /409|ERR_FAILED|Failed to fetch|NetworkError/.test(msg)), errors.join('\n'));
+    errors.length = 0;
+    await checkClose(page, true);
+    assert.deepEqual(await page.evaluate(() => window.changes), [null]);
+    const rejected = outcome === 'rejected';
+    assert.match(await page.locator('[data-confirm-error]').innerText(),
+      rejected ? /Queue changed/ : /could not confirm.*refresh/i);
+    assert.equal(await page.isEnabled('#confirm-submit'), rejected);
+    const recover = await focusRead(page, reply ? 1 : 0);
+    await recover();
+    await checkClose(page, !!reply);
+    assert.equal(posts.length, 1);
+  });
+}
+
 for (const path of ['/Decisions', '/Decisions/Index', '/library/Decisions', '/library/Decisions/Index']) {
   test('submission reload after an overlapping positive refresh on ' + path, async t => {
     const base = path.startsWith('/library') ? '/library' : '';
@@ -1386,6 +1530,7 @@ for (const path of ['/Decisions', '/Decisions/Index', '/library/Decisions', '/li
     await finish();
     const response = await submit.fetch();
     assert.equal(response.status(), 200);
+    assert.equal((await response.json()).submitted, true);
     await pending(context, 0, base);
     const outcome = Promise.race(['dialog', 'load'].map(type => page.waitForEvent(type).then(() => type)));
     await submit.fulfill({ response });
@@ -1890,26 +2035,16 @@ test('initialization while parsing refreshes a stale render before the next scri
 test('a save during the initial count request supersedes its stale zero', { timeout: 15000 }, async t => {
   const { page: editor, context } = await setup(t);
   const page = await context.newPage();
-  const gate = Promise.withResolvers();
-  const ready = Promise.withResolvers();
-  await page.route('**/PendingCount', async route => {
-    const response = await route.fetch();
-    ready.resolve(await response.json());
-    await gate.promise;
-    await route.fulfill({ response });
-  }, { times: 1 });
-  try {
-    await page.goto('/library/Pairs');
-    assert.deepEqual(await ready.promise, { count: 0 });
-    const [fresh] = await Promise.all([page.waitForResponse('**/PendingCount'), save(editor)]);
-    assert.deepEqual(await fresh.json(), { count: 1 });
-    const late = page.waitForResponse('**/PendingCount');
-    gate.resolve();
-    assert.deepEqual(await (await late).json(), { count: 0 });
-    await native(page);
-  } finally {
-    gate.resolve();
-  }
+  const initial = await holdCount(page, 0, () => page.goto('/library/Pairs'));
+  const write = await pauseRequest(editor, '/review/resolve', () => editor.click(resolveButton));
+  const response = await write.fetch();
+  assert.equal(response.status(), 200);
+  // Start observing after commit, before delivery triggers the cross-tab refresh.
+  // Each release waits for its own response, ignoring unrelated focus reads.
+  const fresh = await holdCount(page, 1, () => navigate(editor, () => write.fulfill({ response })));
+  await fresh();
+  await initial();
+  await native(page);
 });
 
 test('without the Navigation API a prevented click cannot exempt an immediate reload', async t => {
