@@ -12,7 +12,7 @@
   let count;
   let latest;
   let intent;
-  let checking = false;
+  let signOutCheck;
   let confirmed = false;
 
   function beforeUnload(event) {
@@ -104,7 +104,7 @@
   window.addEventListener('pageshow', event => {
     if (event.persisted) {
       intent = null;
-      checking = false;
+      signOutCheck = null;
       signOutButton.disabled = false;
       refresh();
     }
@@ -182,7 +182,8 @@
     // Let validation and other submit handlers cancel before sending the form.
     window.addEventListener('submit', postSignOut);
     try {
-      form.requestSubmit();
+      if (typeof form.requestSubmit === 'function') form.requestSubmit();
+      else signOutButton.click();
     } finally {
       window.removeEventListener('submit', postSignOut);
       confirmed = false;
@@ -192,10 +193,12 @@
   async function checkSignOut(event) {
     if (confirmed || event.defaultPrevented) return;
     event.preventDefault();
-    if (signOutButton.disabled || checking || dialog.classList.contains('show')) return;
-    checking = true;
-    const current = await refresh();
-    checking = false;
+    if (signOutButton.disabled || signOutCheck || document.body.classList.contains('modal-open')) return;
+    const check = refresh();
+    signOutCheck = check;
+    const current = await check;
+    if (signOutCheck !== check) return;
+    signOutCheck = null;
     if (count === null) {
       location.assign(appBase);
     } else if (current === 0) {
@@ -205,6 +208,10 @@
       modal.show();
     }
   }
+  // Another dialog takes over immediately. Keep the count refresh, but discard its sign-out action.
+  document.addEventListener('show.bs.modal', event => {
+    if (event.target !== dialog) signOutCheck = null;
+  });
   dialog.addEventListener('shown.bs.modal', () => review.focus());
   dialog.addEventListener('hidden.bs.modal', () => signOutButton.focus());
   document.getElementById('signout-anyway').addEventListener('click', signOut);

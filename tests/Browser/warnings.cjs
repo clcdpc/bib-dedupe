@@ -472,15 +472,176 @@ test('a slow sign-out cannot send a second POST or reopen the confirmation', asy
   assert.equal(posts.length, 1);
 });
 
-test('cancelled and interrupted sign-out leave the next exit protected', async t => {
-  const { page, posts } = await setup(t);
+// Hold just this click's count request, leaving other refreshes and retries free to run.
+async function holdSignOutCheck(page) {
+  const held = Promise.withResolvers();
+  // Keep the route registered until delivery. Dropping the last route while two
+  // checks are in flight can release the other request as well.
+  let captured = false;
+  const intercept = route => {
+    if (captured) return route.continue();
+    captured = true;
+    held.resolve(route);
+  };
+  await page.route('**/PendingCount', intercept);
+  await Promise.all([page.waitForRequest('**/PendingCount'), signOut(page).click()]);
+  const route = await held.promise;
+  const response = await route.fetch();
+  assert.deepEqual(await response.json(), { count: 1 });
+  return async (result = { response }) => {
+    const completed = page.waitForResponse(r => r.request() === route.request());
+    await route.fulfill(result);
+    const delivered = await completed;
+    if (delivered.ok()) await delivered.finished();
+    await page.unroute('**/PendingCount', intercept);
+    await page.evaluate(() => new Promise(done =>
+      requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+  };
+}
+
+async function startSubmissionDuringSignOut(t) {
+  const state = await setup(t);
+  const { page } = state;
   await save(page);
+  await click(page, menu(page, 'Decisions'));
+  await waitForInitialCount(page);
+  const submissions = trackPosts(page, '/Decisions/Submit');
+  const release = await holdSignOutCheck(page);
+  await page.click('#submit-decisions');
+  await page.waitForSelector('#submitModal:focus');
+  return { ...state, submissions, release };
+}
+
+for (const [name, result, warn] of [
+  ['positive', undefined, true],
+  ['zero', { json: { count: 0 } }, false],
+  ['failed', { status: 503 }, true],
+  ['unauthenticated', { status: 401 }, false]
+]) {
+  test('submission keeps keyboard focus after a late sign-out check: ' + name, async t => {
+    const { page, context, posts, submissions, release, errors } = await startSubmissionDuringSignOut(t);
+    await release(result);
+    await page.keyboard.press('Tab');
+    const state = await page.evaluate(() => {
+      const focused = document.activeElement;
+      const r = focused.getBoundingClientRect();
+      const visible = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      return {
+        open: [...document.querySelectorAll('.modal.show')].map(m => m.id),
+        focusedDialog: focused.closest('.modal')?.id,
+        visibleDialog: visible?.closest('.modal')?.id
+      };
+    });
+    // The first Tab reaches Close. Enter must never activate a hidden Sign out anyway.
+    await page.keyboard.press('Enter');
+    assert.deepEqual(state, {
+      open: ['submitModal'], focusedDialog: 'submitModal', visibleDialog: 'submitModal'
+    });
+    await page.waitForSelector('body:not(.modal-open)');
+    assert.equal(new URL(page.url()).pathname, '/library/Decisions');
+    assert.equal(posts.length, 0);
+    assert.equal(submissions.length, 0);
+    await pending(context, 1);
+    if (result?.status) {
+      assert.ok(errors.every(msg => msg.includes(String(result.status))), errors.join('\n'));
+      errors.length = 0;
+    }
+    if (name === 'positive') {
+      await page.click('#submit-decisions');
+      await page.waitForSelector('#submitModal:focus');
+      await page.focus('#confirm-submit');
+      await navigate(page, () => page.keyboard.press('Enter'));
+      await pending(context, 0);
+      assert.equal(submissions.length, 1);
+      assert.equal(posts.length, 0);
+    } else {
+      await native(page, warn);
+    }
+  });
+}
+
+test('dismissing submission cannot revive a late sign-out check', async t => {
+  const { page, context, posts, submissions, release } = await startSubmissionDuringSignOut(t);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('body:not(.modal-open)');
+  await release();
+  assert.equal(await page.locator('.modal.show').count(), 0);
+  assert.equal(posts.length, 0);
+  assert.equal(submissions.length, 0);
+  await pending(context, 1);
+  await native(page);
+  await signOut(page).click();
+  await click(page, anyway(page));
+  assert.equal(posts.length, 1);
+});
+
+test('an older sign-out check cannot act during a fresh attempt', async t => {
+  const { page, context, posts, submissions, release } = await startSubmissionDuringSignOut(t);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('body:not(.modal-open)');
+  const fresh = await holdSignOutCheck(page);
+  await release({ json: { count: 0 } });
+  assert.equal(await page.locator('.modal.show').count(), 0);
+  assert.equal(posts.length, 0);
+  await fresh();
+  await review(page).waitFor();
+  assert.match(await dialog(page).innerText(), /1 decision waiting/);
+  await pending(context, 1);
+  await click(page, anyway(page));
+  assert.equal(posts.length, 1);
+  assert.equal(submissions.length, 0);
+});
+
+async function disableRequestSubmit(page) {
+  await page.evaluate(() => { HTMLFormElement.prototype.requestSubmit = undefined; });
+}
+
+for (const saved of [false, true]) {
+  test('sign-out works without requestSubmit, pending=' + saved, async t => {
+    const { page, context, headers, posts } = await setup(t);
+    if (saved) await save(page);
+    await disableRequestSubmit(page);
+    await signOut(page).click();
+    if (saved) await anyway(page).click();
+    await page.getByText('Log in', { exact: true }).waitFor();
+    assert.equal(posts.length, 1);
+    assert.match(posts[0].postData(), /__RequestVerificationToken=/);
+    assert.equal((await context.request.get(countUrl)).status(), 401);
+    await page.setExtraHTTPHeaders({ ...headers, 'X-Test-Login': 'true' });
+    await click(page, page.getByText('Log in'));
+    await pending(context, saved ? 1 : 0);
+  });
+}
+
+test('sign-out without requestSubmit respects validation before posting', async t => {
+  const { page, context, posts } = await setup(t);
+  await save(page);
+  await disableRequestSubmit(page);
+  await signOut(page).click();
+  await anyway(page).waitFor();
+  await page.evaluate(() => {
+    const input = document.createElement('input');
+    input.required = true;
+    document.getElementById('signout-form').append(input);
+  });
+  await anyway(page).click();
+  await page.waitForSelector('#signout-form input:invalid:focus');
+  assert.equal(posts.length, 0);
+  await pending(context, 1);
+  await native(page);
+});
+
+async function interruptedSignOut(t, legacy) {
+  const { page, context, posts } = await setup(t);
+  await save(page);
+  if (legacy) await disableRequestSubmit(page);
   await signOut(page).click();
   await anyway(page).waitFor();
   await page.evaluate(() => window.addEventListener('submit', e => e.preventDefault(), { once: true }));
   await anyway(page).click();
   await native(page);
   assert.equal(posts.length, 0);
+  await pending(context, 1);
   await page.route('**/Account/SignOut', route => route.fulfill({ status: 204 }), { times: 2 });
   for (const attempt of [1, 2]) {
     await signOut(page).click();
@@ -488,13 +649,18 @@ test('cancelled and interrupted sign-out leave the next exit protected', async t
     assert.equal(response.status(), 204);
     await page.getByText('Could not confirm sign-out.', { exact: false }).waitFor();
     assert.equal(posts.length, attempt);
+    assert.ok(await signOut(page).isEnabled());
+    await pending(context, 1);
     await native(page);
   }
   await signOut(page).click();
   await click(page, anyway(page));
   await page.getByText('Log in').waitFor();
   assert.equal(posts.length, 3);
-});
+}
+
+test('cancelled and interrupted sign-out leave the next exit protected', t => interruptedSignOut(t, false));
+test('cancelled and interrupted sign-out without requestSubmit recovers', t => interruptedSignOut(t, true));
 
 test('failed mutation and submission retain the queued decision and the warning', async t => {
   const { page, errors } = await setup(t);
