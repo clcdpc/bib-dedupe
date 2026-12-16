@@ -1042,6 +1042,31 @@ test('a cancelled Navigation API event cannot exempt the next reload', async t =
   await native(page);
 });
 
+test('an aborted Navigation API attempt cannot exempt an immediate tab close', async t => {
+  const { page, context } = await setup(t);
+  if (!await page.evaluate(() => !!window.navigation)) return t.skip('Navigation API unavailable');
+  await save(page);
+  await click(page, menu(page, 'Decisions'));
+  await page.keyboard.press('a');
+  const aborted = await menu(page, 'Pair List').evaluate(link => new Promise(resolve => {
+    window.navigation.addEventListener('navigate', event => {
+      event.intercept({ handler: () => {
+        window.stop();
+        resolve(event.signal.aborted);
+      } });
+    }, { once: true });
+    link.click();
+  }));
+  assert.equal(aborted, true);
+  const seen = page.expectedDialog = [];
+  const outcome = Promise.race(['dialog', 'close'].map(name => page.waitForEvent(name).then(() => name)));
+  await page.close({ runBeforeUnload: true });
+  assert.equal(await outcome, 'dialog');
+  delete page.expectedDialog;
+  assert.deepEqual(seen, ['beforeunload']);
+  await pending(context, 1);
+});
+
 test('a fallback navigation cancelled after form serialization can be retried', async t => {
   const { page, context, posts } = await setup(t, undefined, { block: true });
   if (!await page.evaluate(() => !!window.navigation)) return t.skip('Navigation API unavailable');

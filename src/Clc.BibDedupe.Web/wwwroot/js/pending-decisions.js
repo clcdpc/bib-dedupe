@@ -18,7 +18,8 @@
   function beforeUnload(event) {
     const navigation = intent;
     intent = null;
-    if (navigation && !navigation.source.defaultPrevented && !navigation.attempt?.defaultPrevented) return;
+    if (navigation && !navigation.source.defaultPrevented &&
+        !navigation.attempt?.defaultPrevented && !navigation.attempt?.signal.aborted) return;
     event.preventDefault();
     event.returnValue = true;
   }
