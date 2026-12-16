@@ -37,7 +37,7 @@ public class AccountController : Controller
         await HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
         HttpContext.Session.TakeAuthMessage();
 
-        return RedirectToAction("Index", "Home");
+        return Request.IsAjaxRequest() ? Ok(new { signedOut = true }) : RedirectToAction("Index", "Home");
     }
 
     [AllowAnonymous]

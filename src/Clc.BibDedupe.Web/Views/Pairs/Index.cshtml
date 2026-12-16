@@ -22,7 +22,7 @@
 }
 
 <div class="pairs-toolbar mb-4">
-    <form data-app-nav asp-controller="Pairs" asp-action="Index" id="pairsFilters" class="row g-3 align-items-center" method="get">
+    <form data-app-nav asp-controller="Pairs" asp-action="Index" asp-route-id="" id="pairsFilters" class="row g-3 align-items-center" method="get">
         <input type="hidden" name="page" value="1" />
         <div class="col-12 col-lg">
             <div class="d-flex flex-wrap align-items-end pairs-toolbar__filters">
@@ -126,11 +126,11 @@
     <div class="pager">
         @if (currentPage > 1)
         {
-            <a data-app-nav class="btn btn-sm" asp-action="Index" asp-route-page="@(currentPage - 1)" asp-route-tom="@Model.SelectedTomId" asp-route-matchType="@Model.SelectedMatchType" asp-route-hasHolds="@hasHoldsRouteValue">Prev</a>
+            <a data-app-nav class="btn btn-sm" asp-action="Index" asp-route-id="" asp-route-page="@(currentPage - 1)" asp-route-tom="@Model.SelectedTomId" asp-route-matchType="@Model.SelectedMatchType" asp-route-hasHolds="@hasHoldsRouteValue">Prev</a>
         }
         @if (currentPage < totalPages)
         {
-            <a data-app-nav class="btn btn-sm" asp-action="Index" asp-route-page="@(currentPage + 1)" asp-route-tom="@Model.SelectedTomId" asp-route-matchType="@Model.SelectedMatchType" asp-route-hasHolds="@hasHoldsRouteValue">Next</a>
+            <a data-app-nav class="btn btn-sm" asp-action="Index" asp-route-id="" asp-route-page="@(currentPage + 1)" asp-route-tom="@Model.SelectedTomId" asp-route-matchType="@Model.SelectedMatchType" asp-route-hasHolds="@hasHoldsRouteValue">Next</a>
         }
     </div>
 </div>

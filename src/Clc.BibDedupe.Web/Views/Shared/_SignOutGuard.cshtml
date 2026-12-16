@@ -4,7 +4,8 @@
         const form = document.currentScript.closest('form');
         const button = form.querySelector('button');
         const unlock = () => { button.disabled = false; };
-        // Serialize queue writes with sign-out even if the warning script loads mid-request.
+        // Only observable writes hold the guard. A native POST can be stopped
+        // without any cancellation event, so leave its check to CheckSignOut.
         window.addEventListener('decision-start', event => {
             if (button.disabled) event.preventDefault();
             else button.disabled = true;
@@ -19,11 +20,14 @@
         form.addEventListener('submit', event => {
             if (button.disabled) event.preventDefault();
         });
-        form.addEventListener('formdata', () => { button.disabled = true; });
-        window.navigation?.addEventListener('navigate', event => {
-            if (event.formData && event.destination.url === form.action) {
-                event.signal.addEventListener('abort', unlock, { once: true });
-            }
+        // Debounce rapid pointer clicks on the native form only. This never
+        // disables the button or participates in the decision-start guard.
+        let lastNativePost = -Infinity;
+        form.addEventListener('formdata', event => {
+            if (!button.disabled) lastNativePost = event.timeStamp;
+        });
+        button.addEventListener('click', event => {
+            if (event.detail && event.timeStamp - lastNativePost < 250) event.preventDefault();
         });
         window.addEventListener('pageshow', event => { if (event.persisted) unlock(); });
     })();

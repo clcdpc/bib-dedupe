@@ -25,7 +25,7 @@
             }
             <p>Your decisions will remain saved in your queue when you sign back in.</p>
             <form asp-controller="Account" asp-action="SignOut" method="post" class="d-flex flex-wrap gap-2">
-                <a class="btn btn-primary" asp-controller="Decisions" asp-action="Index">Review decisions</a>
+                <a class="btn btn-primary" asp-controller="Decisions" asp-action="Index" asp-route-id="">Review decisions</a>
                 <button class="btn btn-secondary" type="submit">Sign out anyway</button>
                 <partial name="_SignOutGuard" />
             </form>

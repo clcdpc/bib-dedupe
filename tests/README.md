@@ -78,7 +78,9 @@ state. A failed lookup leaves the ordinary Decisions badge intact. The browser h
 to changes and immediately rechecks for missed changes, even during parsing. Review saves,
 AJAX removals and submissions dispatch a cancelable `decision-start` before sending.
 This cancels an outstanding sign-out check. The inline form guard prevents sign-out
-during a write and declines writes during sign-out, even if warning initialization is delayed.
+during a write and declines writes during an enhanced sign-out POST. A native form
+submission can stop without a cancellation event. The fallback filters rapid repeat
+clicks but relies on the server check and leaves queue operations usable.
 Each write finishes with `decision-change` and does not wait for a background refresh.
 Successful AJAX removal includes the remaining executable count, so an uncontested
 last removal clears the native warning immediately. Every accepted count, even a
@@ -106,8 +108,11 @@ Redirects and temporary errors leave the last known state intact. A later succes
 refresh uses the current reviewer's queue.
 If a different tab empties the queue while the confirmation is open, the dialog
 closes without signing out. After approval the client posts the form data
-and antiforgery token once to SignOut, waits for the redirect, then opens Home. An interrupted
-request leaves the warning in place and allows the reviewer to retry.
+and antiforgery token once to SignOut. Both enhanced POST paths return an explicit
+`signedOut: true` on success. The tab discards outstanding reads, clears the warning
+and notifies other tabs before opening Home. Other tabs keep their own protection
+until they reconcile with the server. An unexpected redirect or interrupted request
+leaves the warning in place and allows the reviewer to retry. Ordinary forms still redirect.
 
 A positive count installs the [native beforeunload warning](https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event).
 An unavailable initial count or an unverifiable sign-out POST also protects exits

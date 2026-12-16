@@ -67,6 +67,9 @@
   }
 
   function clearSession() {
+    // Superseded reads must also tell any waiting confirmation to stop.
+    latest = signedOut;
+    intent = null;
     setCount(null);
     modal.hide();
     message.textContent = '';
@@ -105,7 +108,15 @@
     modal.hide();
   }
 
-  async function changed(event) {
+  async function notifyTabs() {
+    try {
+      await channel?.postMessage('changed');
+    } catch (error) {
+      console.warn('Could not synchronize pending decisions.', error);
+    }
+  }
+
+  function changed(event) {
     const { detail } = event;
     // A confirmed save proves at least one pending entry, even if the next
     // page fails to load. Submission reserves the whole confirmed queue.
@@ -115,11 +126,8 @@
     // intervened, keep positive protection until a new read settles the conflict.
     if (count !== null && Number.isSafeInteger(remaining) && remaining >= 0 &&
         (observation === mutationStart || count === 0)) setCount(remaining);
-    try {
-      await Promise.all([refresh(), channel?.postMessage('changed')]);
-    } catch (error) {
-      console.warn('Could not synchronize pending decisions.', error);
-    }
+    refresh();
+    notifyTabs();
   }
 
   window.addEventListener('focus', refresh);
@@ -216,30 +224,30 @@
         headers: { 'X-Requested-With': 'XMLHttpRequest' }
       });
       if (response.status === 401) {
-        latest = null;
         clearSession();
         signOutButton.disabled = false;
         return;
       }
-      if (recheck && response.ok) {
-        const data = await response.json();
-        const pending = data.unavailable === true ? unavailable : data.count;
-        if (pending !== unavailable && (!Number.isSafeInteger(pending) || pending <= 0)) {
-          throw new Error('Invalid pending count');
-        }
-        // The POST is finished. A write can now cancel the intent while
-        // signOutCheck still prevents a duplicate sign-out.
-        signOutButton.disabled = false;
-        const current = await reconcileConfirmation(attempt, pending);
-        if (signOutCheck !== attempt) return;
-        if (current === 0 || current === signedOut) return;
-        describe(current !== unavailable);
-        modal.show();
+      if (!response.ok) throw new Error('Sign-out failed');
+      const data = await response.json();
+      signOutButton.disabled = false;
+      if (data.signedOut === true) {
+        clearSession();
+        notifyTabs();
+        location.assign(appBase);
         return;
       }
-      if (response.type !== 'opaqueredirect') throw new Error('Sign-out did not redirect');
-      allowOnce(appBase, {});
-      location.assign(appBase);
+      if (!recheck) throw new Error('Sign-out was not confirmed');
+      const pending = data.unavailable === true ? unavailable : data.count;
+      if (pending !== unavailable && (!Number.isSafeInteger(pending) || pending <= 0)) {
+        throw new Error('Invalid pending count');
+      }
+      // The POST is finished. A write can now cancel the intent while
+      // signOutCheck still prevents a duplicate sign-out.
+      const current = await reconcileConfirmation(attempt, pending);
+      if (signOutCheck !== attempt || current === 0 || current === signedOut) return;
+      describe(current !== unavailable);
+      modal.show();
     } catch {
       signOutButton.disabled = false;
       if (signOutCheck !== attempt) return;

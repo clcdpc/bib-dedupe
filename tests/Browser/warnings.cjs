@@ -209,15 +209,19 @@ test('filters, rows, controls, re-review, flag removal and queue removal preserv
   }
 });
 
-test('filters on bookmarked Pair List routes bypass only that navigation', async t => {
-  const { page: editor, context } = await setup(t);
-  await save(editor);
-  const page = await context.newPage();
-  await page.goto('/library/Pairs/Index#filters');
-  await native(page);
-  await navigate(page, () => page.locator('#tom').selectOption({ index: 1 }));
-  await native(page);
-});
+for (const path of ['/library/Pairs/Index#filters', '/library/Pairs/Index/9#filters']) {
+  test('filters bypass only internal navigation from ' + path, async t => {
+    const { page: editor, context } = await setup(t);
+    await save(editor);
+    const page = await context.newPage();
+    await page.goto(path);
+    await native(page);
+    const outcome = Promise.race(['dialog', 'load'].map(type => page.waitForEvent(type).then(() => type)));
+    await page.locator('#tom').selectOption({ index: 1 });
+    assert.equal(await outcome, 'load');
+    await native(page);
+  });
+}
 
 test('another tab follows save, remove and submit, and a different reviewer remains empty', async t => {
   const { page, context } = await setup(t);
@@ -394,7 +398,7 @@ for (const block of [true, false]) {
 
 for (const overlap of [false, true]) {
   test('count timeout on enhanced CheckSignOut requires approval, late zero=' + overlap, async t => {
-    const { page: editor, context, posts } = await setup(t, undefined, { countTimeout: true });
+    const { page: editor, context, posts, errors } = await setup(t, undefined, { countTimeout: true });
     const page = await context.newPage();
     await page.goto('/library/Pairs');
     await waitForInitialCount(page);
@@ -409,7 +413,7 @@ for (const overlap of [false, true]) {
     assert.equal(posts.length, 0);
     assert.ok(await dialog(page).isVisible());
     await native(page);
-    await click(page, anyway(page));
+    await confirmWithOpenEditor(page, editor, errors);
     await page.getByText('Log in').waitFor();
     assert.equal(posts.length, 1);
   });
@@ -439,7 +443,7 @@ test('count timeout on initial render recovers on refresh and a later 401 clears
   errors.length = 0;
 });
 
-test('sign-out elsewhere dismisses a stale confirmation despite an older positive response', { timeout: 20000 }, async t => {
+test('sign-out elsewhere triggers reconciliation without focus despite an older positive response', { timeout: 20000 }, async t => {
   const { page, context, headers, posts, errors } = await setup(t);
   await save(page);
   const other = await context.newPage();
@@ -458,20 +462,18 @@ test('sign-out elsewhere dismisses a stale confirmation despite an older positiv
     await other.evaluate(() => window.dispatchEvent(new Event('focus')));
     assert.deepEqual(await ready.promise, { count: 1 });
     await signOut(page).click();
-    await click(page, anyway(page));
+    const recheck = await pauseRequest(other, '/PendingCount', () => click(page, anyway(page)));
     await page.getByText('Log in').waitFor();
-    const [challenge] = await Promise.all([other.waitForResponse('**/PendingCount'),
-      other.evaluate(() => window.dispatchEvent(new Event('focus')))]);
+    // The notification alone cannot retire the other tab's warning.
+    await checkClose(other, true);
+    const [challenge] = await Promise.all([other.waitForResponse('**/PendingCount'), recheck.continue()]);
     assert.equal(challenge.status(), 401);
     await dialog(other).waitFor({ state: 'hidden' });
     const late = other.waitForResponse('**/PendingCount');
     gate.resolve();
     assert.deepEqual(await (await late).json(), { count: 1 });
     assert.equal(posts.length, 1);
-    await other.keyboard.press('a');
-    const seen = other.expectedDialog = [];
-    await Promise.all([other.waitForEvent('close'), other.close({ runBeforeUnload: true })]);
-    assert.deepEqual(seen, []);
+    await checkClose(other, false);
   } finally {
     gate.resolve();
   }
@@ -479,6 +481,58 @@ test('sign-out elsewhere dismisses a stale confirmation despite an older positiv
   errors.length = 0;
   await page.setExtraHTTPHeaders({ ...headers, 'X-Test-Login': 'true' });
   await click(page, page.getByText('Log in'));
+  await pending(context, 1);
+  await native(page);
+});
+
+for (const late of [false, true]) {
+  test('confirmed sign-out clears protection when Home is cancelled, delayed count=' + late, async t => {
+    const { page, context, posts } = await setup(t);
+    await save(page);
+    await signOut(page).click();
+    await anyway(page).waitFor();
+    const release = late && await focusRead(page, 1);
+    await page.evaluate(() => navigation.addEventListener('navigate', event => {
+      event.preventDefault();
+      window.stoppedHome = event.destination.url;
+    }, { once: true }));
+    await anyway(page).click();
+    await page.waitForFunction(() => window.stoppedHome);
+    assert.equal(await page.evaluate(() => window.stoppedHome), baseURL + '/library/');
+    if (release) await release();
+    assert.equal(posts.length, 1);
+    assert.equal((await context.request.get(countUrl)).status(), 401);
+    assert.equal(await dialog(page).count(), 0);
+    await checkClose(page, false);
+  });
+}
+
+test('a surviving document restores protection for the reviewer who signs back in', async t => {
+  const { page, context, headers } = await setup(t);
+  await save(page);
+  await signOut(page).click();
+  await anyway(page).waitFor();
+  await page.evaluate(() => navigation.addEventListener('navigate', e => e.preventDefault(), { once: true }));
+  await Promise.all([page.waitForResponse('**/Account/SignOut'), anyway(page).click()]);
+  assert.equal((await context.request.get(countUrl)).status(), 401);
+  await page.setExtraHTTPHeaders({ 'X-Test-Reviewer': 'another@example.test', 'X-Test-Login': 'true' });
+  const other = await focusRead(page, 0);
+  await other();
+  await page.setExtraHTTPHeaders(headers);
+  const original = await focusRead(page, 1);
+  await original();
+  await pending(context, 1);
+  await checkClose(page, true);
+});
+
+test('an unrelated redirect cannot confirm sign-out or retire a valid warning', async t => {
+  const { page, context } = await setup(t);
+  await save(page);
+  await signOut(page).click();
+  await page.route('**/Account/SignOut', route =>
+    route.fulfill({ status: 302, headers: { Location: '/library/' } }));
+  await anyway(page).click();
+  await page.locator('#signout-error').waitFor();
   await pending(context, 1);
   await native(page);
 });
@@ -994,9 +1048,16 @@ async function commitWithoutBroadcast(editor) {
   assert.equal((await save.fetch()).status(), 200);
 }
 
+async function confirmWithOpenEditor(page, editor, errors) {
+  const [refresh] = await Promise.all([editor.waitForResponse('**/PendingCount'), click(page, anyway(page))]);
+  assert.equal(refresh.status(), 401);
+  assert.ok(errors.every(msg => /401/.test(msg)), errors.join('\n'));
+  errors.length = 0;
+}
+
 for (const order of ['no overlap', 'zero before POST response', 'zero after reconciliation']) {
   test('positive CheckSignOut still requires explicit confirmation: ' + order, async t => {
-    const { page: editor, context, posts } = await setup(t);
+    const { page: editor, context, posts, errors } = await setup(t);
     const page = await context.newPage();
     await page.goto('/library/Pairs');
     await waitForInitialCount(page);
@@ -1020,7 +1081,7 @@ for (const order of ['no overlap', 'zero before POST response', 'zero after reco
     await pending(context, 1);
     assert.equal(checks.length, 1);
     assert.equal(posts.length, 0);
-    await click(page, anyway(page));
+    await confirmWithOpenEditor(page, editor, errors);
     assert.equal(posts.length, 1);
     assert.equal((await context.request.get(countUrl)).status(), 401);
   });
@@ -1067,7 +1128,7 @@ test('a competing modal during CheckSignOut keeps focus and releases the write g
   assert.equal(posts.length, 0);
 });
 
-for (const outcome of ['failure', '401', 'removal', 'competing modal', 'fresh attempt']) {
+for (const outcome of ['failure', '401', 'newer 401', 'removal', 'competing modal', 'fresh attempt']) {
   test('CheckSignOut reconciliation respects ' + outcome, async t => {
     const { page, context, posts, errors } = await setup(t);
     await save(page);
@@ -1092,9 +1153,18 @@ for (const outcome of ['failure', '401', 'removal', 'competing modal', 'fresh at
       await checkClose(page, false);
       return;
     }
-    if (outcome === 'failure' || outcome === '401') {
+    if (outcome === 'failure' || outcome === '401' || outcome === 'newer 401') {
       const status = outcome === 'failure' ? 503 : 401;
-      await deliver(page, reconcile, { status });
+      if (outcome === 'newer 401') {
+        const stale = await reconcile.fetch();
+        assert.deepEqual(await stale.json(), { count: 1 });
+        const newer = await pauseRequest(page, '/PendingCount', () =>
+          page.evaluate(() => window.dispatchEvent(new Event('focus'))));
+        await deliver(page, newer, { status });
+        await deliver(page, reconcile, { response: stale });
+      } else {
+        await deliver(page, reconcile, { status });
+      }
       if (status === 503) {
         await review(page).waitFor();
         assert.match(await dialog(page).innerText(), /could not confirm.*1 decision/i);
@@ -1453,6 +1523,47 @@ for (const mode of ['block', 'partial']) {
     await click(page, page.getByText('Log in'));
     await pending(context, 1);
   });
+}
+
+for (const legacy of [false, true]) {
+  for (const action of ['Remove', 'Submit', 'Save']) {
+    test('interrupted fallback permits ' + action + ' and retry, Navigation API hidden=' + legacy, async t => {
+      const { page, context } = await setup(t, undefined, { block: true });
+      if (legacy) await page.addInitScript(() => Object.defineProperty(window, 'navigation', { value: undefined }));
+      await save(page);
+      if (action !== 'Save') await click(page, menu(page, 'Decisions'));
+      const path = '/Account/CheckSignOut';
+      const checks = trackPosts(page, path);
+      const stopped = page.waitForEvent('requestfailed', r => r.url().endsWith(path));
+      const request = await pauseRequest(page, path, () => page.evaluate(() => {
+        setTimeout(() => window.stop(), 400);
+        document.querySelector('.signout').click();
+      }));
+      assert.match((await stopped).failure().errorText, /ABORT/i);
+      await request.continue().catch(() => {}); // The browser already cancelled this POST.
+      await pending(context, 1);
+
+      const write = action === 'Save' ? '/review/resolve' : '/Decisions/' + action;
+      const button = action === 'Save' ? resolveButton : action === 'Submit' ? '#confirm-submit' : '.remove-form button';
+      if (action === 'Submit') await page.click('#submit-decisions');
+      const mutation = await pauseRequest(page, write, () => page.click(button));
+      await page.evaluate(() => document.getElementById('signout-form').requestSubmit());
+      assert.equal(checks.length, 1);
+      const response = await mutation.fetch();
+      assert.equal(response.status(), 200);
+      await pending(context, action === 'Save' ? 2 : 0);
+      if (action === 'Remove') {
+        await mutation.fulfill({ response });
+        await page.locator('.remove-form').waitFor({ state: 'detached' });
+      } else {
+        await navigate(page, () => mutation.fulfill({ response }));
+      }
+      await click(page, signOut(page));
+      assert.equal(checks.length, 2);
+      if (action === 'Save') await dialog(page).getByText(/2 decisions waiting/).waitFor();
+      else assert.equal((await context.request.get(countUrl)).status(), 401);
+    });
+  }
 }
 
 for (const flags of [false, true]) {
@@ -1864,6 +1975,28 @@ test('an aborted Navigation API attempt cannot exempt an immediate tab close', a
   assert.deepEqual(seen, ['beforeunload']);
   await pending(context, 1);
 });
+
+for (const base of ['', '/library']) {
+  for (const suffix of ['', '/Index', '/Index/9']) {
+    const path = base + '/Decisions' + suffix;
+    test('Review decisions stays internal from ' + path, async t => {
+      const { page, context, posts } = await setup(t, base + '/review/1/2');
+      await save(page);
+      const tab = await context.newPage();
+      await tab.goto(path);
+      const menuUrl = await menu(tab, 'Decisions').getAttribute('href');
+      await signOut(tab).click();
+      const outcome = Promise.race(['dialog', 'load'].map(type => tab.waitForEvent(type).then(() => type)));
+      await review(tab).click();
+      assert.equal(await outcome, 'load');
+      assert.equal(tab.url(), baseURL + base + '/Decisions');
+      assert.equal(menuUrl, base + '/Decisions');
+      assert.equal(posts.length, 0);
+      await pending(context, 1, base);
+      await checkClose(tab, true);
+    });
+  }
+}
 
 test('a fallback navigation cancelled after form serialization can be retried', async t => {
   const { page, context, posts } = await setup(t, undefined, { block: true });

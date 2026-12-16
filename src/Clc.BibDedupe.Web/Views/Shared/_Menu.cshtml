@@ -20,9 +20,9 @@
 <nav class="menu@(showSummary ? " menu--with-summary" : string.Empty)">
     <div class="menu-content">
         <div class="menu-links">
-            <a data-app-nav asp-controller="Pairs" asp-action="Index">Pair List</a>
-            <a data-app-nav asp-controller="Decisions" asp-action="Index">Decisions <span class="badge">@decisionCount</span></a>
-            <a data-app-nav asp-controller="Decisions" asp-action="Batches">Batch History</a>
+            <a data-app-nav asp-controller="Pairs" asp-action="Index" asp-route-id="">Pair List</a>
+            <a data-app-nav asp-controller="Decisions" asp-action="Index" asp-route-id="">Decisions <span class="badge">@decisionCount</span></a>
+            <a data-app-nav asp-controller="Decisions" asp-action="Batches" asp-route-id="">Batch History</a>
             @if (currentPair is null)
             {
                 <span class="disabled" data-current-pair="true" aria-disabled="true">Current Pair</span>
@@ -81,7 +81,7 @@
                 <p class="mb-0" id="signout-saved">Your decisions will remain saved in your queue when you sign back in.</p>
             </div>
             <div class="modal-footer">
-                <a data-app-nav class="btn btn-primary" asp-controller="Decisions" asp-action="Index">Review decisions</a>
+                <a data-app-nav class="btn btn-primary" asp-controller="Decisions" asp-action="Index" asp-route-id="">Review decisions</a>
                 <button type="button" class="btn btn-secondary" id="signout-anyway">Sign out anyway</button>
             </div>
         </div>
