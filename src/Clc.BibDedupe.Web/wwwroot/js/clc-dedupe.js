@@ -563,7 +563,9 @@
                 queueVersion: page?.dataset.queueVersion ?? ''
             });
             const currentPairUrl = window.location.href;
+            if (!window.dispatchEvent(new Event('decision-start', { cancelable: true }))) return;
             let response;
+            let nextUrl;
             try {
                 setButtonsLocked(true);
                 response = await fetch(url, {
@@ -578,12 +580,10 @@
                 const data = await response.json().catch(() => ({}));
                 if (!response.ok) {
                     const message = data.error || 'Unable to save this decision. Remove any conflicting merges and try again.';
-                    window.dispatchEvent(new Event('decision-change'));
                     window.alert(message);
                     setButtonsLocked(false);
                     return;
                 }
-                window.dispatchEvent(new CustomEvent('decision-change', { detail: 'saved' }));
                 const badge = document.querySelector('.menu .badge');
                 if (badge && !data.reReview) {
                     badge.textContent = (parseInt(badge.textContent || '0', 10) + 1).toString();
@@ -606,16 +606,17 @@
                     reviewUrl: currentPairUrl,
                     target: data.reReview ? 'list' : 'review'
                 });
-                const nextUrl = data.nextPairUrl || reviewUrl || window.location.href;
-                navigateInApp(nextUrl);
+                nextUrl = data.nextPairUrl || reviewUrl || window.location.href;
             } catch (err) {
-                window.dispatchEvent(new Event('decision-change'));
                 console.error(err.message);
                 setButtonsLocked(false);
                 if (!response) {
                     window.alert('Could not confirm whether your decision was saved. Check Decisions before trying again.');
                 }
+            } finally {
+                window.dispatchEvent(new CustomEvent('decision-change', { detail: { saved: response?.ok } }));
             }
+            if (nextUrl) navigateInApp(nextUrl);
         });
     });
 

@@ -2842,7 +2842,8 @@ public class DecisionProcessingSqlIntegrationTests
             new Microsoft.AspNetCore.DataProtection.EphemeralDataProtectionProvider());
         (await page.BuildAsync(OtherReviewer, 60, 70)).Should().BeNull();
         var remove = CreateDecisionsController(store, Mock.Of<IDecisionSubmissionService>(MockBehavior.Strict), OtherReviewer);
-        (await remove.Remove(60, 70, Convert.ToBase64String(displayedVersion))).Should().BeOfType<OkResult>();
+        var response = (await remove.Remove(60, 70, Convert.ToBase64String(displayedVersion))).Should().BeOfType<OkObjectResult>().Subject;
+        JsonSerializer.SerializeToElement(response.Value).GetProperty("pendingCount").GetInt32().Should().Be(0);
         (await store.CountAsync(OtherReviewer)).Should().Be(0);
 
         var effectsBefore = await db.QuerySingleAsync<int>("SELECT COUNT(*) FROM Polaris.CatalogEffects;");
@@ -2926,8 +2927,9 @@ public class DecisionProcessingSqlIntegrationTests
                 DecisionSummary.From(displayed).KeepRight.Should().Be(1);
             }
             var removed = displayed.Single(d => d.Pair.LeftBibId == 30);
-            (await controller.Remove(30, 40, Convert.ToBase64String(removed.QueueVersion!))).Should().BeOfType<OkResult>();
+            var response = (await controller.Remove(30, 40, Convert.ToBase64String(removed.QueueVersion!))).Should().BeOfType<OkObjectResult>().Subject;
             displayed = displayed.Where(d => d != removed).ToArray();
+            JsonSerializer.SerializeToElement(response.Value).GetProperty("pendingCount").GetInt32().Should().Be(displayed.Count);
         }
 
         (await controller.Submit(SerializeSnapshot(displayed))).Should().BeOfType<OkObjectResult>();

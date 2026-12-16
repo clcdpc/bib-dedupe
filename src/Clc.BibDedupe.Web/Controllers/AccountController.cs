@@ -22,7 +22,8 @@ public class AccountController : Controller
         if (string.IsNullOrWhiteSpace(email)) return Forbid();
 
         var pending = await store.CountPendingAsync(email);
-        return pending == 0 ? await SignOut() : View(pending);
+        if (pending == 0) return await SignOut();
+        return Request.IsAjaxRequest() ? Ok(new { count = pending }) : View(pending);
     }
 
     [AllowAnonymous]

@@ -134,13 +134,25 @@ public class DecisionsControllerTests
     }
 
     [TestMethod]
-    public async Task Remove_Returns_Ok_For_Ajax_Requests()
+    public async Task Remove_Returns_The_Reviewers_Remaining_Pending_Count()
     {
         _store.Setup(s => s.RemoveAsync(UserEmail, 10, 20, It.Is<byte[]>(v => v.Length == 8 && v.All(b => b == 0)))).ReturnsAsync(true);
+        _store.Setup(s => s.CountPendingAsync(UserEmail)).ReturnsAsync(2);
 
-        (await CreateController(ajax: true).Remove(10, 20, Version)).Should().BeOfType<OkResult>();
+        var response = (await CreateController(ajax: true).Remove(10, 20, Version)).Should().BeOfType<OkObjectResult>().Subject;
+        JsonSerializer.Serialize(response.Value).Should().Be("""{"pendingCount":2}""");
 
         _store.Verify(s => s.RemoveAsync(UserEmail, 10, 20, It.Is<byte[]>(v => v.Length == 8 && v.All(b => b == 0))), Times.Once);
+    }
+
+    [TestMethod]
+    public async Task Remove_Still_Succeeds_When_The_Count_Fails_After_Commit()
+    {
+        _store.Setup(s => s.RemoveAsync(UserEmail, 10, 20, It.IsAny<byte[]>())).ReturnsAsync(true);
+        _store.Setup(s => s.CountPendingAsync(UserEmail)).ThrowsAsync(new TimeoutException());
+
+        var response = (await CreateController(ajax: true).Remove(10, 20, Version)).Should().BeOfType<OkObjectResult>().Subject;
+        JsonSerializer.Serialize(response.Value).Should().Be("""{"pendingCount":null}""");
     }
 
     [TestMethod]

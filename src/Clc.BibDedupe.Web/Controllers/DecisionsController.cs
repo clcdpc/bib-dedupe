@@ -14,7 +14,8 @@ public class DecisionsController(
     IDecisionStore store,
     IDecisionSubmissionService submissionService,
     IDecisionBatchHistoryService historyService,
-    IDeletionReviewFlagStore? flags = null) : Controller
+    IDeletionReviewFlagStore? flags = null,
+    ILogger<DecisionsController>? logger = null) : Controller
 {
     private const string RefreshQueue = "Refresh the Decisions page and review the queue before trying again.";
 
@@ -104,9 +105,20 @@ public class DecisionsController(
             return Request.IsAjaxRequest() ? Conflict(new { error = message }) : Conflict(message);
         }
 
-        return Request.IsAjaxRequest()
-            ? Ok()
-            : RedirectToAction(nameof(Index));
+        if (!Request.IsAjaxRequest()) return RedirectToAction(nameof(Index));
+
+        int? pendingCount = null;
+        try
+        {
+            pendingCount = await store.CountPendingAsync(email);
+        }
+        catch (Exception ex)
+        {
+            // Removal already committed. Leave the warning intact until the next refresh.
+            logger?.LogWarning(ex, "Could not refresh the pending count after removing a decision.");
+        }
+
+        return Ok(new { pendingCount });
     }
 
     [HttpPost]

@@ -149,12 +149,13 @@ document.addEventListener('DOMContentLoaded', () => {
         return;
       }
 
+      const token = submitForm.querySelector('input[name="__RequestVerificationToken"]').value;
+      if (!window.dispatchEvent(new Event('decision-start', { cancelable: true }))) return;
       setError(confirmError);
       pending = true;
       updateControls();
 
-      const token = submitForm.querySelector('input[name="__RequestVerificationToken"]').value;
-
+      let submitted = false;
       try {
         const response = await fetch(submitForm.action, {
           method: 'POST',
@@ -166,23 +167,24 @@ document.addEventListener('DOMContentLoaded', () => {
         });
 
         if (!response.ok) {
-          window.dispatchEvent(new Event('decision-change'));
           const data = await response.json().catch(() => ({}));
           const message = data.error || 'Unable to submit decisions at this time.';
           showSubmissionError(message);
           return;
         }
 
-        window.dispatchEvent(new CustomEvent('decision-change', { detail: 'submitted' }));
-        modal.hide();
-        window.location.reload();
+        submitted = true;
       } catch (err) {
-        window.dispatchEvent(new Event('decision-change'));
         console.error(err);
         showSubmissionError('An unexpected error occurred.');
       } finally {
+        window.dispatchEvent(new CustomEvent('decision-change', { detail: { submitted, pendingCount: submitted ? 0 : null } }));
         pending = false;
         updateControls();
+      }
+      if (submitted) {
+        modal.hide();
+        window.location.reload();
       }
     });
   }
@@ -195,9 +197,11 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       setError(errorAlert);
       const body = new URLSearchParams(new FormData(form));
+      if (!window.dispatchEvent(new Event('decision-start', { cancelable: true }))) return;
       pending = true;
       updateControls();
 
+      let pendingCount;
       try {
         const response = await fetch(form.action, {
           method: 'POST',
@@ -207,14 +211,14 @@ document.addEventListener('DOMContentLoaded', () => {
           body,
         });
 
-        window.dispatchEvent(new Event('decision-change'));
+        const data = await response.json().catch(() => null);
         if (!response.ok) {
-          const data = await response.json().catch(() => ({}));
-          const message = data.error || 'Unable to remove this decision while processing is in progress.';
+          const message = data?.error || 'Unable to remove this decision while processing is in progress.';
           setError(errorAlert, message);
           return;
         }
 
+        pendingCount = data?.pendingCount;
         const row = form.closest('tr');
         row?.remove();
         const badge = document.querySelector('.menu .badge');
@@ -224,10 +228,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
         updateSummaryDisplay(calculateSummary(getRows()));
       } catch (err) {
-        window.dispatchEvent(new Event('decision-change'));
         console.error(err);
         setError(errorAlert, 'Unable to remove this decision.');
       } finally {
+        window.dispatchEvent(new CustomEvent('decision-change', { detail: { pendingCount } }));
         pending = false;
         updateControls();
       }

@@ -4,6 +4,21 @@
         const form = document.currentScript.closest('form');
         const button = form.querySelector('button');
         const unlock = () => { button.disabled = false; };
+        // Serialize queue writes with sign-out even if the warning script loads mid-request.
+        window.addEventListener('decision-start', event => {
+            if (button.disabled) event.preventDefault();
+            else button.disabled = true;
+        });
+        window.addEventListener('decision-change', ({ detail }) => {
+            unlock();
+            // Keep the initial snapshot current if the async warning script is still loading.
+            const remaining = detail?.pendingCount;
+            if (Number.isSafeInteger(remaining) && remaining >= 0) form.dataset.pendingCount = remaining;
+            else if (detail?.saved && form.dataset.pendingCount === '0') form.dataset.pendingCount = '1';
+        });
+        form.addEventListener('submit', event => {
+            if (button.disabled) event.preventDefault();
+        });
         form.addEventListener('formdata', () => { button.disabled = true; });
         window.navigation?.addEventListener('navigate', event => {
             if (event.formData && event.destination.url === form.action) {

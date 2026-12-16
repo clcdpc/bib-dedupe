@@ -11,9 +11,10 @@
   const signedOut = Symbol('signed out');
   let count;
   let latest;
+  let receivedCrossTabCount = false;
   let intent;
   let signOutCheck;
-  let confirmed = false;
+  let postingTo;
 
   function beforeUnload(event) {
     const navigation = intent;
@@ -57,7 +58,7 @@
     }
   }
 
-  function refresh() {
+  function refresh(source) {
     const request = readCount().then(value => {
       // A sign-out check must also follow any newer refresh started while it was waiting.
       if (request !== latest) return latest;
@@ -68,7 +69,10 @@
         signOutError.hidden = true;
         return signedOut;
       }
-      if (value !== null) setCount(value);
+      if (value !== null) {
+        if (source === 'broadcast') receivedCrossTabCount = true;
+        setCount(value);
+      }
       if (dialog.classList.contains('show')) {
         if (value === 0) modal.hide();
         else describe(value !== null);
@@ -83,13 +87,26 @@
   let channel;
   if ('BroadcastChannel' in window) {
     channel = new BroadcastChannel('bib-dedupe:queue:' + appBase);
-    channel.onmessage = refresh;
+    channel.onmessage = () => refresh('broadcast');
   }
-  async function changed({ detail: result }) {
+
+  function starting(event) {
+    if (event.defaultPrevented) return;
+    receivedCrossTabCount = false;
+    signOutCheck = null;
+    latest = null;
+    modal.hide();
+  }
+
+  async function changed({ detail }) {
     // A confirmed save proves at least one pending entry, even if the next
     // page fails to load. Submission reserves the whole confirmed queue.
-    if (result === 'saved' && !count) setCount(1);
-    if (result === 'submitted') setCount(0);
+    if (detail?.saved && count === 0) setCount(1);
+    const remaining = detail?.pendingCount;
+    // A competing write may have committed after this response was prepared.
+    // Preserve the cross-tab read until the post-write refresh settles.
+    if (count !== null && (detail?.submitted || !receivedCrossTabCount) &&
+        Number.isSafeInteger(remaining) && remaining >= 0) setCount(remaining);
     try {
       await Promise.all([refresh(), channel?.postMessage('changed')]);
     } catch (error) {
@@ -122,7 +139,7 @@
     if (target.href.includes('#') && target.pathname === location.pathname &&
         target.search === location.search) return;
     const path = target.pathname.slice(appBase.length);
-    if (path && !/^(Pairs|Decisions(?:\/Batches|\/RemoveFlag)?|review(?:\/\d+\/\d+)?)\/?$/i.test(path)) return;
+    if (path && !/^(Pairs|Decisions(?:\/Batches|\/Remove|\/RemoveFlag)?|review(?:\/\d+\/\d+)?)\/?$/i.test(path)) return;
     const next = { source: event };
     intent = next;
     setTimeout(() => { if (intent === next) intent = null; }, 250);
@@ -149,6 +166,10 @@
   window.addEventListener('submit', event => {
     const target = event.target;
     if (event.defaultPrevented || !target.matches('form[data-app-nav]')) return;
+    if (target.matches('.remove-form')) {
+      if (signOutButton.disabled) return event.preventDefault();
+      signOutCheck = null;
+    }
     const destination = event.submitter?.formTarget || target.target;
     if (destination && destination !== '_self') return;
     allowOnce(event.submitter?.hasAttribute('formaction') ? event.submitter.formAction : target.action, event);
@@ -157,14 +178,34 @@
   async function postSignOut(event) {
     if (event.defaultPrevented || event.target !== form) return;
     event.preventDefault();
+    if (signOutButton.disabled) return;
     signOutButton.disabled = true;
     signOutError.hidden = true;
+    const recheck = postingTo === form.action;
+    const attempt = { lastRead: latest };
+    signOutCheck = attempt;
     try {
-      // Keep the guard until the POST actually completes. The existing action
-      // redirects to Home after clearing the cookie. Load that page only once.
-      const response = await fetch(signoutUrl, {
-        method: 'POST', body: new URLSearchParams(new FormData(form)), redirect: 'manual'
+      // Only explicit approval goes straight to SignOut. A zero GET can be
+      // stale by the time the server receives the POST.
+      const response = await fetch(postingTo, {
+        method: 'POST', body: new URLSearchParams(new FormData(form)), redirect: 'manual',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }
       });
+      if (recheck && response.ok) {
+        const { count: pending } = await response.json();
+        if (!Number.isSafeInteger(pending) || pending <= 0) throw new Error('Invalid pending count');
+        // A cross-tab invalidation may already have superseded this POST's count.
+        const current = latest === attempt.lastRead ? pending : await latest;
+        signOutButton.disabled = false;
+        if (current === 0 || current === signedOut) return;
+        if (current !== null) setCount(current);
+        else if (!count) setCount(pending);
+        if (signOutCheck === attempt) {
+          describe(current !== null);
+          modal.show();
+        }
+        return;
+      }
       if (response.type !== 'opaqueredirect') throw new Error('Sign-out did not redirect');
       allowOnce(appBase, {});
       location.assign(appBase);
@@ -172,13 +213,15 @@
       signOutButton.disabled = false;
       signOutError.hidden = false;
       signOutButton.focus();
+    } finally {
+      if (signOutCheck === attempt) signOutCheck = null;
     }
   }
 
-  function signOut() {
+  function signOut(destination) {
     if (signOutButton.disabled) return;
     modal.hide();
-    confirmed = true;
+    postingTo = destination;
     // Let validation and other submit handlers cancel before sending the form.
     window.addEventListener('submit', postSignOut);
     try {
@@ -186,12 +229,12 @@
       else signOutButton.click();
     } finally {
       window.removeEventListener('submit', postSignOut);
-      confirmed = false;
+      postingTo = null;
     }
   }
 
   async function checkSignOut(event) {
-    if (confirmed || event.defaultPrevented) return;
+    if (postingTo || event.defaultPrevented) return;
     event.preventDefault();
     if (signOutButton.disabled || signOutCheck || document.body.classList.contains('modal-open')) return;
     const check = refresh();
@@ -202,7 +245,7 @@
     if (count === null) {
       location.assign(appBase);
     } else if (current === 0) {
-      signOut();
+      signOut(form.action);
     } else {
       describe(current !== null);
       modal.show();
@@ -214,11 +257,12 @@
   });
   dialog.addEventListener('shown.bs.modal', () => review.focus());
   dialog.addEventListener('hidden.bs.modal', () => signOutButton.focus());
-  document.getElementById('signout-anyway').addEventListener('click', signOut);
+  document.getElementById('signout-anyway').addEventListener('click', () => signOut(signoutUrl));
 
   // Install the enhancement only after all its controls are ready. Until then
   // a normal POST checks the authenticated queue and renders the same choices.
   form.addEventListener('submit', checkSignOut);
+  window.addEventListener('decision-start', starting);
   window.addEventListener('decision-change', changed);
   setCount(Number(form.dataset.pendingCount));
   // A mutation can happen between rendering and subscription, even during parsing.

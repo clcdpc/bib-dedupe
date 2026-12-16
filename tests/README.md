@@ -67,10 +67,19 @@ is unavailable. The server checks the signed-in reviewer's pending count. An emp
 queue signs out immediately. Otherwise a standalone page offers Review decisions
 and Sign out anyway. Only the latter posts to `Account/SignOut`. Both forms use
 antiforgery tokens. The enhanced flow offers the same choices in the existing modal.
+Even if the browser just read zero, its POST goes to `CheckSignOut`. If the server
+finds pending decisions, it returns the count for the modal and keeps the session open.
 
 Review and the shared layout start with a server count. The warning script subscribes
-to changes and immediately rechecks for missed changes, even during parsing. Queue actions
-publish a `decision-change` event and finish without waiting for a response. The
+to changes and immediately rechecks for missed changes, even during parsing. Review saves,
+AJAX removals and submissions dispatch a cancelable `decision-start` before sending.
+This cancels an outstanding sign-out check. The inline form guard prevents sign-out
+during a write and declines writes during sign-out, even if warning initialization is delayed.
+Each write finishes with `decision-change` and does not wait for a background refresh.
+Successful AJAX removal includes the remaining executable count, so the last removal
+clears the native warning immediately. If that count is unavailable, the removal still
+succeeds and the next successful refresh reconciles the warning. Ordinary Remove forms
+use the internal navigation policy when `decisions.js` is unavailable. The
 warning script notifies other tabs through a PathBase-specific BroadcastChannel
 carrying only an invalidation. Each tab
 reads its own uncached count, also on focus, return to visibility, history restoration

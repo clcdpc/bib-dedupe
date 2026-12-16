@@ -124,7 +124,7 @@ else
                             }
                         </td>
                         <td>
-                            <form asp-action="Remove" method="post" class="remove-form">
+                            <form data-app-nav asp-action="Remove" method="post" class="remove-form">
                                 @Html.AntiForgeryToken()
                                 <input type="hidden" name="leftBibId" value="@d.Pair.LeftBibId" />
                                 <input type="hidden" name="rightBibId" value="@d.Pair.RightBibId" />
