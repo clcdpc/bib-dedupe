@@ -53,31 +53,50 @@ DevTools Protocol and is skipped in Firefox. Stop the host with Ctrl+C after tes
 Run `node tests/Browser/warnings.cjs` with the same host and browser settings.
 The fixture signs out through the application's antiforgery-protected POST and uses
 a test-only identity on the next login. The tests use real keyboard input and browser
-dialog events for close and reload. They do not depend on the browser's wording.
+dialog events for close and reload. They also delay or block the warning script,
+interrupt initialization and exercise failed synchronization after real queue writes.
+The synthetic submission fixture can keep a started batch visible on the next page.
 
 The menu badge counts all queue rows. The warning counts only the signed-in reviewer's
 unsubmitted rows. A reservation covers the entire queue until the batch completes or
 fails. Any remaining rows then count again. Flags and batch history are separate.
 The sample-data session store partitions its queue by reviewer and has no reservations.
 
-Review and the shared layout start with a server count. Queue actions notify other tabs
-through a PathBase-specific BroadcastChannel carrying only an invalidation. Each tab
+The menu posts to `Account/CheckSignOut` before initialization or when the script
+is unavailable. The server checks the signed-in reviewer's pending count. An empty
+queue signs out immediately. Otherwise a standalone page offers Review decisions
+and Sign out anyway. Only the latter posts to `Account/SignOut`. Both forms use
+antiforgery tokens. The enhanced flow offers the same choices in the existing modal.
+
+Review and the shared layout start with a server count. The warning script subscribes
+to changes and immediately rechecks for missed changes, even during parsing. Queue actions
+publish a `decision-change` event and finish without waiting for a response. The
+warning script notifies other tabs through a PathBase-specific BroadcastChannel
+carrying only an invalidation. Each tab
 reads its own uncached count, also on focus, return to visibility, history restoration
 and before sign-out. A visible tab checks once a minute for background recovery or
 missed notifications. Changes can take until the next successful check to appear.
 A failed check preserves the last known state and offers both sign-out choices.
 If a different tab empties the queue while the confirmation is open, the dialog
-closes without signing out. After approval the client posts the original form
-and antiforgery token once, waits for the redirect, then opens Home. An interrupted
+closes without signing out. After approval the client posts the form data
+and antiforgery token once to SignOut, waits for the redirect, then opens Home. An interrupted
 request leaves the warning in place and allows the reviewer to retry.
 
 Only a positive count installs the [native beforeunload warning](https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event).
-The browser controls the wording, may require prior interaction, and may skip the
+Native prompts require functioning JavaScript and browser support. The browser
+controls the wording, may require prior interaction, and may skip the
 prompt on mobile or during OS termination. Refresh, Back, Forward and address-bar
 navigation can trigger the same prompt as closing a tab. Firefox may exclude a page
 with this listener from its back-forward cache. Mark same-tab application links and
-forms with `data-app-nav` and use `pendingDecisions.navigate` for scripted navigation.
+forms with `data-app-nav`. Scripted navigation dispatches `app-navigation` with
+the destination URL in `detail`, then navigates directly. Only recognized routes
+within the app base qualify. A fragment on another document is preserved.
+A same-document fragment or a cancelled navigation leaves the next exit protected.
 Keep the path check in sync with the corresponding MVC routes.
+
+Review again returns to the saved URL. A pre-existing limitation of a generic
+`/review` bookmark is that it can resolve to a different pair after filters
+change in another tab. The fragment tests use explicit pair URLs.
 
 ### MARC comparison rules and coverage
 

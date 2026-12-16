@@ -112,9 +112,12 @@ sealed class BrowserFlags(IHttpContextAccessor accessor) : IDeletionReviewFlagSt
     }
 }
 
-sealed class BrowserBatches(IDecisionStore store) : IDecisionSubmissionService, IDecisionBatchHistoryService
+sealed class BrowserBatches(IDecisionStore store, IHttpContextAccessor accessor) : IDecisionSubmissionService, IDecisionBatchHistoryService
 {
-    public Task<DecisionBatchStatus?> GetCurrentBatchAsync(string userEmail) => Task.FromResult<DecisionBatchStatus?>(null);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DecisionBatchStatus> batches = new();
+
+    public Task<DecisionBatchStatus?> GetCurrentBatchAsync(string userEmail) =>
+        Task.FromResult(batches.GetValueOrDefault(userEmail));
     public async Task<DecisionSubmissionResult> SubmitAsync(string userEmail, IReadOnlySet<string> expectedQueue)
     {
         var queued = (await store.GetAllAsync(userEmail)).ToList();
@@ -125,7 +128,10 @@ sealed class BrowserBatches(IDecisionStore store) : IDecisionSubmissionService, 
 
         foreach (var d in queued)
             await store.RemoveAsync(userEmail, d.Pair.LeftBibId, d.Pair.RightBibId, d.QueueVersion!);
-        return DecisionSubmissionResult.Started(new DecisionBatchStatus { StartedAt = DateTimeOffset.UtcNow, JobId = "test" });
+        var batch = new DecisionBatchStatus { BatchId = 1, StartedAt = DateTimeOffset.UtcNow, JobId = "test" };
+        if (accessor.HttpContext!.Request.Headers.ContainsKey("X-Test-Show-Batch"))
+            batches[userEmail] = batch;
+        return DecisionSubmissionResult.Started(batch);
     }
 
     public Task<IReadOnlyList<DecisionBatchHistory>> GetHistoryAsync(string userEmail)

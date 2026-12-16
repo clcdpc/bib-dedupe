@@ -166,18 +166,18 @@ document.addEventListener('DOMContentLoaded', () => {
         });
 
         if (!response.ok) {
-          window.pendingDecisions.changed();
+          window.dispatchEvent(new Event('decision-change'));
           const data = await response.json().catch(() => ({}));
           const message = data.error || 'Unable to submit decisions at this time.';
           showSubmissionError(message);
           return;
         }
 
-        window.pendingDecisions.changed('submitted');
+        window.dispatchEvent(new CustomEvent('decision-change', { detail: 'submitted' }));
         modal.hide();
         window.location.reload();
       } catch (err) {
-        window.pendingDecisions.changed();
+        window.dispatchEvent(new Event('decision-change'));
         console.error(err);
         showSubmissionError('An unexpected error occurred.');
       } finally {
@@ -207,8 +207,7 @@ document.addEventListener('DOMContentLoaded', () => {
           body,
         });
 
-        // Reconcile the warning before presenting the updated queue.
-        await window.pendingDecisions.changed();
+        window.dispatchEvent(new Event('decision-change'));
         if (!response.ok) {
           const data = await response.json().catch(() => ({}));
           const message = data.error || 'Unable to remove this decision while processing is in progress.';
@@ -225,7 +224,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         updateSummaryDisplay(calculateSummary(getRows()));
       } catch (err) {
-        window.pendingDecisions.changed();
+        window.dispatchEvent(new Event('decision-change'));
         console.error(err);
         setError(errorAlert, 'Unable to remove this decision.');
       } finally {

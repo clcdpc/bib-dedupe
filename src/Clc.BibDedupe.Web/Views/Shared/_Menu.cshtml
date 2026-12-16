@@ -55,10 +55,12 @@
         }
     </div>
     <div class="menu-signout">
-        <form asp-controller="Account" asp-action="SignOut" method="post" id="signout-form"
+        <form asp-controller="Account" asp-action="CheckSignOut" method="post" id="signout-form"
+              data-signout-url="@Url.Action("SignOut", "Account")"
               data-pending-count="@pendingCount" data-count-url="@Url.Action("PendingCount", "Decisions")"
               data-app-base="@Url.Content("~/")">
             <button type="submit" class="signout">Sign out</button>
+            <partial name="_SignOutGuard" />
         </form>
     </div>
 </nav>

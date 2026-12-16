@@ -1,0 +1,15 @@
+<script>
+    // Guard the plain POST independently of the optional warning script.
+    (() => {
+        const form = document.currentScript.closest('form');
+        const button = form.querySelector('button');
+        const unlock = () => { button.disabled = false; };
+        form.addEventListener('formdata', () => { button.disabled = true; });
+        window.navigation?.addEventListener('navigate', event => {
+            if (event.formData && event.destination.url === form.action) {
+                event.signal.addEventListener('abort', unlock, { once: true });
+            }
+        });
+        window.addEventListener('pageshow', event => { if (event.persisted) unlock(); });
+    })();
+</script>

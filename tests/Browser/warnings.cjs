@@ -9,7 +9,7 @@ let browser;
 before(async () => { browser = await engine.launch(); });
 after(async () => { await browser.close(); });
 
-async function setup(t, path = '/library/review/1/2') {
+async function setup(t, path = '/library/review/1/2', options = {}) {
   const headers = { 'X-Test-Reviewer': crypto.randomUUID() + '@example.test',
     'X-Test-Holdings-1': 'empty', 'X-Test-Holdings-2': 'empty' };
   const context = await browser.newContext({ baseURL, extraHTTPHeaders: headers });
@@ -17,11 +17,18 @@ async function setup(t, path = '/library/review/1/2') {
   const errors = [];
   const posts = [];
   context.on('request', r => {
-    if (r.url().endsWith(signOutUrl) && r.method() === 'POST') posts.push(r);
+    if (r.url().endsWith('/Account/SignOut') && r.method() === 'POST') posts.push(r);
   });
   context.on('page', page => {
-    page.on('pageerror', error => errors.push(error.message));
-    page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+    page.on('pageerror', error => {
+      if (options.partial && error.message.includes('Interrupted warning initialization')) return;
+      errors.push(error.message);
+    });
+    page.on('console', msg => {
+      if ((options.block || options.blockQueue) && msg.location().url.includes('pending-decisions.js')) return;
+      if (options.noSite && msg.location().url.includes('/js/site.js')) return;
+      if (msg.type() === 'error') errors.push(msg.text());
+    });
     page.on('dialog', async dialog => {
       if (!page.expectedDialog) errors.push('Unexpected ' + dialog.type() + ' at ' + page.url());
       else page.expectedDialog.push(dialog.type());
@@ -34,11 +41,20 @@ async function setup(t, path = '/library/review/1/2') {
     assert.deepEqual(errors, []);
   });
   const page = await context.newPage();
-  await page.goto(path);
+  if (options.block) await page.route(warningScript, route => route.abort());
+  if (options.noSite) await page.route('**/js/site.js*', route => route.abort());
+  if (options.partial) await page.addInitScript(() => {
+    window.BroadcastChannel = class {
+      constructor() { throw new Error('Interrupted warning initialization'); }
+    };
+  });
+  if (options.delay) await page.route(warningScript, options.delay, { times: 1 });
+  await page.goto(path, { waitUntil: options.delay ? 'domcontentloaded' : 'load' });
   return { page, context, headers, posts, errors };
 }
 
 const signOut = page => page.getByRole('button', { name: 'Sign out', exact: true });
+const warningScript = '**/pending-decisions.js*';
 const dialog = page => page.getByRole('dialog', { name: /sign out/i });
 const review = page => dialog(page).getByRole('link', { name: 'Review decisions' });
 const anyway = page => dialog(page).getByRole('button', { name: 'Sign out anyway' });
@@ -81,6 +97,9 @@ test('pending count requires a reviewer, is private and never cached', async t =
   }
   assert.equal((await context.request.post(signOutUrl)).status(), 400);
   assert.equal((await context.request.get(signOutUrl)).status(), 405);
+  const check = '/library/Account/CheckSignOut';
+  assert.equal((await context.request.post(check)).status(), 400);
+  assert.equal((await context.request.get(check)).status(), 405);
 });
 
 for (const withFlags of [false, true]) {
@@ -461,3 +480,490 @@ for (const colorScheme of ['dark', 'light']) {
     }
   });
 }
+
+const resolveButton = '.controls [data-action="NotDuplicate"]';
+
+async function pending(context, count, base = '/library') {
+  const response = await context.request.get(base + '/Decisions/PendingCount');
+  assert.equal(response.status(), 200);
+  assert.deepEqual(await response.json(), { count });
+}
+
+function trackPosts(page, path) {
+  const requests = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && request.url().endsWith(path)) requests.push(request);
+  });
+  return requests;
+}
+
+for (const base of ['/library', '']) {
+  test('Review again preserves the bookmarked pair and fragment at ' + (base || '/'), async t => {
+    const path = base + '/review/1/2#leftDiv';
+    const { page, context } = await setup(t, path);
+    await save(page);
+    assert.equal(page.url(), baseURL + base + '/review/3/4');
+    await click(page, page.getByRole('button', { name: 'Review again' }));
+    assert.equal(page.url(), baseURL + path);
+    assert.equal(await page.locator('.page').getAttribute('data-re-review'), 'true');
+    await pending(context, 1, base);
+    await native(page);
+  });
+}
+
+test('sign-out while the script loads checks the queue before ending the session', async t => {
+  const { page, context, posts } = await setup(t);
+  await save(page);
+  const gate = Promise.withResolvers();
+  await page.route(warningScript, async route => {
+    await gate.promise;
+    await route.continue().catch(() => {}); // The fallback replaces the loading page.
+  }, { times: 1 });
+  try {
+    await Promise.all([page.waitForRequest(warningScript),
+      menu(page, 'Decisions').click({ noWaitAfter: true })]);
+    assert.equal(await page.locator('#signout-form').getAttribute('data-pending-count'), '1');
+    await click(page, signOut(page));
+    assert.equal(posts.length, 0);
+    await pending(context, 1);
+    assert.match(await dialog(page).innerText(), /1 decision waiting.*remain saved/s);
+  } finally {
+    gate.resolve();
+  }
+  await click(page, review(page));
+  assert.equal(await page.locator('.remove-form').count(), 1);
+  await native(page);
+  await signOut(page).click();
+  await anyway(page).waitFor();
+  assert.equal(posts.length, 0);
+  await page.keyboard.press('Escape');
+  await native(page);
+});
+
+for (const mode of ['block', 'partial']) {
+  test('fallback protects keyboard and ordinary submission with script failure: ' + mode, async t => {
+    const { page, context, posts, headers } = await setup(t, undefined, { [mode]: true });
+    await save(page);
+    await signOut(page).focus();
+    await navigate(page, () => page.keyboard.press('Enter'));
+    await pending(context, 1);
+    assert.equal(posts.length, 0);
+    await click(page, review(page));
+    await pending(context, 1);
+    assert.equal(await page.locator('.remove-form').count(), 1);
+    await navigate(page, () => page.locator('#signout-form').evaluate(form => form.submit()));
+    assert.match(await dialog(page).innerText(), /1 decision waiting.*remain saved/s);
+    assert.equal(posts.length, 0);
+    await navigate(page, () => anyway(page).evaluate(b => { b.click(); b.click(); }));
+    await page.getByText('Log in').waitFor();
+    assert.equal(posts.length, 1);
+    assert.match(posts[0].postData(), /__RequestVerificationToken=/);
+    assert.equal((await context.request.get(countUrl)).status(), 401);
+    await page.setExtraHTTPHeaders({ ...headers, 'X-Test-Login': 'true' });
+    await click(page, page.getByText('Log in'));
+    await pending(context, 1);
+  });
+}
+
+for (const flags of [false, true]) {
+  test('blocked script permits direct sign-out with zero pending, flags=' + flags, async t => {
+    const { page, context } = await setup(t, undefined, { block: true });
+    if (flags) await flag(page, 1);
+    await pending(context, 0);
+    const checks = trackPosts(page, '/Account/CheckSignOut');
+    const box = await signOut(page).boundingBox();
+    const gate = Promise.withResolvers();
+    await page.route('**/Account/CheckSignOut', async route => {
+      await gate.promise;
+      await route.continue();
+    });
+    try {
+      await Promise.all([page.waitForRequest('**/Account/CheckSignOut'),
+        signOut(page).click({ noWaitAfter: true })]);
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    } finally {
+      gate.resolve();
+    }
+    await page.getByText('Log in').waitFor();
+    assert.equal(checks.length, 1);
+    assert.equal((await context.request.get(countUrl)).status(), 401);
+  });
+}
+
+for (const mode of ['block', 'partial', 'throw', 'reject', 'delay', 'noSite']) {
+  test('Review persists and advances once despite warning failure: ' + mode, async t => {
+    const gate = Promise.withResolvers();
+    const options = mode === 'delay' ? { delay: async route => {
+      await gate.promise;
+      await route.continue().catch(() => {});
+    } } : { [mode]: true };
+    try {
+      const { page, context } = await setup(t, undefined, options);
+      const requests = trackPosts(page, '/review/resolve');
+      if (mode === 'throw' || mode === 'reject') await breakWarning(page, mode);
+      const [response] = await Promise.all([page.waitForResponse('**/review/resolve'), page.click(resolveButton)]);
+      assert.equal(response.status(), 200);
+      await pending(context, 1);
+      await page.waitForURL('**/review/3/4');
+      assert.equal(requests.length, 1);
+      assert.equal(await menu(page, 'Decisions').locator('.badge').textContent(), '1');
+      await click(page, page.getByRole('button', { name: 'Review again' }));
+      assert.equal(await page.locator('.page').getAttribute('data-re-review'), 'true');
+    } finally {
+      gate.resolve();
+    }
+  });
+}
+
+async function breakWarning(page, mode) {
+  await page.evaluate(failure => {
+    const fail = () => {
+      if (failure === 'throw') throw new Error('warning failed');
+      return Promise.reject(new Error('warning rejected'));
+    };
+    BroadcastChannel.prototype.postMessage = fail;
+  }, mode);
+}
+
+for (const action of ['Submit', 'Remove']) {
+  for (const mode of ['block', 'throw', 'reject']) {
+    test(action + ' reflects the committed queue despite warning failure: ' + mode, async t => {
+      const { page: editor, context } = await setup(t, undefined, { blockQueue: mode === 'block' });
+      const page = await context.newPage();
+      await save(editor);
+      await page.setExtraHTTPHeaders({ 'X-Test-Show-Batch': 'true' });
+      if (mode === 'block') await page.route(warningScript, route => route.abort());
+      await page.goto('/library/Decisions');
+      if (mode !== 'block') await breakWarning(page, mode);
+      const path = '/Decisions/' + action;
+      const requests = trackPosts(page, path);
+      const submit = action === 'Submit';
+      if (submit) await page.click('#submit-decisions');
+      const [response] = await Promise.all([page.waitForResponse('**' + path),
+        page.click(submit ? '#confirm-submit' : '.remove-form button')]);
+      assert.equal(response.status(), 200);
+      await pending(context, 0);
+      await page.locator('.remove-form').waitFor({ state: 'detached' });
+      assert.equal(await page.locator('#submitModal').isVisible(), false);
+      assert.equal(await page.locator('.menu .badge').textContent(), '0');
+      assert.equal(requests.length, 1);
+      if (submit) {
+        await page.getByText(/Decision batch 1 was submitted/).waitFor();
+      } else {
+        assert.equal(await page.locator('#summary-total').textContent(), 'Total: 0');
+        assert.equal(await page.locator('#summary-not-duplicate').textContent(), 'Not Duplicate: 0');
+        assert.ok(await page.locator('#submit-decisions').isDisabled());
+      }
+    });
+  }
+}
+
+test('blocked warnings leave filtering, row navigation and deletion flags usable', async t => {
+  const { page, context } = await setup(t, '/library/Pairs', { block: true });
+  for (const legacy of [false, true]) {
+    if (legacy) await page.evaluate(() => { document.querySelector('#pairsFilters').requestSubmit = undefined; });
+    await navigate(page, () => page.selectOption('#tom', { index: 1 }));
+    assert.ok(new URL(page.url()).searchParams.get('tom'));
+    await click(page, page.getByText('Clear filters'));
+    assert.equal(await page.inputValue('#tom'), '');
+  }
+  await click(page, page.locator('.pairs-row .work-title').first());
+  assert.equal(new URL(page.url()).pathname, '/library/review/1/2');
+  await flag(page, 1);
+  await click(page, menu(page, 'Decisions'));
+  await click(page, page.locator('#deletion-review-flags button'));
+  await page.getByText(/Removed the deletion-review flag/).waitFor();
+  await page.reload();
+  assert.equal(await page.locator('#deletion-review-flags').count(), 0);
+  await pending(context, 0);
+});
+
+test('blocked warnings preserve operation errors and unlock controls for retry', async t => {
+  const { page, context, errors } = await setup(t, undefined, { block: true });
+  for (const path of ['/review/resolve', '/Decisions/Remove', '/Decisions/Submit']) {
+    await page.route('**' + path, route => route.fulfill({ status: 409, json: { error: 'Queue changed' } }), { times: 1 });
+  }
+  const seen = page.expectedDialog = [];
+  const [alert] = await Promise.all([page.waitForEvent('dialog'), page.click(resolveButton)]);
+  assert.equal(alert.message(), 'Queue changed');
+  assert.deepEqual(seen, ['alert']);
+  delete page.expectedDialog;
+  await pending(context, 0);
+  await save(page);
+  await click(page, menu(page, 'Decisions'));
+  await page.click('.remove-form button');
+  await page.getByText('Queue changed').waitFor();
+  assert.ok(await page.locator('.remove-form button').isEnabled());
+  await page.click('#submit-decisions');
+  await page.waitForSelector('#submitModal:focus');
+  await page.click('#confirm-submit');
+  await page.locator('#submitModal').getByText('Queue changed').waitFor();
+  assert.ok(await page.locator('#confirm-submit').isEnabled());
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await page.locator('#submitModal').waitFor({ state: 'hidden' });
+  await pending(context, 1);
+  await page.click('.remove-form button');
+  await page.locator('.remove-form').waitFor({ state: 'detached' });
+  await pending(context, 0);
+  assert.ok(errors.every(msg => /409/.test(msg)));
+  errors.length = 0;
+});
+
+test('a lost Review response reports uncertainty and unlocks controls with warnings blocked', async t => {
+  const { page, context, errors } = await setup(t, undefined, { block: true });
+  await page.route('**/review/resolve', route => route.abort(), { times: 1 });
+  const seen = page.expectedDialog = [];
+  const [alert] = await Promise.all([page.waitForEvent('dialog'), page.click(resolveButton)]);
+  delete page.expectedDialog;
+  assert.deepEqual(seen, ['alert']);
+  assert.match(alert.message(), /could not confirm.*decision/i);
+  assert.ok(await page.isEnabled(resolveButton));
+  await pending(context, 0);
+  await save(page);
+  await pending(context, 1);
+  assert.ok(errors.every(msg => /ERR_FAILED|Failed to fetch|NetworkError/.test(msg)), errors.join('\n'));
+  errors.length = 0;
+});
+
+test('removal updates the queue without waiting for a stalled or failed refresh', async t => {
+  const { page, context } = await setup(t);
+  await save(page);
+  await click(page, menu(page, 'Decisions'));
+  const gate = Promise.withResolvers();
+  await page.route('**/PendingCount', async route => {
+    await gate.promise;
+    await route.fulfill({ json: {} });
+  }, { times: 1 });
+  try {
+    await Promise.all([page.waitForRequest('**/PendingCount'), page.click('.remove-form button')]);
+    await pending(context, 0);
+    await page.locator('.remove-form').waitFor({ state: 'detached', timeout: 2000 });
+    assert.equal(await page.locator('#summary-total').textContent(), 'Total: 0');
+    assert.equal(await page.locator('.menu .badge').textContent(), '0');
+  } finally {
+    gate.resolve();
+  }
+  await click(page, signOut(page));
+  await page.getByText('Log in').waitFor();
+});
+
+for (const base of ['/library', '']) {
+  test('fragment navigation exempts only a recognized document change at ' + (base || '/'), async t => {
+    const { page } = await setup(t, base + '/review/1/2');
+    await save(page);
+    const link = menu(page, 'Decisions');
+    async function pointTo(url) {
+      await link.evaluate((el, href) => { el.href = href; }, url);
+    }
+    for (const path of ['/Decisions#one', '/Decisions/Batches#one', '/Decisions/Batches?q=1#one', '/Pairs#two']) {
+      await pointTo(base + path);
+      await click(page, link);
+      assert.equal(page.url(), baseURL + base + path);
+      await native(page);
+    }
+    // Reload in the same turn, well inside the navigation intent timeout.
+    for (const hash of ['#three', '#three', '#']) {
+      await pointTo(hash);
+      const seen = page.expectedDialog = [];
+      await Promise.all([page.waitForEvent('dialog'), link.evaluate(a => { a.click(); location.reload(); })]);
+      delete page.expectedDialog;
+      assert.deepEqual(seen, ['beforeunload']);
+    }
+    await pointTo(base + '/Decisions#cancelled');
+    await link.evaluate(() => window.addEventListener('click', e => e.preventDefault(), { once: true }));
+    await link.click();
+    await native(page);
+    for (const url of ['/other/Decisions#outside', 'https://example.test/Decisions#outside',
+      ...(base ? ['/Decisions#outside'] : [])]) {
+      await pointTo(url);
+      const seen = page.expectedDialog = [];
+      await link.click();
+      delete page.expectedDialog;
+      assert.deepEqual(seen, ['beforeunload']);
+      await native(page);
+    }
+  });
+}
+
+test('the fallback rechecks an initially empty page against its own reviewer', async t => {
+  const { page: editor, context, posts } = await setup(t, undefined, { blockQueue: true });
+  const page = await context.newPage();
+  await page.route(warningScript, route => route.abort());
+  await page.goto('/library/Pairs');
+  await save(editor);
+  assert.equal(await page.locator('#signout-form').getAttribute('data-pending-count'), '0');
+  await click(page, signOut(page));
+  await pending(context, 1);
+  assert.equal(posts.length, 0);
+  await click(page, review(page));
+  assert.equal(await page.locator('.remove-form').count(), 1);
+});
+
+for (const change of ['remove here', 'save elsewhere', 'remove elsewhere']) {
+  test('delayed warning initialization reconciles a missed change: ' + change, async t => {
+    const { page: editor, context } = await setup(t);
+    const remove = change !== 'save elsewhere';
+    if (remove) await save(editor);
+    if (change === 'remove elsewhere') await click(editor, menu(editor, 'Decisions'));
+    const queue = await context.newPage();
+    const gate = Promise.withResolvers();
+    await queue.route(warningScript, async route => {
+      await gate.promise;
+      await route.continue();
+    }, { times: 1 });
+    let refresh;
+    try {
+      await queue.goto('/library/Decisions', { waitUntil: 'domcontentloaded' });
+      if (remove) {
+        const source = change === 'remove here' ? queue : editor;
+        await source.click('.remove-form button');
+        await source.locator('.remove-form').waitFor({ state: 'detached' });
+      } else {
+        await save(editor);
+      }
+      await pending(context, remove ? 0 : 1);
+      refresh = queue.waitForResponse('**/PendingCount');
+    } finally {
+      gate.resolve();
+    }
+    assert.deepEqual(await (await refresh).json(), { count: remove ? 0 : 1 });
+    await queue.waitForLoadState();
+    if (!remove) {
+      await queue.keyboard.press('a');
+      const seen = queue.expectedDialog = [];
+      await Promise.all([queue.waitForEvent('dialog'), queue.close({ runBeforeUnload: true })]);
+      delete queue.expectedDialog;
+      assert.deepEqual(seen, ['beforeunload']);
+    }
+    await native(queue, !remove);
+  });
+}
+
+test('cancelling a fallback submit leaves the same action available', async t => {
+  const { page, context, posts } = await setup(t, undefined, { block: true });
+  await save(page);
+  for (const button of [signOut(page), anyway(page)]) {
+    await page.evaluate(() => window.addEventListener('submit', e => e.preventDefault(), { once: true }));
+    await button.click();
+    await pending(context, 1);
+    assert.equal(posts.length, 0);
+    assert.ok(await button.isEnabled());
+    await click(page, button);
+  }
+  assert.equal(posts.length, 1);
+  assert.equal((await context.request.get(countUrl)).status(), 401);
+});
+
+test('initialization while parsing refreshes a stale render before the next script loads', async t => {
+  const { page: editor, context } = await setup(t);
+  const page = await context.newPage();
+  const parser = Promise.withResolvers();
+  const script = Promise.withResolvers();
+  await page.route('**/marc-comparison.js*', async route => {
+    await parser.promise;
+    await route.continue().catch(() => {});
+  });
+  await page.route(warningScript, async route => {
+    await script.promise;
+    await route.continue();
+  });
+  try {
+    await page.goto('/library/review/1/2', { waitUntil: 'commit' });
+    assert.equal(await page.locator('#signout-form').getAttribute('data-pending-count'), '0');
+    await save(editor);
+    const initial = page.waitForResponse('**/PendingCount');
+    script.resolve();
+    assert.deepEqual(await (await initial).json(), { count: 1 });
+    assert.equal(await page.evaluate(() => document.readyState), 'loading');
+  } finally {
+    script.resolve();
+    parser.resolve();
+  }
+  await page.waitForLoadState();
+  await native(page);
+});
+
+test('a save during the initial count request supersedes its stale zero', { timeout: 15000 }, async t => {
+  const { page: editor, context } = await setup(t);
+  const page = await context.newPage();
+  const gate = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  await page.route('**/PendingCount', async route => {
+    const response = await route.fetch();
+    ready.resolve(await response.json());
+    await gate.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  try {
+    await page.goto('/library/Pairs');
+    assert.deepEqual(await ready.promise, { count: 0 });
+    const [fresh] = await Promise.all([page.waitForResponse('**/PendingCount'), save(editor)]);
+    assert.deepEqual(await fresh.json(), { count: 1 });
+    const late = page.waitForResponse('**/PendingCount');
+    gate.resolve();
+    assert.deepEqual(await (await late).json(), { count: 0 });
+    await native(page);
+  } finally {
+    gate.resolve();
+  }
+});
+
+test('without the Navigation API a prevented click cannot exempt an immediate reload', async t => {
+  const { page: editor, context } = await setup(t);
+  await save(editor);
+  const page = await context.newPage();
+  await page.addInitScript(() => Object.defineProperty(window, 'navigation', { value: undefined }));
+  await page.goto('/review/1/2');
+  await menu(page, 'Decisions').evaluate(a => { a.hash = 'queue'; });
+  await click(page, menu(page, 'Decisions'));
+  assert.equal(page.url(), baseURL + '/Decisions#queue');
+  await page.keyboard.press('a');
+  const seen = page.expectedDialog = [];
+  await Promise.all([page.waitForEvent('dialog'), menu(page, 'Pair List').evaluate(link => {
+    window.addEventListener('click', e => e.preventDefault(), { once: true });
+    link.click();
+    location.reload();
+  })]);
+  delete page.expectedDialog;
+  assert.deepEqual(seen, ['beforeunload']);
+});
+
+test('a cancelled Navigation API event cannot exempt the next reload', async t => {
+  const { page } = await setup(t);
+  await save(page);
+  await page.keyboard.press('a');
+  if (!await page.evaluate(() => !!window.navigation)) return t.skip('Navigation API unavailable');
+  const seen = page.expectedDialog = [];
+  await Promise.all([page.waitForEvent('dialog'), menu(page, 'Pair List').evaluate(link => {
+    window.navigation.addEventListener('navigate', e => {
+      e.preventDefault();
+      setTimeout(() => location.reload(), 0);
+    }, { once: true });
+    link.click();
+  })]);
+  delete page.expectedDialog;
+  assert.deepEqual(seen, ['beforeunload']);
+  assert.equal(new URL(page.url()).pathname, '/library/review/3/4');
+  await native(page);
+});
+
+test('a fallback navigation cancelled after form serialization can be retried', async t => {
+  const { page, context, posts } = await setup(t, undefined, { block: true });
+  if (!await page.evaluate(() => !!window.navigation)) return t.skip('Navigation API unavailable');
+  await save(page);
+  for (const button of [signOut(page), anyway(page)]) {
+    const enabled = await button.evaluate(b => new Promise(resolve => {
+      window.navigation.addEventListener('navigate', e => {
+        e.preventDefault();
+        setTimeout(() => resolve(!b.disabled), 0);
+      }, { once: true });
+      b.click();
+    }));
+    await pending(context, 1);
+    assert.equal(posts.length, 0);
+    assert.ok(enabled);
+    await navigate(page, () => page.evaluate(() => document.querySelector('form[action*="/Account/"] button').click()));
+  }
+  assert.equal(posts.length, 1);
+  assert.equal((await context.request.get(countUrl)).status(), 401);
+});

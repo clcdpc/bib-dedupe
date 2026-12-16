@@ -1,0 +1,28 @@
+@model int
+@{
+    Layout = null;
+}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sign out with pending decisions?</title>
+    <link rel="stylesheet" href="~/lib/bootstrap/dist/css/bootstrap.min.css" />
+    <link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
+</head>
+<body>
+    <main class="container py-4">
+        <div id="signout-modal" role="dialog" aria-labelledby="signout-title">
+            <h1 id="signout-title" class="h4">Sign out with pending decisions?</h1>
+            <p>You have @Model @(Model == 1 ? "decision" : "decisions") waiting to be submitted.</p>
+            <p>Your decisions will remain saved in your queue when you sign back in.</p>
+            <form asp-controller="Account" asp-action="SignOut" method="post" class="d-flex flex-wrap gap-2">
+                <a class="btn btn-primary" asp-controller="Decisions" asp-action="Index">Review decisions</a>
+                <button class="btn btn-secondary" type="submit">Sign out anyway</button>
+                <partial name="_SignOutGuard" />
+            </form>
+        </div>
+    </main>
+</body>
+</html>

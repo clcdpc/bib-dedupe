@@ -1,9 +1,9 @@
 // Shared by the standard layout and the standalone Review page.
-window.pendingDecisions = (() => {
+(() => {
   const form = document.getElementById('signout-form');
   const signOutButton = form.querySelector('button');
   const signOutError = document.getElementById('signout-error');
-  const { appBase, countUrl } = form.dataset;
+  const { appBase, countUrl, signoutUrl } = form.dataset;
   const dialog = document.getElementById('signout-modal');
   const modal = new bootstrap.Modal(dialog);
   const review = dialog.querySelector('a');
@@ -17,7 +17,7 @@ window.pendingDecisions = (() => {
   function beforeUnload(event) {
     const navigation = intent;
     intent = null;
-    if (navigation && !navigation.defaultPrevented) return;
+    if (navigation && !navigation.source.defaultPrevented && !navigation.attempt?.defaultPrevented) return;
     event.preventDefault();
     event.returnValue = true;
   }
@@ -36,9 +36,10 @@ window.pendingDecisions = (() => {
   }
 
   async function readCount() {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
+    let timeout;
     try {
+      const controller = new AbortController();
+      timeout = setTimeout(() => controller.abort(), 5000);
       const response = await fetch(countUrl, {
         cache: 'no-store', signal: controller.signal, headers: { 'X-Requested-With': 'XMLHttpRequest' }
       });
@@ -67,20 +68,22 @@ window.pendingDecisions = (() => {
     return request;
   }
 
-  setCount(Number(form.dataset.pendingCount));
   // Send invalidations only. Each tab reads its own authenticated queue.
   let channel;
   if ('BroadcastChannel' in window) {
     channel = new BroadcastChannel('bib-dedupe:queue:' + appBase);
     channel.onmessage = refresh;
   }
-  function changed(result) {
+  async function changed({ detail: result }) {
     // A confirmed save proves at least one pending entry, even if the next
     // page fails to load. Submission reserves the whole confirmed queue.
     if (result === 'saved' && !count) setCount(1);
     if (result === 'submitted') setCount(0);
-    channel?.postMessage('changed');
-    return refresh();
+    try {
+      await Promise.all([refresh(), channel?.postMessage('changed')]);
+    } catch (error) {
+      console.warn('Could not synchronize pending decisions.', error);
+    }
   }
 
   window.addEventListener('focus', refresh);
@@ -100,19 +103,29 @@ window.pendingDecisions = (() => {
 
   // A single unload can consume an intent. Check cancellation even for later
   // event listeners, and expire unused intents when the document stays put.
-  function allowOnce(url, event = {}) {
+  function allowOnce(url, event) {
+    intent = null;
     const target = new URL(url, location.href);
-    if (target.origin !== location.origin || !target.pathname.startsWith(appBase) || target.hash) return;
+    if (target.origin !== location.origin || !target.pathname.startsWith(appBase)) return;
+    // A fragment (even an empty #) on the current document won't unload it.
+    if (target.href.includes('#') && target.pathname === location.pathname &&
+        target.search === location.search) return;
     const path = target.pathname.slice(appBase.length);
     if (path && !/^(Pairs|Decisions(?:\/Batches|\/RemoveFlag)?|review(?:\/\d+\/\d+)?)\/?$/i.test(path)) return;
-    intent = event;
-    setTimeout(() => { if (intent === event) intent = null; }, 250);
+    const next = { source: event };
+    intent = next;
+    setTimeout(() => { if (intent === next) intent = null; }, 250);
   }
 
-  function navigate(url) {
-    allowOnce(url);
-    location.assign(url);
-  }
+  // A Navigation API handler may cancel the navigation after the click or
+  // submit succeeded. Never transfer that exemption to a second attempt.
+  window.navigation?.addEventListener('navigate', event => {
+    if (!intent) return;
+    if (intent.attempt) intent = null;
+    else intent.attempt = event;
+  });
+
+  window.addEventListener('app-navigation', event => allowOnce(event.detail, event));
 
   window.addEventListener('click', event => {
     const link = event.target.closest('a[data-app-nav]');
@@ -138,11 +151,12 @@ window.pendingDecisions = (() => {
     try {
       // Keep the guard until the POST actually completes. The existing action
       // redirects to Home after clearing the cookie. Load that page only once.
-      const response = await fetch(form.action, {
+      const response = await fetch(signoutUrl, {
         method: 'POST', body: new URLSearchParams(new FormData(form)), redirect: 'manual'
       });
       if (response.type !== 'opaqueredirect') throw new Error('Sign-out did not redirect');
-      navigate(appBase);
+      allowOnce(appBase, {});
+      location.assign(appBase);
     } catch {
       signOutButton.disabled = false;
       signOutError.hidden = false;
@@ -164,7 +178,7 @@ window.pendingDecisions = (() => {
     }
   }
 
-  form.addEventListener('submit', async event => {
+  async function checkSignOut(event) {
     if (confirmed || event.defaultPrevented) return;
     event.preventDefault();
     if (signOutButton.disabled || checking || dialog.classList.contains('show')) return;
@@ -177,10 +191,16 @@ window.pendingDecisions = (() => {
       describe(current !== null);
       modal.show();
     }
-  });
+  }
   dialog.addEventListener('shown.bs.modal', () => review.focus());
   dialog.addEventListener('hidden.bs.modal', () => signOutButton.focus());
   document.getElementById('signout-anyway').addEventListener('click', signOut);
 
-  return { changed, navigate, allowOnce };
+  // Install the enhancement only after all its controls are ready. Until then
+  // a normal POST checks the authenticated queue and renders the same choices.
+  form.addEventListener('submit', checkSignOut);
+  window.addEventListener('decision-change', changed);
+  setCount(Number(form.dataset.pendingCount));
+  // A mutation can happen between rendering and subscription, even during parsing.
+  refresh();
 })();

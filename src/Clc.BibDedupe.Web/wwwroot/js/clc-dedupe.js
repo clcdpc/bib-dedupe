@@ -133,6 +133,11 @@
     const TOAST_MAX_AGE = 5 * 60 * 1000;
     const INITIAL_DISABLE_MS = 1500;
 
+    function navigateInApp(url) {
+        window.dispatchEvent(new CustomEvent('app-navigation', { detail: url }));
+        location.assign(url);
+    }
+
     const page = document.querySelector('.page');
     if (page?.dataset.reviewInitialized) return;
     if (page) page.dataset.reviewInitialized = 'true';
@@ -280,7 +285,7 @@
         if (data.reviewUrl) {
             reviewButton.addEventListener('click', () => {
                 clearTimeout(hideTimer);
-                window.pendingDecisions.navigate(data.reviewUrl);
+                navigateInApp(data.reviewUrl);
             });
         } else {
             reviewButton.disabled = true;
@@ -558,9 +563,10 @@
                 queueVersion: page?.dataset.queueVersion ?? ''
             });
             const currentPairUrl = window.location.href;
+            let response;
             try {
                 setButtonsLocked(true);
-                const response = await fetch(url, {
+                response = await fetch(url, {
                     method: 'POST',
                     headers: {
                         'RequestVerificationToken': token,
@@ -572,12 +578,12 @@
                 const data = await response.json().catch(() => ({}));
                 if (!response.ok) {
                     const message = data.error || 'Unable to save this decision. Remove any conflicting merges and try again.';
-                    window.pendingDecisions.changed();
+                    window.dispatchEvent(new Event('decision-change'));
                     window.alert(message);
                     setButtonsLocked(false);
                     return;
                 }
-                window.pendingDecisions.changed('saved');
+                window.dispatchEvent(new CustomEvent('decision-change', { detail: 'saved' }));
                 const badge = document.querySelector('.menu .badge');
                 if (badge && !data.reReview) {
                     badge.textContent = (parseInt(badge.textContent || '0', 10) + 1).toString();
@@ -601,11 +607,14 @@
                     target: data.reReview ? 'list' : 'review'
                 });
                 const nextUrl = data.nextPairUrl || reviewUrl || window.location.href;
-                window.pendingDecisions.navigate(nextUrl);
+                navigateInApp(nextUrl);
             } catch (err) {
-                window.pendingDecisions.changed();
-                console.error(err);
+                window.dispatchEvent(new Event('decision-change'));
+                console.error(err.message);
                 setButtonsLocked(false);
+                if (!response) {
+                    window.alert('Could not confirm whether your decision was saved. Check Decisions before trying again.');
+                }
             }
         });
     });

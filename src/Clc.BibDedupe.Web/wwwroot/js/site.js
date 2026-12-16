@@ -316,7 +316,8 @@ function showActionToast(data) {
     if (data.reviewUrl) {
         reviewButton.addEventListener('click', () => {
             clearTimeout(hideTimer);
-            window.pendingDecisions.navigate(data.reviewUrl);
+            window.dispatchEvent(new CustomEvent('app-navigation', { detail: data.reviewUrl }));
+            location.assign(data.reviewUrl);
         });
     } else {
         reviewButton.disabled = true;
