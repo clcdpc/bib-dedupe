@@ -11,7 +11,8 @@
   const signedOut = Symbol('signed out');
   let count;
   let latest;
-  let receivedCrossTabCount = false;
+  let observation = 0;
+  let mutationStart;
   let intent;
   let signOutCheck;
   let postingTo;
@@ -26,6 +27,8 @@
   }
 
   function setCount(value) {
+    // Even a repeated count can describe a different set of decisions.
+    observation++;
     count = value;
     if (count > 0) window.addEventListener('beforeunload', beforeUnload);
     else window.removeEventListener('beforeunload', beforeUnload);
@@ -58,21 +61,20 @@
     }
   }
 
-  function refresh(source) {
+  function clearSession() {
+    setCount(null);
+    modal.hide();
+    message.textContent = '';
+    signOutError.hidden = true;
+    return signedOut;
+  }
+
+  function refresh() {
     const request = readCount().then(value => {
       // A sign-out check must also follow any newer refresh started while it was waiting.
       if (request !== latest) return latest;
-      if (value === signedOut) {
-        setCount(null);
-        modal.hide();
-        message.textContent = '';
-        signOutError.hidden = true;
-        return signedOut;
-      }
-      if (value !== null) {
-        if (source === 'broadcast') receivedCrossTabCount = true;
-        setCount(value);
-      }
+      if (value === signedOut) return clearSession();
+      if (value !== null) setCount(value);
       if (dialog.classList.contains('show')) {
         if (value === 0) modal.hide();
         else describe(value !== null);
@@ -87,26 +89,29 @@
   let channel;
   if ('BroadcastChannel' in window) {
     channel = new BroadcastChannel('bib-dedupe:queue:' + appBase);
-    channel.onmessage = () => refresh('broadcast');
+    channel.onmessage = refresh;
   }
 
   function starting(event) {
     if (event.defaultPrevented) return;
-    receivedCrossTabCount = false;
+    mutationStart = observation;
     signOutCheck = null;
     latest = null;
     modal.hide();
   }
 
-  async function changed({ detail }) {
+  async function changed(event) {
+    const { detail } = event;
     // A confirmed save proves at least one pending entry, even if the next
     // page fails to load. Submission reserves the whole confirmed queue.
     if (detail?.saved && count === 0) setCount(1);
     const remaining = detail?.pendingCount;
-    // A competing write may have committed after this response was prepared.
-    // Preserve the cross-tab read until the post-write refresh settles.
-    if (count !== null && (detail?.submitted || !receivedCrossTabCount) &&
-        Number.isSafeInteger(remaining) && remaining >= 0) setCount(remaining);
+    // Delivery order cannot tell us which write committed last. If a read
+    // intervened, keep positive protection until a new read settles the conflict.
+    if (count !== null && Number.isSafeInteger(remaining) && remaining >= 0 &&
+        (observation === mutationStart || count === 0)) setCount(remaining);
+    // Successful submission immediately reloads Decisions. Exempt only that navigation.
+    if (detail?.submitted) allowOnce(location.pathname + location.search, event);
     try {
       await Promise.all([refresh(), channel?.postMessage('changed')]);
     } catch (error) {
@@ -175,6 +180,15 @@
     allowOnce(event.submitter?.hasAttribute('formaction') ? event.submitter.formAction : target.action, event);
   });
 
+  function reconcileConfirmation(attempt, pending) {
+    if (count === null) return signedOut;
+    // The server required confirmation. Neither a completed nor an in-flight
+    // overlapping read can clear it. Supersede both with a post-conflict read.
+    const overlap = observation !== attempt.observation || latest !== attempt.lastRead;
+    setCount(pending);
+    return overlap ? refresh() : pending;
+  }
+
   async function postSignOut(event) {
     if (event.defaultPrevented || event.target !== form) return;
     event.preventDefault();
@@ -182,7 +196,7 @@
     signOutButton.disabled = true;
     signOutError.hidden = true;
     const recheck = postingTo === form.action;
-    const attempt = { lastRead: latest };
+    const attempt = { observation, lastRead: latest };
     signOutCheck = attempt;
     try {
       // Only explicit approval goes straight to SignOut. A zero GET can be
@@ -191,19 +205,23 @@
         method: 'POST', body: new URLSearchParams(new FormData(form)), redirect: 'manual',
         headers: { 'X-Requested-With': 'XMLHttpRequest' }
       });
+      if (response.status === 401) {
+        latest = null;
+        clearSession();
+        signOutButton.disabled = false;
+        return;
+      }
       if (recheck && response.ok) {
         const { count: pending } = await response.json();
         if (!Number.isSafeInteger(pending) || pending <= 0) throw new Error('Invalid pending count');
-        // A cross-tab invalidation may already have superseded this POST's count.
-        const current = latest === attempt.lastRead ? pending : await latest;
+        // The POST is finished. A write can now cancel the intent while
+        // signOutCheck still prevents a duplicate sign-out.
         signOutButton.disabled = false;
+        const current = await reconcileConfirmation(attempt, pending);
+        if (signOutCheck !== attempt) return;
         if (current === 0 || current === signedOut) return;
-        if (current !== null) setCount(current);
-        else if (!count) setCount(pending);
-        if (signOutCheck === attempt) {
-          describe(current !== null);
-          modal.show();
-        }
+        describe(current !== null);
+        modal.show();
         return;
       }
       if (response.type !== 'opaqueredirect') throw new Error('Sign-out did not redirect');
@@ -211,6 +229,7 @@
       location.assign(appBase);
     } catch {
       signOutButton.disabled = false;
+      if (signOutCheck !== attempt) return;
       signOutError.hidden = false;
       signOutButton.focus();
     } finally {
@@ -265,6 +284,8 @@
   window.addEventListener('decision-start', starting);
   window.addEventListener('decision-change', changed);
   setCount(Number(form.dataset.pendingCount));
+  // The script can finish loading in the middle of a guarded write.
+  mutationStart = observation;
   // A mutation can happen between rendering and subscription, even during parsing.
   refresh();
 })();

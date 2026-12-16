@@ -492,20 +492,26 @@ async function pauseRequest(page, path, action) {
   return held.promise;
 }
 
-// Hold just this click's count request, leaving other refreshes and retries free to run.
-async function holdSignOutCheck(page, count = 1) {
-  const route = await pauseRequest(page, '/PendingCount', () => signOut(page).click());
+async function deliver(page, route, result) {
+  const completed = page.waitForResponse(r => r.request() === route.request());
+  await route.fulfill(result);
+  const delivered = await completed;
+  if (delivered.ok()) await delivered.finished();
+  await page.evaluate(() => new Promise(done =>
+    requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+}
+
+// Hold one read, leaving other refreshes and retries free to run.
+async function holdCount(page, count, action) {
+  const route = await pauseRequest(page, '/PendingCount', action);
   const response = await route.fetch();
   assert.deepEqual(await response.json(), { count });
-  return async (result = { response }) => {
-    const completed = page.waitForResponse(r => r.request() === route.request());
-    await route.fulfill(result);
-    const delivered = await completed;
-    if (delivered.ok()) await delivered.finished();
-    await page.evaluate(() => new Promise(done =>
-      requestAnimationFrame(() => requestAnimationFrame(() => done()))));
-  };
+  return (result = { response }) => deliver(page, route, result);
 }
+
+const holdSignOutCheck = (page, count = 1) => holdCount(page, count, () => signOut(page).click());
+const focusRead = (page, count) => holdCount(page, count, () =>
+  page.evaluate(() => window.dispatchEvent(new Event('focus'))));
 
 async function startSubmissionDuringSignOut(t) {
   const state = await setup(t);
@@ -884,7 +890,45 @@ test('queue mutation cannot start during a sign-out POST', async t => {
   assert.equal((await context.request.get(countUrl)).status(), 401);
 });
 
-test('a late positive CheckSignOut cannot undo a newer empty queue', async t => {
+// Commit at the real host without delivering the response (and broadcasting the save) yet.
+async function commitWithoutBroadcast(editor) {
+  const save = await pauseRequest(editor, '/review/resolve', () => editor.click(resolveButton));
+  assert.equal((await save.fetch()).status(), 200);
+}
+
+for (const order of ['no overlap', 'zero before POST response', 'zero after reconciliation']) {
+  test('positive CheckSignOut still requires explicit confirmation: ' + order, async t => {
+    const { page: editor, context, posts } = await setup(t);
+    const page = await context.newPage();
+    await page.goto('/library/Pairs');
+    await waitForInitialCount(page);
+    const checks = trackPosts(page, '/Account/CheckSignOut');
+    const check = await pauseRequest(page, '/Account/CheckSignOut', () => signOut(page).click());
+    const release = order === 'no overlap' ? null : await focusRead(page, 0);
+    if (order === 'zero before POST response') await release();
+    await commitWithoutBroadcast(editor);
+    const response = await check.fetch();
+    assert.deepEqual(await response.json(), { count: 1 });
+    if (release) {
+      const fresh = await pauseRequest(page, '/PendingCount', () => check.fulfill({ response }));
+      await checkClose(page, true);
+      await fresh.continue();
+    } else {
+      await check.fulfill({ response });
+    }
+    await review(page).waitFor();
+    if (order === 'zero after reconciliation') await release();
+    assert.match(await dialog(page).innerText(), /1 decision waiting/);
+    await pending(context, 1);
+    assert.equal(checks.length, 1);
+    assert.equal(posts.length, 0);
+    await click(page, anyway(page));
+    assert.equal(posts.length, 1);
+    assert.equal((await context.request.get(countUrl)).status(), 401);
+  });
+}
+
+test('a late positive CheckSignOut cannot undo a freshly confirmed empty queue', async t => {
   const { page, context, posts } = await setup(t);
   await save(page);
   const other = await context.newPage();
@@ -896,14 +940,94 @@ test('a late positive CheckSignOut cannot undo a newer empty queue', async t => 
   assert.deepEqual(await response.json(), { count: 1 });
   const [fresh] = await Promise.all([page.waitForResponse('**/PendingCount'), other.click('.remove-form button')]);
   assert.deepEqual(await fresh.json(), { count: 0 });
-  await page.route('**/PendingCount', () => {});
-  await check.fulfill({ response });
-  await page.waitForSelector('#signout-form button:enabled');
+  const reconcile = await pauseRequest(page, '/PendingCount', () => check.fulfill({ response }));
+  await checkClose(page, true);
+  const empty = await reconcile.fetch();
+  assert.deepEqual(await empty.json(), { count: 0 });
+  await deliver(page, reconcile, { response: empty });
   assert.equal(await dialog(page).count(), 0);
   assert.equal(posts.length, 0);
   await pending(context, 0);
   await native(page, false);
 });
+
+test('a competing modal during CheckSignOut keeps focus and releases the write guard after the POST', async t => {
+  const { page, context, posts } = await setup(t);
+  await save(page);
+  await click(page, menu(page, 'Decisions'));
+  await waitForInitialCount(page);
+  await page.route('**/PendingCount', route => route.fulfill({ json: { count: 0 } }), { times: 1 });
+  const check = await pauseRequest(page, '/Account/CheckSignOut', () => signOut(page).click());
+  await page.click('#submit-decisions');
+  await page.waitForSelector('#submitModal:focus');
+  await check.continue();
+  await page.waitForSelector('#signout-form button:enabled');
+  assert.ok(await page.locator('#submitModal:focus').isVisible());
+  assert.equal(await dialog(page).count(), 0);
+  await pending(context, 1);
+  await checkClose(page, true);
+  assert.equal(posts.length, 0);
+});
+
+for (const outcome of ['failure', '401', 'removal', 'competing modal', 'fresh attempt']) {
+  test('CheckSignOut reconciliation respects ' + outcome, async t => {
+    const { page, context, posts, errors } = await setup(t);
+    await save(page);
+    await click(page, menu(page, 'Decisions'));
+    await waitForInitialCount(page);
+    // Stale empty reads at preflight and during the POST, with a real positive server check.
+    await page.route('**/PendingCount', route => route.fulfill({ json: { count: 0 } }), { times: 2 });
+    const check = await pauseRequest(page, '/Account/CheckSignOut', () => signOut(page).click());
+    const [zero] = await Promise.all([page.waitForResponse('**/PendingCount'),
+      page.evaluate(() => window.dispatchEvent(new Event('focus')))]);
+    assert.deepEqual(await zero.json(), { count: 0 });
+    const reconcile = await pauseRequest(page, '/PendingCount', () => check.continue());
+    if (outcome === 'removal') {
+      const stale = await reconcile.fetch();
+      assert.deepEqual(await stale.json(), { count: 1 });
+      await page.click('.remove-form button');
+      await page.locator('.remove-form').waitFor({ state: 'detached' });
+      await deliver(page, reconcile, { response: stale });
+      await pending(context, 0);
+      assert.equal(await dialog(page).count(), 0);
+      assert.equal(posts.length, 0);
+      await checkClose(page, false);
+      return;
+    }
+    if (outcome === 'failure' || outcome === '401') {
+      const status = outcome === 'failure' ? 503 : 401;
+      await deliver(page, reconcile, { status });
+      if (status === 503) {
+        await review(page).waitFor();
+        assert.match(await dialog(page).innerText(), /could not confirm.*1 decision/i);
+      } else {
+        assert.equal(await dialog(page).count(), 0);
+      }
+      await checkClose(page, status === 503);
+      assert.ok(errors.every(msg => msg.includes(String(status))), errors.join('\n'));
+      errors.length = 0;
+    } else {
+      await page.click('#submit-decisions');
+      await page.waitForSelector('#submitModal:focus');
+      if (outcome === 'fresh attempt') {
+        await page.keyboard.press('Escape');
+        await page.waitForSelector('body:not(.modal-open)');
+        await signOut(page).click();
+        await review(page).waitFor();
+      }
+      await deliver(page, reconcile, { json: { count: outcome === 'fresh attempt' ? 0 : 1 } });
+      if (outcome === 'fresh attempt') {
+        assert.match(await dialog(page).innerText(), /1 decision waiting/);
+        await checkClose(page, true);
+      } else {
+        assert.equal(await dialog(page).count(), 0);
+        assert.ok(await page.locator('#submitModal:focus').isVisible());
+      }
+    }
+    await pending(context, 1);
+    assert.equal(posts.length, 0);
+  });
+}
 
 test('queue mutation completion cancels a sign-out check even when removal clears the queue', async t => {
   const { page, context, posts } = await setup(t);
@@ -997,6 +1121,43 @@ test('authoritative removal count survives delayed warning initialization and a 
   await checkClose(page, false);
 });
 
+for (const order of ['ordered removal', 'delayed removal', 'delayed submission']) {
+  test('focus sees a new decision after ' + order + ' commits', async t => {
+    const { page: editor, context } = await setup(t);
+    await save(editor);
+    const page = await context.newPage();
+    await page.goto('/library/Decisions');
+    await waitForInitialCount(page);
+    const submit = order === 'delayed submission';
+    if (submit) {
+      await page.click('#submit-decisions');
+      // Keep the document alive after the automatic internal reload is cancelled.
+      await page.evaluate(() => navigation.addEventListener('navigate', e => e.preventDefault(), { once: true }));
+    }
+    const write = await pauseRequest(page, submit ? '/Decisions/Submit' : '/Decisions/Remove',
+      () => page.click(submit ? '#confirm-submit' : '.remove-form button'));
+    const response = await write.fetch();
+    assert.equal(response.status(), 200);
+    if (!submit) assert.deepEqual(await response.json(), { pendingCount: 0 });
+    await pending(context, 0);
+    if (order === 'ordered removal') {
+      const [empty] = await Promise.all([page.waitForResponse('**/PendingCount'), write.fulfill({ response })]);
+      assert.deepEqual(await empty.json(), { count: 0 });
+    }
+    await commitWithoutBroadcast(editor);
+    const release = await focusRead(page, 1);
+    await release();
+    await page.route('**/PendingCount', () => {});
+    if (order !== 'ordered removal') {
+      await Promise.all([page.waitForRequest('**/PendingCount'), write.fulfill({ response })]);
+    }
+    if (submit) await page.waitForSelector('body:not(.modal-open)');
+    else await page.locator('.remove-form').waitFor({ state: 'detached' });
+    await pending(context, 1);
+    await checkClose(page, true);
+  });
+}
+
 test('authoritative removal count reconciles a save made after removal committed', async t => {
   const { page: editor, context } = await setup(t);
   await save(editor);
@@ -1010,6 +1171,7 @@ test('authoritative removal count reconciles a save made after removal committed
   assert.deepEqual(await changed.json(), { count: 1 });
   const reconcile = await pauseRequest(queue, '/PendingCount', () => request.fulfill({ response: removed }));
   await queue.locator('.remove-form').waitFor({ state: 'detached' });
+  await checkClose(queue, true);
   await native(queue);
   const [fresh] = await Promise.all([queue.waitForResponse('**/PendingCount'), reconcile.continue()]);
   assert.deepEqual(await fresh.json(), { count: 1 });

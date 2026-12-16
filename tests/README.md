@@ -76,9 +76,13 @@ AJAX removals and submissions dispatch a cancelable `decision-start` before send
 This cancels an outstanding sign-out check. The inline form guard prevents sign-out
 during a write and declines writes during sign-out, even if warning initialization is delayed.
 Each write finishes with `decision-change` and does not wait for a background refresh.
-Successful AJAX removal includes the remaining executable count, so the last removal
-clears the native warning immediately. If that count is unavailable, the removal still
-succeeds and the next successful refresh reconciles the warning. Ordinary Remove forms
+Successful AJAX removal includes the remaining executable count, so an uncontested
+last removal clears the native warning immediately. Every accepted count, even a
+repeat, advances the tab's observation number. If a count read during removal or
+submission disagrees with the result, the tab keeps exit protection for any positive
+count until a fresh read resolves the conflict. Submission exempts its own internal
+reload. If the removal count is unavailable, the removal still succeeds and the next
+successful refresh reconciles the warning. Ordinary Remove forms
 use the internal navigation policy when `decisions.js` is unavailable. The
 warning script notifies other tabs through a PathBase-specific BroadcastChannel
 carrying only an invalidation. Each tab
@@ -86,7 +90,11 @@ reads its own uncached count, also on focus, return to visibility, history resto
 and before sign-out. A visible tab checks once a minute for background recovery or
 missed notifications. Changes can take until the next successful check to appear.
 A failed check preserves the last known state and offers both sign-out choices.
-Only a direct 401 from the count endpoint clears the obsolete warning and dialog.
+A positive `CheckSignOut` response requires confirmation. If a count request overlaps
+the POST, the tab protects the exit immediately and starts a new read. A fresh zero
+dismisses the need for a dialog without signing out. A failed read keeps the server
+count and explains the uncertainty. A cancelled attempt cannot reopen the dialog.
+A direct 401 from a count or sign-out request clears the obsolete warning and dialog.
 Anonymous background count requests return 401 before an interactive login challenge.
 Redirects and temporary errors leave the last known state intact. A later successful
 refresh uses the current reviewer's queue.
