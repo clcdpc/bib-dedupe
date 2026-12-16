@@ -14,9 +14,21 @@ public class DecisionsController(
     IDecisionStore store,
     IDecisionSubmissionService submissionService,
     IDecisionBatchHistoryService historyService,
-    IDeletionReviewFlagStore? flags = null) : Controller
+    IDeletionReviewFlagStore? flags = null,
+    ILogger<DecisionsController>? logger = null) : Controller
 {
     private const string RefreshQueue = "Refresh the Decisions page and review the queue before trying again.";
+
+    [HttpGet]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public async Task<IActionResult> PendingCount()
+    {
+        var email = User.GetEmail();
+        if (string.IsNullOrWhiteSpace(email)) return Forbid();
+
+        var count = await store.TryCountPendingAsync(email, logger);
+        return count is null ? StatusCode(StatusCodes.Status503ServiceUnavailable) : Ok(new { count });
+    }
 
     public async Task<IActionResult> Index()
     {
@@ -94,9 +106,10 @@ public class DecisionsController(
             return Request.IsAjaxRequest() ? Conflict(new { error = message }) : Conflict(message);
         }
 
-        return Request.IsAjaxRequest()
-            ? Ok()
-            : RedirectToAction(nameof(Index));
+        if (!Request.IsAjaxRequest()) return RedirectToAction(nameof(Index));
+
+        var pendingCount = await store.TryCountPendingAsync(email, logger);
+        return Ok(new { pendingCount });
     }
 
     [HttpPost]
@@ -134,7 +147,7 @@ public class DecisionsController(
         }
 
         return isAjaxRequest
-            ? Ok(new { startedAt = result.BatchStatus?.StartedAt })
+            ? Ok(new { submitted = true, startedAt = result.BatchStatus?.StartedAt })
             : RedirectToAction(nameof(Index));
     }
 

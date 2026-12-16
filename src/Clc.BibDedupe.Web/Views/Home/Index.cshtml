@@ -32,5 +32,9 @@
             }
         </div>
     </div>
+    @if (User.Identity?.IsAuthenticated != true)
+    {
+        <script async src="~/js/pending-decisions.js" asp-append-version="true" data-app-base="@Url.Content("~/")"></script>
+    }
 </body>
 </html>

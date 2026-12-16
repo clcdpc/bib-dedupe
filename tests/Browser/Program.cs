@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Xml.Linq;
+using Clc.BibDedupe.Web.Authorization;
 using Clc.BibDedupe.Web.Controllers;
 using Clc.BibDedupe.Web.Data;
 using Clc.BibDedupe.Web.Models;
@@ -15,8 +16,14 @@ var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 });
 builder.WebHost.UseStaticWebAssets();
 builder.Services.AddControllersWithViews();
-builder.Services.AddAuthentication("Test").AddCookie("Test", options =>
+builder.Services.AddAuthentication("Cookies").AddCookie("Cookies", options =>
 {
+    // Exercise AccountController's actual sign-out POST without an external identity provider.
+    options.Events.OnSigningOut = context =>
+    {
+        context.HttpContext.Session.SetString("SignedOut", "true");
+        return Task.CompletedTask;
+    };
     options.Events.OnRedirectToLogin = context => { context.Response.StatusCode = 401; return Task.CompletedTask; };
     options.Events.OnRedirectToAccessDenied = context => { context.Response.StatusCode = 403; return Task.CompletedTask; };
 });
@@ -38,7 +45,7 @@ builder.Services.AddScoped<Microsoft.Extensions.Options.IOptions<BibliographicRe
 builder.Services.AddSingleton<IBibDupePairRepository, TestFileBibDupePairRepository>();
 builder.Services.AddSingleton<TestFileRecordLoader>();
 builder.Services.AddSingleton<IRecordLoader, BrowserRecordLoader>();
-builder.Services.AddSingleton<IDecisionStore, SessionDecisionStore>();
+builder.Services.AddSingleton<IDecisionStore, BrowserDecisionStore>();
 builder.Services.AddSingleton<IDeletionReviewFlagStore, BrowserFlags>();
 builder.Services.AddSingleton<IDecisionSubmissionService, BrowserBatches>();
 builder.Services.AddSingleton<IDecisionBatchHistoryService, BrowserBatches>();
@@ -57,17 +64,31 @@ app.UseSession();
 app.Use(async (context, next) =>
 {
     var email = context.Request.Headers["X-Test-Reviewer"].FirstOrDefault() ?? "reviewer@example.test";
-    if (email != "anonymous")
+    if (context.Request.Headers.ContainsKey("X-Test-Login"))
+        context.Session.Remove("SignedOut");
+    if (email != "anonymous" && context.Session.GetString("SignedOut") is null)
         context.User = new ClaimsPrincipal(new ClaimsIdentity(
             [new Claim(ClaimTypes.Email, email), new Claim(ClaimTypes.Role, email == "denied" ? "Guest" : "Reviewer")],
             "BrowserTest"));
     await next();
 });
+app.Use(PendingCountChallenge.HandleAsync);
 app.UseAuthorization();
 app.MapGet("/bib/{id:int}", (int id) => $"Bib {id}");
 app.MapGet("/resource/{id:int}", (int id) => $"Resource {id}");
 app.MapDefaultControllerRoute();
 app.Run("http://127.0.0.1:5180");
+
+// Fail only the supplementary warning query. Badge reads and queue writes stay real.
+sealed class BrowserDecisionStore(IHttpContextAccessor accessor) : SessionDecisionStore(accessor), IDecisionStore
+{
+    private readonly IHttpContextAccessor _accessor = accessor;
+
+    Task<int> IDecisionStore.CountPendingAsync(string userId) =>
+        _accessor.HttpContext!.Request.Headers.ContainsKey("X-Test-Count-Timeout")
+            ? Task.FromException<int>(new TimeoutException("Isolated warning count timeout"))
+            : CountAsync(userId);
+}
 
 sealed class BrowserFlags(IHttpContextAccessor accessor) : IDeletionReviewFlagStore
 {
@@ -104,9 +125,12 @@ sealed class BrowserFlags(IHttpContextAccessor accessor) : IDeletionReviewFlagSt
     }
 }
 
-sealed class BrowserBatches(IDecisionStore store) : IDecisionSubmissionService, IDecisionBatchHistoryService
+sealed class BrowserBatches(IDecisionStore store, IHttpContextAccessor accessor) : IDecisionSubmissionService, IDecisionBatchHistoryService
 {
-    public Task<DecisionBatchStatus?> GetCurrentBatchAsync(string userEmail) => Task.FromResult<DecisionBatchStatus?>(null);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DecisionBatchStatus> batches = new();
+
+    public Task<DecisionBatchStatus?> GetCurrentBatchAsync(string userEmail) =>
+        Task.FromResult(batches.GetValueOrDefault(userEmail));
     public async Task<DecisionSubmissionResult> SubmitAsync(string userEmail, IReadOnlySet<string> expectedQueue)
     {
         var queued = (await store.GetAllAsync(userEmail)).ToList();
@@ -117,7 +141,10 @@ sealed class BrowserBatches(IDecisionStore store) : IDecisionSubmissionService, 
 
         foreach (var d in queued)
             await store.RemoveAsync(userEmail, d.Pair.LeftBibId, d.Pair.RightBibId, d.QueueVersion!);
-        return DecisionSubmissionResult.Started(new DecisionBatchStatus { StartedAt = DateTimeOffset.UtcNow, JobId = "test" });
+        var batch = new DecisionBatchStatus { BatchId = 1, StartedAt = DateTimeOffset.UtcNow, JobId = "test" };
+        if (accessor.HttpContext!.Request.Headers.ContainsKey("X-Test-Show-Batch"))
+            batches[userEmail] = batch;
+        return DecisionSubmissionResult.Started(batch);
     }
 
     public Task<IReadOnlyList<DecisionBatchHistory>> GetHistoryAsync(string userEmail)

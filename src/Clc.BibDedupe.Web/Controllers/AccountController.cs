@@ -1,5 +1,7 @@
 using System.Threading.Tasks;
 using Clc.BibDedupe.Web;
+using Clc.BibDedupe.Web.Extensions;
+using Clc.BibDedupe.Web.Services;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
@@ -8,9 +10,24 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace Clc.BibDedupe.Web.Controllers;
 
-[AllowAnonymous]
 public class AccountController : Controller
 {
+    [Authorize(Policy = "AuthorizedUser")]
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public async Task<IActionResult> CheckSignOut(
+        [FromServices] IDecisionStore store,
+        [FromServices] ILogger<AccountController> logger)
+    {
+        var email = User.GetEmail();
+        if (string.IsNullOrWhiteSpace(email)) return Forbid();
+
+        var pending = await store.TryCountPendingAsync(email, logger);
+        return pending == 0 ? await SignOut() : View(pending);
+    }
+
+    [AllowAnonymous]
     [HttpPost]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> SignOut()
@@ -21,6 +38,7 @@ public class AccountController : Controller
         return RedirectToAction("Index", "Home");
     }
 
+    [AllowAnonymous]
     [HttpPost]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> SwitchUser()

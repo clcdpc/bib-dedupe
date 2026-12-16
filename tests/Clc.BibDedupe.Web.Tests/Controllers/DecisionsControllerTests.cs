@@ -24,6 +24,14 @@ public class DecisionsControllerTests
     private readonly Mock<IDecisionBatchHistoryService> _history = new(MockBehavior.Strict);
 
     [TestMethod]
+    public async Task PendingCount_Returns_Only_The_Authenticated_Reviewers_Count()
+    {
+        _store.Setup(s => s.CountPendingAsync(UserEmail)).ReturnsAsync(2);
+        var response = (await CreateController().PendingCount()).Should().BeOfType<OkObjectResult>().Subject;
+        JsonSerializer.Serialize(response.Value).Should().Be("""{"count":2}""");
+    }
+
+    [TestMethod]
     public async Task Index_Lists_Decisions_When_No_Batch_Is_Active()
     {
         var decisions = new[]
@@ -126,13 +134,25 @@ public class DecisionsControllerTests
     }
 
     [TestMethod]
-    public async Task Remove_Returns_Ok_For_Ajax_Requests()
+    public async Task Remove_Returns_The_Reviewers_Remaining_Pending_Count()
     {
         _store.Setup(s => s.RemoveAsync(UserEmail, 10, 20, It.Is<byte[]>(v => v.Length == 8 && v.All(b => b == 0)))).ReturnsAsync(true);
+        _store.Setup(s => s.CountPendingAsync(UserEmail)).ReturnsAsync(2);
 
-        (await CreateController(ajax: true).Remove(10, 20, Version)).Should().BeOfType<OkResult>();
+        var response = (await CreateController(ajax: true).Remove(10, 20, Version)).Should().BeOfType<OkObjectResult>().Subject;
+        JsonSerializer.Serialize(response.Value).Should().Be("""{"pendingCount":2}""");
 
         _store.Verify(s => s.RemoveAsync(UserEmail, 10, 20, It.Is<byte[]>(v => v.Length == 8 && v.All(b => b == 0))), Times.Once);
+    }
+
+    [TestMethod]
+    public async Task Remove_Still_Succeeds_When_The_Count_Fails_After_Commit()
+    {
+        _store.Setup(s => s.RemoveAsync(UserEmail, 10, 20, It.IsAny<byte[]>())).ReturnsAsync(true);
+        _store.Setup(s => s.CountPendingAsync(UserEmail)).ThrowsAsync(new TimeoutException());
+
+        var response = (await CreateController(ajax: true).Remove(10, 20, Version)).Should().BeOfType<OkObjectResult>().Subject;
+        JsonSerializer.Serialize(response.Value).Should().Be("""{"pendingCount":null}""");
     }
 
     [TestMethod]
@@ -147,13 +167,15 @@ public class DecisionsControllerTests
     }
 
     [TestMethod]
-    public async Task Submit_Returns_The_Batch_Start_Time_For_Ajax_Requests()
+    public async Task Submit_Acknowledges_Success_With_The_Batch_Start_Time_For_Ajax_Requests()
     {
         _submission.Setup(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" })))).ReturnsAsync(DecisionSubmissionResult.Started(ActiveBatch));
 
         var ok = (await CreateController(ajax: true).Submit(Snapshot)).Should().BeOfType<OkObjectResult>().Subject;
 
-        var startedAt = JsonSerializer.SerializeToElement(ok.Value).GetProperty("startedAt").GetDateTimeOffset();
+        var payload = JsonSerializer.SerializeToElement(ok.Value);
+        payload.GetProperty("submitted").GetBoolean().Should().BeTrue();
+        var startedAt = payload.GetProperty("startedAt").GetDateTimeOffset();
         startedAt.EqualsExact(StartedAt).Should().BeTrue();
         _submission.Verify(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" }))), Times.Once);
     }
@@ -183,6 +205,7 @@ public class DecisionsControllerTests
 
         response.StatusCode.Should().Be(expectedStatus);
         var payload = JsonSerializer.SerializeToElement(response.Value);
+        payload.TryGetProperty("submitted", out _).Should().BeFalse();
         payload.GetProperty("error").GetString().Should().Be(rejection.ErrorMessage);
         payload.GetProperty("startedAt").Deserialize<DateTimeOffset?>().Should().Be(rejection.BatchStatus?.StartedAt);
         _submission.Verify(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" }))), Times.Once);

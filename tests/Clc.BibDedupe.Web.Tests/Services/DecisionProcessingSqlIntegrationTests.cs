@@ -37,6 +37,30 @@ public class DecisionProcessingSqlIntegrationTests
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30);
 
     [TestMethod]
+    public async Task PendingCount_Excludes_Flags_And_Reservations_Until_Released()
+    {
+        await using var database = await SqlTestDatabase.CreateAsync();
+        await using var db = database.CreateConnection();
+        await CreateSchemaAsync(db, includeReviewPairs: true);
+        var store = new SqlDecisionStore(db);
+        var tracker = new SqlDecisionBatchTracker(db);
+        await new SqlDeletionReviewFlagStore(db).SaveAsync(Reviewer, 10, "Left");
+        Assert.AreEqual(0, await store.CountPendingAsync(Reviewer));
+        Assert.IsTrue(await store.TryAddAsync(OtherReviewer, CreateDecision(10, 20, BibDupePairAction.Skip)));
+        Assert.IsTrue(await store.TryAddAsync(Reviewer, CreateDecision(10, 20, BibDupePairAction.NotDuplicate)));
+        Assert.AreEqual(1, await store.CountPendingAsync(Reviewer));
+        Assert.IsTrue(await store.TryAddAsync(Reviewer, CreateDecision(30, 40, BibDupePairAction.Skip)));
+        Assert.AreEqual(2, await store.CountPendingAsync(Reviewer));
+
+        var batch = await tracker.StartAsync(Reviewer, DateTimeOffset.Now, await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer));
+        Assert.AreEqual(2, await store.CountAsync(Reviewer));
+        Assert.AreEqual(0, await store.CountPendingAsync(Reviewer));
+        Assert.AreEqual(1, await store.CountPendingAsync(OtherReviewer));
+        Assert.IsTrue(await tracker.CancelUnclaimedAsync(batch!.BatchId, "Dispatch failed"));
+        Assert.AreEqual(2, await store.CountPendingAsync(Reviewer));
+    }
+
+    [TestMethod]
     public async Task DeletionReview_concurrent_saves_and_versioned_removal_are_reviewer_scoped()
     {
         await using var database = await SqlTestDatabase.CreateAsync();
@@ -120,6 +144,7 @@ public class DecisionProcessingSqlIntegrationTests
         (await db.QueryAsync<string>("SELECT Operation FROM Polaris.CatalogEffects ORDER BY Id"))
             .Should().Equal("UnIndexBib", "Cat_ReassignBibRecordLinks", "IndexBib");
         Assert.AreEqual(0, await decisions.CountAsync(Reviewer));
+        Assert.AreEqual(0, await decisions.CountPendingAsync(Reviewer));
         var history = (await new SqlDecisionBatchHistoryService(db).GetHistoryAsync(Reviewer)).Single();
         Assert.AreEqual(BibDupePairAction.KeepLeft, history.Results.Single().Action);
         await db.ExecuteAsync("DELETE FROM BibDedupe.Pairs");
@@ -2817,7 +2842,8 @@ public class DecisionProcessingSqlIntegrationTests
             new Microsoft.AspNetCore.DataProtection.EphemeralDataProtectionProvider());
         (await page.BuildAsync(OtherReviewer, 60, 70)).Should().BeNull();
         var remove = CreateDecisionsController(store, Mock.Of<IDecisionSubmissionService>(MockBehavior.Strict), OtherReviewer);
-        (await remove.Remove(60, 70, Convert.ToBase64String(displayedVersion))).Should().BeOfType<OkResult>();
+        var response = (await remove.Remove(60, 70, Convert.ToBase64String(displayedVersion))).Should().BeOfType<OkObjectResult>().Subject;
+        JsonSerializer.SerializeToElement(response.Value).GetProperty("pendingCount").GetInt32().Should().Be(0);
         (await store.CountAsync(OtherReviewer)).Should().Be(0);
 
         var effectsBefore = await db.QuerySingleAsync<int>("SELECT COUNT(*) FROM Polaris.CatalogEffects;");
@@ -2901,8 +2927,9 @@ public class DecisionProcessingSqlIntegrationTests
                 DecisionSummary.From(displayed).KeepRight.Should().Be(1);
             }
             var removed = displayed.Single(d => d.Pair.LeftBibId == 30);
-            (await controller.Remove(30, 40, Convert.ToBase64String(removed.QueueVersion!))).Should().BeOfType<OkResult>();
+            var response = (await controller.Remove(30, 40, Convert.ToBase64String(removed.QueueVersion!))).Should().BeOfType<OkObjectResult>().Subject;
             displayed = displayed.Where(d => d != removed).ToArray();
+            JsonSerializer.SerializeToElement(response.Value).GetProperty("pendingCount").GetInt32().Should().Be(displayed.Count);
         }
 
         (await controller.Submit(SerializeSnapshot(displayed))).Should().BeOfType<OkObjectResult>();

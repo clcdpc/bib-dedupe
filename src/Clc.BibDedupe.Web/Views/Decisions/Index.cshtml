@@ -30,7 +30,7 @@
         @if (!string.IsNullOrWhiteSpace(batch.FailureMessage))
         {
             <span>Awaiting recovery. Recovery is required before you can submit another batch.</span>
-            <a asp-action="Batches">View batch history</a>
+            <a data-app-nav asp-action="Batches">View batch history</a>
         }
         else if (batch.ProcessingFinishedAt is not null)
         {
@@ -116,7 +116,7 @@ else
                         <td>
                             @if (d.CatalogDetailsAvailable)
                             {
-                                <a asp-controller="Review" asp-action="Index" asp-route-leftBibId="@d.Pair.LeftBibId" asp-route-rightBibId="@d.Pair.RightBibId" class="btn btn-sm review-btn">Review</a>
+                                <a data-app-nav asp-controller="Review" asp-action="Index" asp-route-leftBibId="@d.Pair.LeftBibId" asp-route-rightBibId="@d.Pair.RightBibId" class="btn btn-sm review-btn">Review</a>
                             }
                             else
                             {
@@ -124,7 +124,7 @@ else
                             }
                         </td>
                         <td>
-                            <form asp-action="Remove" method="post" class="remove-form">
+                            <form data-app-nav asp-action="Remove" method="post" class="remove-form">
                                 @Html.AntiForgeryToken()
                                 <input type="hidden" name="leftBibId" value="@d.Pair.LeftBibId" />
                                 <input type="hidden" name="rightBibId" value="@d.Pair.RightBibId" />
@@ -156,7 +156,7 @@ else
                     <strong>Flagged for deletion review</strong>
                     <span>Bib @await Html.PartialAsync("_BibIdLink", flag.BibId)</span>
                     <span class="text-break">@flag.Title</span>
-                    <form asp-action="RemoveFlag" method="post" class="ms-auto">
+                    <form data-app-nav asp-action="RemoveFlag" method="post" class="ms-auto">
                         <input type="hidden" name="bibId" value="@flag.BibId" />
                         <input type="hidden" name="flagVersion" value="@Convert.ToBase64String(flag.Version)" />
                         <button type="submit" class="btn btn-sm btn-outline-danger"

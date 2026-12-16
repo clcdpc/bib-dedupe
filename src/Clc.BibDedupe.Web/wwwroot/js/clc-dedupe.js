@@ -133,6 +133,11 @@
     const TOAST_MAX_AGE = 5 * 60 * 1000;
     const INITIAL_DISABLE_MS = 1500;
 
+    function navigateInApp(url) {
+        window.dispatchEvent(new CustomEvent('app-navigation', { detail: url }));
+        location.assign(url);
+    }
+
     const page = document.querySelector('.page');
     if (page?.dataset.reviewInitialized) return;
     if (page) page.dataset.reviewInitialized = 'true';
@@ -280,7 +285,7 @@
         if (data.reviewUrl) {
             reviewButton.addEventListener('click', () => {
                 clearTimeout(hideTimer);
-                window.location.href = data.reviewUrl;
+                navigateInApp(data.reviewUrl);
             });
         } else {
             reviewButton.disabled = true;
@@ -558,9 +563,12 @@
                 queueVersion: page?.dataset.queueVersion ?? ''
             });
             const currentPairUrl = window.location.href;
+            window.dispatchEvent(new CustomEvent('decision-start', { detail: { save: true } }));
+            let response;
+            let nextUrl;
             try {
                 setButtonsLocked(true);
-                const response = await fetch(url, {
+                response = await fetch(url, {
                     method: 'POST',
                     headers: {
                         'RequestVerificationToken': token,
@@ -598,12 +606,17 @@
                     reviewUrl: currentPairUrl,
                     target: data.reReview ? 'list' : 'review'
                 });
-                const nextUrl = data.nextPairUrl || reviewUrl || window.location.href;
-                window.location.href = nextUrl;
+                nextUrl = data.nextPairUrl || reviewUrl || window.location.href;
             } catch (err) {
-                console.error(err);
+                console.error(err.message);
                 setButtonsLocked(false);
+                if (!response) {
+                    window.alert('Could not confirm whether your decision was saved. Check Decisions before trying again.');
+                }
+            } finally {
+                window.dispatchEvent(new Event('decision-change'));
             }
+            if (nextUrl) navigateInApp(nextUrl);
         });
     });
 

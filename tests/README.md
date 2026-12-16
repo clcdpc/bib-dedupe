@@ -48,6 +48,57 @@ To run the same checks in Firefox, install it with the Playwright CLI and set
 `$env:BROWSER = 'firefox'` before running the Node command. The touch test uses Chromium's
 DevTools Protocol and is skipped in Firefox. Stop the host with Ctrl+C after testing.
 
+### Pending decision warnings
+
+Run `node tests/Browser/warnings.cjs` with the same host and browser settings.
+The tests use synthetic reviewers, real antiforgery-protected POSTs and browser
+dialog events after keyboard input. They delay or block synchronization, block
+inline JavaScript, and simulate count failures and lost write responses.
+The host's `X-Test-Count-Timeout` header fails only the pending count lookup.
+
+The badge counts all queued rows. Warnings count only the signed-in reviewer's
+unsubmitted decisions. Flags and history are separate. An active batch reserves
+the whole queue. Any remaining rows count again when the reservation ends.
+The sample session store separates reviewers and has no reservations.
+
+The menu always posts to `Account/CheckSignOut`. Zero signs out immediately.
+Otherwise the server renders a count or explains that it could not verify the
+queue. **Review decisions** cancels sign-out and opens Decisions. **Sign out
+anyway** posts to `Account/SignOut` without another check. Saved decisions
+remain queued. These forms work without JavaScript.
+
+The shared inline guard uses the rendered count on every menu and confirmation
+page. A positive or unavailable count protects exits immediately. Review saves
+protect from the start of the request, including an uncertain outcome, until a
+successful post-write read or confirmed logout. Remove returns the remaining
+count. Only a direct JSON `submitted: true` acknowledgment clears the submitted
+queue and requests an intentional reload. An ambiguous submission requires a
+fresh view before retrying.
+
+The optional `pending-decisions.js` script rechecks after load, queue changes,
+focus, visibility and history restoration. Visible pages also check once a
+minute for missed updates or released reservations. BroadcastChannel carries
+only an invalidation scoped to the application path, including when the
+anonymous landing page loads after sign-out. Each tab reads its own uncached
+count. A direct 401 retires the warning. Redirects and temporary errors retain
+the last known state. Tabs can disagree until the next successful check.
+
+Mark same-tab application links and forms with `data-app-nav`. Scripted
+navigation dispatches `app-navigation` with the destination URL. Only known
+routes inside the application base qualify. The guard exempts a single
+navigation, including an intentional sign-out or successful submission reload.
+Cancelled actions and same-document fragments leave the next exit protected.
+
+[Native warnings](https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event)
+require the inline script, browser support and usually prior interaction.
+The browser chooses the wording and may prompt on refresh, Back, Forward or
+address-bar navigation. Mobile and OS termination may skip the event entirely.
+Firefox may exclude protected pages from its back-forward cache.
+
+Review again returns to the saved URL. A pre-existing limitation of a generic
+`/review` bookmark is that it can resolve to a different pair after filters
+change in another tab. The fragment tests use explicit pair URLs.
+
 ### MARC comparison rules and coverage
 
 Run `node --test tests/Browser/marc.test.cjs` without a browser or server for the matching

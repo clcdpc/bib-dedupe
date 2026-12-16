@@ -132,6 +132,16 @@ public class SqlDecisionStore(IDbConnection db) : IDecisionStore
     public async Task<int> CountAsync(string userId) =>
         await db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM BibDedupe.DecisionQueue WHERE UserEmail = @UserEmail", new { UserEmail = userId });
 
+    // Reservation covers the reviewer's whole queue and blocks edits until the batch is terminal.
+    public Task<int> CountPendingAsync(string userId) =>
+        db.ExecuteScalarAsync<int>($"""
+            SELECT COUNT(*) FROM BibDedupe.DecisionQueue
+            WHERE UserEmail = @UserEmail AND NOT EXISTS (
+                SELECT 1 FROM BibDedupe.DecisionBatches
+                WHERE UserEmail = @UserEmail AND {SqlDecisionBatchTracker.Active}
+            )
+            """, new { UserEmail = userId });
+
     private async Task<T> MutateAsync<T>(string userId, Func<IDbTransaction, Task<T>> mutate)
     {
         var connection = (DbConnection)db;

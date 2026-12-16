@@ -13,6 +13,18 @@ public class SessionDecisionStoreTests
     private const string UserId = "user";
 
     [TestMethod]
+    public async Task PendingCount_Is_Isolated_When_Reviewers_Share_A_Session()
+    {
+        var store = CreateStore(out _);
+        await store.TryAddAsync(UserId, CreateDecision(1, 2, BibDupePairAction.Skip));
+        (await store.CountAsync("other")).Should().Be(0);
+        (await store.CountPendingAsync("other")).Should().Be(0);
+        (await store.CountPendingAsync(UserId)).Should().Be(1);
+        await store.TryAddAsync("other", CreateDecision(3, 4, BibDupePairAction.NotDuplicate));
+        (await store.GetAllAsync(UserId)).Should().ContainSingle().Which.Pair.LeftBibId.Should().Be(1);
+    }
+
+    [TestMethod]
     public async Task Adding_A_Decision_Stores_A_Clone_Of_The_Item()
     {
         var store = CreateStore(out _);
