@@ -57,33 +57,10 @@
     </div>
     <div class="menu-signout">
         <form asp-controller="Account" asp-action="CheckSignOut" method="post" id="signout-form"
-              data-signout-url="@Url.Action("SignOut", "Account")"
-              data-pending-count="@(pendingCount?.ToString() ?? "unavailable")" data-count-url="@Url.Action("PendingCount", "Decisions")"
+              data-pending-count="@(pendingCount?.ToString() ?? "unavailable")"
               data-app-base="@Url.Content("~/")">
             <button type="submit" class="signout">Sign out</button>
             <partial name="_SignOutGuard" />
         </form>
     </div>
 </nav>
-<div id="signout-error" class="alert alert-danger" role="alert" hidden>
-    Could not confirm sign-out. Please try again.
-</div>
-<div class="modal" id="signout-modal" tabindex="-1" aria-labelledby="signout-title"
-     aria-describedby="signout-message signout-saved" aria-hidden="true">
-    <div class="modal-dialog modal-dialog-centered">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h2 class="modal-title h5" id="signout-title">Sign out with pending decisions?</h2>
-                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-            </div>
-            <div class="modal-body">
-                <p id="signout-message" aria-live="polite"></p>
-                <p class="mb-0" id="signout-saved">Your decisions will remain saved in your queue when you sign back in.</p>
-            </div>
-            <div class="modal-footer">
-                <a data-app-nav class="btn btn-primary" asp-controller="Decisions" asp-action="Index" asp-route-id="">Review decisions</a>
-                <button type="button" class="btn btn-secondary" id="signout-anyway">Sign out anyway</button>
-            </div>
-        </div>
-    </div>
-</div>

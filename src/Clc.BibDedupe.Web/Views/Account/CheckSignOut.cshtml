@@ -13,23 +13,25 @@
 </head>
 <body>
     <main class="container py-4">
-        <div id="signout-modal" role="dialog" aria-labelledby="signout-title">
-            <h1 id="signout-title" class="h4">Sign out with pending decisions?</h1>
+        <h1 class="h4">Sign out with pending decisions?</h1>
+        <p id="pending-message" aria-live="polite">
             @if (Model is null)
             {
-                <p>We could not confirm your current queue.</p>
+                <text>We could not confirm your current queue.</text>
             }
             else
             {
-                <p>You have @Model @(Model == 1 ? "decision" : "decisions") waiting to be submitted.</p>
+                <text>You have @Model @(Model == 1 ? "decision" : "decisions") waiting to be submitted.</text>
             }
-            <p>Your decisions will remain saved in your queue when you sign back in.</p>
-            <form asp-controller="Account" asp-action="SignOut" method="post" class="d-flex flex-wrap gap-2">
-                <a class="btn btn-primary" asp-controller="Decisions" asp-action="Index" asp-route-id="">Review decisions</a>
-                <button class="btn btn-secondary" type="submit">Sign out anyway</button>
-                <partial name="_SignOutGuard" />
-            </form>
-        </div>
+        </p>
+        <p>Your decisions will remain saved in your queue when you sign back in.</p>
+        <form asp-controller="Account" asp-action="SignOut" method="post" id="signout-form"
+              data-pending-count="@(Model?.ToString() ?? "unavailable")" data-app-base="@Url.Content("~/")"
+              class="d-flex flex-wrap gap-2">
+            <a data-app-nav autofocus class="btn btn-primary" asp-controller="Decisions" asp-action="Index" asp-route-id="">Review decisions</a>
+            <button class="btn btn-secondary" type="submit">Sign out anyway</button>
+            <partial name="_SignOutGuard" />
+        </form>
     </main>
 </body>
 </html>

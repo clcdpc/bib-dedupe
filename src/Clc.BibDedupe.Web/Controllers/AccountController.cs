@@ -24,9 +24,7 @@ public class AccountController : Controller
         if (string.IsNullOrWhiteSpace(email)) return Forbid();
 
         var pending = await store.TryCountPendingAsync(email, logger);
-        if (pending == 0) return await SignOut();
-        if (!Request.IsAjaxRequest()) return View(pending);
-        return pending is null ? Ok(new { unavailable = true }) : Ok(new { count = pending });
+        return pending == 0 ? await SignOut() : View(pending);
     }
 
     [AllowAnonymous]
@@ -37,7 +35,7 @@ public class AccountController : Controller
         await HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
         HttpContext.Session.TakeAuthMessage();
 
-        return Request.IsAjaxRequest() ? Ok(new { signedOut = true }) : RedirectToAction("Index", "Home");
+        return RedirectToAction("Index", "Home");
     }
 
     [AllowAnonymous]

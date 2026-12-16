@@ -563,9 +563,7 @@
                 queueVersion: page?.dataset.queueVersion ?? ''
             });
             const currentPairUrl = window.location.href;
-            if (!window.dispatchEvent(new CustomEvent('decision-start', {
-                cancelable: true, detail: { save: true }
-            }))) return;
+            window.dispatchEvent(new CustomEvent('decision-start', { detail: { save: true } }));
             let response;
             let nextUrl;
             try {
@@ -616,7 +614,7 @@
                     window.alert('Could not confirm whether your decision was saved. Check Decisions before trying again.');
                 }
             } finally {
-                window.dispatchEvent(new CustomEvent('decision-change', { detail: { saved: response?.ok } }));
+                window.dispatchEvent(new Event('decision-change'));
             }
             if (nextUrl) navigateInApp(nextUrl);
         });

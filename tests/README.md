@@ -51,91 +51,49 @@ DevTools Protocol and is skipped in Firefox. Stop the host with Ctrl+C after tes
 ### Pending decision warnings
 
 Run `node tests/Browser/warnings.cjs` with the same host and browser settings.
-The fixture signs out through the application's antiforgery-protected POST and uses
-a test-only identity on the next login. The tests use real keyboard input and browser
-dialog events for close and reload. They also delay or block the warning script,
-interrupt initialization and exercise failed synchronization after real queue writes.
-The synthetic submission fixture can keep a started batch visible on the next page.
+The tests use synthetic reviewers, real antiforgery-protected POSTs and browser
+dialog events after keyboard input. They delay or block synchronization, block
+inline JavaScript, and simulate count failures and lost write responses.
+The host's `X-Test-Count-Timeout` header fails only the pending count lookup.
 
-The menu badge counts all queue rows. The warning counts only the signed-in reviewer's
-unsubmitted rows. A reservation covers the entire queue until the batch completes or
-fails. Any remaining rows then count again. Flags and batch history are separate.
-The sample-data session store partitions its queue by reviewer and has no reservations.
+The badge counts all queued rows. Warnings count only the signed-in reviewer's
+unsubmitted decisions. Flags and history are separate. An active batch reserves
+the whole queue. Any remaining rows count again when the reservation ends.
+The sample session store separates reviewers and has no reservations.
 
-The menu posts to `Account/CheckSignOut` before initialization or when the script
-is unavailable. The server checks the signed-in reviewer's pending count. An empty
-queue signs out immediately. Otherwise a standalone page offers Review decisions
-and Sign out anyway. Only the latter posts to `Account/SignOut`. Both forms use
-antiforgery tokens. The enhanced flow offers the same choices in the existing modal.
-Even if the browser just read zero, its POST goes to `CheckSignOut`. If the server
-finds pending decisions, it returns the count for the modal and keeps the session open.
-If the pending lookup fails, both paths explain that the queue could not be verified
-and offer the same choices. Explicit sign-out does not repeat the lookup.
+The menu always posts to `Account/CheckSignOut`. Zero signs out immediately.
+Otherwise the server renders a count or explains that it could not verify the
+queue. **Review decisions** cancels sign-out and opens Decisions. **Sign out
+anyway** posts to `Account/SignOut` without another check. Saved decisions
+remain queued. These forms work without JavaScript.
 
-Review and the shared layout start with a server count or an explicit unavailable
-state. A failed lookup leaves the ordinary Decisions badge intact. The browser host's
-`X-Test-Count-Timeout` header fails only this lookup. The warning script subscribes
-to changes and immediately rechecks for missed changes, even during parsing. Review saves,
-AJAX removals and submissions dispatch a cancelable `decision-start` before sending.
-This cancels an outstanding sign-out check. The inline form guard prevents sign-out
-during a write and declines writes during an enhanced sign-out POST. A native form
-submission can stop without a cancellation event. The fallback filters rapid repeat
-clicks but relies on the server check and leaves queue operations usable.
-Each write finishes with `decision-change` and does not wait for a background refresh.
-An accepted Review save protects exits immediately, even if the warning script
-loads mid-save or a concurrent read finds zero. The guard tracks the save separately
-from the count. If the response is lost, protection lasts until a successful
-post-save count or a confirmed end of the session.
-Successful AJAX removal includes the remaining executable count, so an uncontested
-last removal clears the native warning immediately. Every accepted count, even a
-repeat, advances the tab's observation number. If a count read during removal or
-submission disagrees with the result, the tab keeps exit protection for any positive
-count until a fresh read resolves the conflict. Only a direct JSON acknowledgment
-with `submitted: true` publishes a submission count of zero and dispatches
-`submission-reload` immediately before reloading the current document. An ambiguous
-response triggers a count refresh, keeps the current document open and requires
-a fresh view of Decisions before submitting again. The intentional reload uses
-the same single-use cancellation checks as other navigation, independent of the
-Decisions route spelling. If the removal count is unavailable, the removal still succeeds and the next
-successful refresh reconciles the warning. Ordinary Remove forms
-use the internal navigation policy when `decisions.js` is unavailable. The
-warning script notifies other tabs through a PathBase-specific BroadcastChannel
-carrying only an invalidation. Each tab
-reads its own uncached count, also on focus, return to visibility, history restoration
-and before sign-out. A visible tab checks once a minute for background recovery or
-missed notifications. Changes can take until the next successful check to appear.
-A failed preliminary GET preserves the last known state. With a last known zero,
-the browser posts to `CheckSignOut` for the current result. A positive or unknown
-last count still offers both sign-out choices.
-A positive `CheckSignOut` response requires confirmation. If a count request overlaps
-the POST, the tab protects the exit immediately and starts a new read. A fresh zero
-dismisses the need for a dialog without signing out. A failed read keeps the server
-count and explains the uncertainty. A cancelled attempt cannot reopen the dialog.
-A direct 401 from a count or sign-out request clears the obsolete warning and dialog.
-Anonymous background count requests return 401 before an interactive login challenge.
-Redirects and temporary errors leave the last known state intact. A later successful
-refresh uses the current reviewer's queue.
-If a different tab empties the queue while the confirmation is open, the dialog
-closes without signing out. After approval the client posts the form data
-and antiforgery token once to SignOut. Both enhanced POST paths return an explicit
-`signedOut: true` on success. The tab discards outstanding reads, clears the warning
-and notifies other tabs before opening Home. Other tabs keep their own protection
-until they reconcile with the server. An unexpected redirect or interrupted request
-leaves the warning in place and allows the reviewer to retry. Ordinary forms still redirect.
+The shared inline guard uses the rendered count on every menu and confirmation
+page. A positive or unavailable count protects exits immediately. Review saves
+protect from the start of the request, including an uncertain outcome, until a
+successful post-write read or confirmed logout. Remove returns the remaining
+count. Only a direct JSON `submitted: true` acknowledgment clears the submitted
+queue and requests an intentional reload. An ambiguous submission requires a
+fresh view before retrying.
 
-A positive count installs the [native beforeunload warning](https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event).
-An unavailable initial count or an unverifiable sign-out POST also protects exits
-until a successful refresh or a direct 401. The badge total never substitutes for a pending count.
-Native prompts require functioning JavaScript and browser support. The browser
-controls the wording, may require prior interaction, and may skip the
-prompt on mobile or during OS termination. Refresh, Back, Forward and address-bar
-navigation can trigger the same prompt as closing a tab. Firefox may exclude a page
-with this listener from its back-forward cache. Mark same-tab application links and
-forms with `data-app-nav`. Scripted navigation dispatches `app-navigation` with
-the destination URL in `detail`, then navigates directly. Only recognized routes
-within the app base qualify. A fragment on another document is preserved.
-A same-document fragment or a cancelled navigation leaves the next exit protected.
-Keep the path check in sync with the corresponding MVC routes.
+The optional `pending-decisions.js` script rechecks after load, queue changes,
+focus, visibility and history restoration. Visible pages also check once a
+minute for missed updates or released reservations. BroadcastChannel carries
+only an invalidation scoped to the application path, including when the
+anonymous landing page loads after sign-out. Each tab reads its own uncached
+count. A direct 401 retires the warning. Redirects and temporary errors retain
+the last known state. Tabs can disagree until the next successful check.
+
+Mark same-tab application links and forms with `data-app-nav`. Scripted
+navigation dispatches `app-navigation` with the destination URL. Only known
+routes inside the application base qualify. The guard exempts a single
+navigation, including an intentional sign-out or successful submission reload.
+Cancelled actions and same-document fragments leave the next exit protected.
+
+[Native warnings](https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event)
+require the inline script, browser support and usually prior interaction.
+The browser chooses the wording and may prompt on refresh, Back, Forward or
+address-bar navigation. Mobile and OS termination may skip the event entirely.
+Firefox may exclude protected pages from its back-forward cache.
 
 Review again returns to the saved URL. A pre-existing limitation of a generic
 `/review` bookmark is that it can resolve to a different pair after filters

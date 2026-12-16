@@ -21,10 +21,10 @@ async function setup(t, path = '/library/review/1/2', options = {}) {
   });
   context.on('page', page => {
     page.on('pageerror', error => {
-      if (options.partial && error.message.includes('Interrupted warning initialization')) return;
       errors.push(error.message);
     });
     page.on('console', msg => {
+      if (options.inline && /inline script/i.test(msg.text())) return;
       if ((options.block || options.blockQueue) && msg.location().url.includes('pending-decisions.js')) return;
       if (options.noSite && msg.location().url.includes('/js/site.js')) return;
       if (options.plainRemove && msg.location().url.includes('/js/decisions.js')) return;
@@ -44,6 +44,12 @@ async function setup(t, path = '/library/review/1/2', options = {}) {
   });
   const page = await context.newPage();
   if (options.block) await page.route(warningScript, route => route.abort());
+  if (options.inline) await page.route('**/library/Decisions', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, headers: {
+      ...response.headers(), 'Content-Security-Policy': "script-src 'self'"
+    } });
+  });
   if (options.noSite) await page.route('**/js/site.js*', route => route.abort());
   if (options.plainRemove) await page.route('**/js/decisions.js*', route => route.abort());
   if (options.partial) await page.addInitScript(() => {
@@ -58,16 +64,16 @@ async function setup(t, path = '/library/review/1/2', options = {}) {
 
 const signOut = page => page.getByRole('button', { name: 'Sign out', exact: true });
 const warningScript = '**/pending-decisions.js*';
-const dialog = page => page.getByRole('dialog', { name: /sign out/i });
-const review = page => dialog(page).getByRole('link', { name: 'Review decisions' });
-const anyway = page => dialog(page).getByRole('button', { name: 'Sign out anyway' });
+const confirmation = page => page.getByRole('main').filter({ has: page.getByRole('heading', { name: /sign out/i }) });
+const review = page => confirmation(page).getByRole('link', { name: 'Review decisions' });
+const anyway = page => confirmation(page).getByRole('button', { name: 'Sign out anyway' });
 const menu = (page, name) => page.locator('.menu').getByRole('link', { name });
 const navigate = (page, action) => Promise.all([page.waitForEvent('load'), action()]);
 const click = (page, link) => navigate(page, () => link.click());
 const save = (page, action = 'NotDuplicate') => click(page, page.locator('.controls [data-action="' + action + '"]'));
 
 // The async script's first fetch can finish after load. Let it complete before
-// intercepting a specific mutation or sign-out refresh on this document.
+// intercepting a specific refresh on this document.
 async function waitForInitialCount(page) {
   await page.waitForFunction(() => performance.getEntriesByType('resource')
     .some(entry => entry.name.endsWith('/Decisions/PendingCount')));
@@ -126,35 +132,30 @@ for (const withFlags of [false, true]) {
   });
 }
 
-test('mixed queue, Escape, review and exactly one confirmed POST preserve saved decisions', async t => {
+test('mixed queue, review and one confirmed POST preserve saved decisions', async t => {
   const { page, context, headers, posts } = await setup(t);
   await flag(page, 1);
   await flag(page, 2);
   await save(page);
   await native(page);
   await native(page);
+  const checks = trackPosts(page, '/Account/CheckSignOut');
   await signOut(page).focus();
-  await page.keyboard.press('Enter');
-  await review(page).waitFor();
-  assert.match(await dialog(page).innerText(), /1 decision waiting to be submitted/);
-  assert.match(await dialog(page).innerText(), /remain saved.*sign back in/s);
-  assert.ok(await review(page).evaluate(el => el === document.activeElement));
-  await page.keyboard.press('Escape');
-  await dialog(page).waitFor({ state: 'hidden' });
-  assert.ok(await signOut(page).evaluate(el => el === document.activeElement));
-  await native(page);
-  await signOut(page).click();
+  await navigate(page, () => page.keyboard.press('Enter'));
+  assert.equal(new URL(page.url()).pathname, '/library/Account/CheckSignOut');
+  assert.equal(checks.length, 1);
+  assert.match(checks[0].postData(), /__RequestVerificationToken=/);
+  assert.match(await confirmation(page).innerText(), /1 decision waiting to be submitted/);
+  assert.match(await confirmation(page).innerText(), /remain saved.*sign back in/s);
+  await checkClose(page, true);
   await click(page, review(page));
   assert.equal(new URL(page.url()).pathname, '/library/Decisions');
   assert.equal(await page.locator('#decision-table tbody tr').count(), 1);
   assert.equal(await page.locator('#deletion-review-flags li').count(), 2);
   assert.equal(posts.length, 0);
   await native(page);
-  let checks = 0;
-  await page.route('**/PendingCount', route => { checks++; return route.continue(); });
-  await signOut(page).evaluate(button => { button.click(); button.click(); });
-  await anyway(page).waitFor();
-  assert.equal(checks, 1);
+  await click(page, signOut(page));
+  assert.equal(checks.length, 2);
   await navigate(page, () => anyway(page).evaluate(b => { b.click(); b.click(); }));
   await page.getByText('Log in').waitFor();
   assert.equal(posts.length, 1);
@@ -188,11 +189,10 @@ test('filters, rows, controls, re-review, flag removal and queue removal preserv
   await native(page);
   await save(page);
   await signOut(page).click();
-  await dialog(page).waitFor();
-  assert.match(await dialog(page).innerText(), /2 decisions waiting/);
-  await dialog(page).getByRole('button', { name: 'Close' }).click();
+  await confirmation(page).waitFor();
+  assert.match(await confirmation(page).innerText(), /2 decisions waiting/);
   await native(page);
-  await click(page, menu(page, 'Decisions'));
+  await click(page, review(page));
   await click(page, page.locator('.review-btn').first());
   await native(page);
   await save(page, 'Skip');
@@ -231,6 +231,7 @@ test('another tab follows save, remove and submit, and a different reviewer rema
   await different.setExtraHTTPHeaders({ 'X-Test-Reviewer': 'different@example.test' });
   await different.goto('/library/Decisions');
   async function change(action, count) {
+    await waitForInitialCount(other);
     const [response] = await Promise.all([other.waitForResponse('**/PendingCount'), action()]);
     assert.deepEqual(await response.json(), { count });
     await native(other, count > 0);
@@ -239,8 +240,9 @@ test('another tab follows save, remove and submit, and a different reviewer rema
   await native(different, false);
   await signOut(other).click();
   await review(other).waitFor();
-  assert.match(await dialog(other).innerText(), /1 decision waiting/);
-  await other.keyboard.press('Escape');
+  assert.match(await confirmation(other).innerText(), /1 decision waiting/);
+  await click(other, review(other));
+  await waitForInitialCount(other);
   await click(page, menu(page, 'Decisions'));
   await change(() => page.locator('.remove-form button').click(), 0);
   await click(page, menu(page, 'Pair List'));
@@ -297,18 +299,18 @@ test('Review again and a cancelled tab close preserve the original decision', as
   await native(page);
 });
 
-test('a queue emptied in another tab closes the pending dialog without signing out', async t => {
+test('emptying the queue elsewhere updates the confirmation without signing out', async t => {
   const { page, context, posts } = await setup(t);
   await save(page);
   const other = await context.newPage();
   await other.goto('/library/Decisions');
-  await signOut(page).click();
-  await review(page).waitFor();
+  await click(page, signOut(page));
+  await waitForInitialCount(page);
   await other.locator('.remove-form button').click();
-  await dialog(page).waitFor({ state: 'hidden' });
+  await confirmation(page).getByText(/no decisions waiting/i).waitFor();
   assert.equal(posts.length, 0);
-  assert.ok(await signOut(page).evaluate(b => b === document.activeElement));
-  await native(page, false);
+  await pending(context, 0);
+  await checkClose(page, false);
 });
 
 test('sign-out checks the actual queue even when another tab cannot broadcast', async t => {
@@ -320,8 +322,8 @@ test('sign-out checks the actual queue even when another tab cannot broadcast', 
   assert.equal(await other.locator('.menu .badge').textContent(), '0');
   await signOut(other).click();
   await review(other).waitFor();
-  assert.match(await dialog(other).innerText(), /1 decision waiting/);
-  await other.keyboard.press('Escape');
+  assert.match(await confirmation(other).innerText(), /1 decision waiting/);
+  await click(other, review(other));
   await click(page, menu(page, 'Decisions'));
   await page.locator('.remove-form button').click();
   await page.locator('.remove-form').waitFor({ state: 'detached' });
@@ -329,21 +331,6 @@ test('sign-out checks the actual queue even when another tab cannot broadcast', 
   await other.getByText('Log in').waitFor();
   assert.equal(posts.length, 0);
   assert.equal((await context.request.get(countUrl)).status(), 401);
-});
-
-test('failed count checks explain uncertainty without trapping a reviewer', async t => {
-  const { page, posts } = await setup(t);
-  await save(page);
-  await page.route('**/PendingCount', r => r.fulfill({ json: {} }));
-  await signOut(page).click();
-  await dialog(page).waitFor();
-  assert.match(await dialog(page).innerText(), /could not confirm/i);
-  assert.match(await dialog(page).innerText(), /1 decision/);
-  await page.keyboard.press('Escape');
-  await native(page);
-  await signOut(page).click();
-  await click(page, anyway(page));
-  assert.equal(posts.length, 1);
 });
 
 const countTimeout = { 'X-Test-Count-Timeout': 'true' };
@@ -370,14 +357,13 @@ test('count timeout leaves Review advancement, filters, Decisions and Batch Hist
 });
 
 for (const block of [true, false]) {
-  test('count timeout offers review and exactly one confirmed sign-out, server fallback=' + block, async t => {
+  test('count timeout offers review and exactly one confirmed sign-out, script blocked=' + block, async t => {
     const { page, context, posts, headers } = await setup(t, undefined, { block, countTimeout: true });
     await save(page);
     await page.setExtraHTTPHeaders(countTimeout);
     async function confirm() {
-      if (block) await click(page, signOut(page));
-      else await signOut(page).click();
-      assert.match(await dialog(page).innerText(), /could not confirm your current queue.*remain saved/is);
+      await click(page, signOut(page));
+      assert.match(await confirmation(page).innerText(), /could not confirm your current queue.*remain saved/is);
       assert.equal(posts.length, 0);
       await pending(context, 1);
     }
@@ -385,7 +371,7 @@ for (const block of [true, false]) {
     await click(page, review(page));
     assert.equal(await page.locator('.remove-form').count(), 1);
     await confirm();
-    assert.doesNotMatch(await dialog(page).innerText(), /\d+ decisions?|last known count/i);
+    assert.doesNotMatch(await confirmation(page).innerText(), /\d+ decisions?|last known count/i);
     await navigate(page, () => anyway(page).evaluate(button => { button.click(); button.click(); }));
     await page.getByText('Log in').waitFor();
     assert.equal(posts.length, 1);
@@ -396,47 +382,24 @@ for (const block of [true, false]) {
   });
 }
 
-for (const overlap of [false, true]) {
-  test('count timeout on enhanced CheckSignOut requires approval, late zero=' + overlap, async t => {
-    const { page: editor, context, posts, errors } = await setup(t, undefined, { countTimeout: true });
-    const page = await context.newPage();
-    await page.goto('/library/Pairs');
-    await waitForInitialCount(page);
-    const check = await pauseRequest(page, '/Account/CheckSignOut', () => signOut(page).click());
-    const staleZero = overlap && await focusRead(page, 0);
-    await commitWithoutBroadcast(editor);
-    await page.setExtraHTTPHeaders(countTimeout);
-    await check.continue({ headers: { ...check.request().headers(), ...countTimeout } });
-    await dialog(page).getByText(/could not confirm your current queue/i).waitFor();
-    if (staleZero) await staleZero();
-    await pending(context, 1);
-    assert.equal(posts.length, 0);
-    assert.ok(await dialog(page).isVisible());
-    await native(page);
-    await confirmWithOpenEditor(page, editor, errors);
-    await page.getByText('Log in').waitFor();
-    assert.equal(posts.length, 1);
-  });
-}
-
 test('count timeout on initial render recovers on refresh and a later 401 clears protection', async t => {
   const { page, context, errors } = await setup(t, undefined, { countTimeout: true });
   await page.setExtraHTTPHeaders(countTimeout);
   await save(page);
   await waitForInitialCount(page);
   await signOut(page).click();
-  await dialog(page).getByText(/could not confirm your current queue/i).waitFor();
+  await confirmation(page).getByText(/could not confirm your current queue/i).waitFor();
   await native(page);
   await page.setExtraHTTPHeaders({});
   const finish = await focusRead(page, 1);
   await finish();
-  await dialog(page).getByText(/1 decision waiting/).waitFor();
+  await confirmation(page).getByText(/1 decision waiting/).waitFor();
   await native(page);
   await page.setExtraHTTPHeaders({ 'X-Test-Reviewer': 'anonymous' });
   const [response] = await Promise.all([page.waitForResponse('**/PendingCount'),
     page.evaluate(() => window.dispatchEvent(new Event('focus')))]);
   assert.equal(response.status(), 401);
-  await dialog(page).waitFor({ state: 'hidden' });
+  await page.getByText(/signed out/i).waitFor();
   await pending(context, 1);
   await checkClose(page, false);
   assert.ok(errors.every(msg => /401/.test(msg)), errors.join('\n'));
@@ -450,6 +413,7 @@ test('sign-out elsewhere triggers reconciliation without focus despite an older 
   await other.goto('/library/Decisions');
   await signOut(other).click();
   await review(other).waitFor();
+  await waitForInitialCount(other);
   const gate = Promise.withResolvers();
   const ready = Promise.withResolvers();
   await other.route('**/PendingCount', async route => {
@@ -468,7 +432,7 @@ test('sign-out elsewhere triggers reconciliation without focus despite an older 
     await checkClose(other, true);
     const [challenge] = await Promise.all([other.waitForResponse('**/PendingCount'), recheck.continue()]);
     assert.equal(challenge.status(), 401);
-    await dialog(other).waitFor({ state: 'hidden' });
+    await other.getByText(/signed out/i).waitFor();
     const late = other.waitForResponse('**/PendingCount');
     gate.resolve();
     assert.deepEqual(await (await late).json(), { count: 1 });
@@ -485,70 +449,25 @@ test('sign-out elsewhere triggers reconciliation without focus despite an older 
   await native(page);
 });
 
-for (const late of [false, true]) {
-  test('confirmed sign-out clears protection when Home is cancelled, delayed count=' + late, async t => {
-    const { page, context, posts } = await setup(t);
-    await save(page);
-    await signOut(page).click();
-    await anyway(page).waitFor();
-    const release = late && await focusRead(page, 1);
-    await page.evaluate(() => navigation.addEventListener('navigate', event => {
-      event.preventDefault();
-      window.stoppedHome = event.destination.url;
-    }, { once: true }));
-    await anyway(page).click();
-    await page.waitForFunction(() => window.stoppedHome);
-    assert.equal(await page.evaluate(() => window.stoppedHome), baseURL + '/library/');
-    if (release) await release();
-    assert.equal(posts.length, 1);
-    assert.equal((await context.request.get(countUrl)).status(), 401);
-    assert.equal(await dialog(page).count(), 0);
-    await checkClose(page, false);
-  });
-}
-
 test('a surviving document restores protection for the reviewer who signs back in', async t => {
-  const { page, context, headers } = await setup(t);
+  const { page, context, headers, errors } = await setup(t);
   await save(page);
-  await signOut(page).click();
-  await anyway(page).waitFor();
-  await page.evaluate(() => navigation.addEventListener('navigate', e => e.preventDefault(), { once: true }));
-  await Promise.all([page.waitForResponse('**/Account/SignOut'), anyway(page).click()]);
+  const other = await context.newPage();
+  await other.goto('/library/Decisions');
+  await click(other, signOut(other));
+  const [expired] = await Promise.all([page.waitForResponse('**/PendingCount'), click(other, anyway(other))]);
+  assert.equal(expired.status(), 401);
+  await checkClose(other, false);
   assert.equal((await context.request.get(countUrl)).status(), 401);
   await page.setExtraHTTPHeaders({ 'X-Test-Reviewer': 'another@example.test', 'X-Test-Login': 'true' });
-  const other = await focusRead(page, 0);
-  await other();
+  const empty = await focusRead(page, 0);
+  await empty();
   await page.setExtraHTTPHeaders(headers);
   const original = await focusRead(page, 1);
   await original();
   await pending(context, 1);
   await checkClose(page, true);
-});
-
-test('an unrelated redirect cannot confirm sign-out or retire a valid warning', async t => {
-  const { page, context } = await setup(t);
-  await save(page);
-  await signOut(page).click();
-  await page.route('**/Account/SignOut', route =>
-    route.fulfill({ status: 302, headers: { Location: '/library/' } }));
-  await anyway(page).click();
-  await page.locator('#signout-error').waitFor();
-  await pending(context, 1);
-  await native(page);
-});
-
-test('a signed-out tab returns to Home without confirming or posting again', async t => {
-  const { page, context, posts, errors } = await setup(t);
-  await save(page);
-  const other = await context.newPage();
-  await other.goto('/library/Pairs');
-  await signOut(page).click();
-  await click(page, anyway(page));
-  await page.getByText('Log in').waitFor();
-  await click(other, signOut(other));
-  await other.getByText('Log in').waitFor();
-  assert.equal(posts.length, 1);
-  assert.ok(errors.every(msg => /401/.test(msg)), errors.join('\n'));
+  assert.ok(errors.every(msg => /401/.test(msg)));
   errors.length = 0;
 });
 
@@ -564,7 +483,7 @@ test('an anonymous count refresh is uncached and does not start interactive logi
 });
 
 test('temporary count failures preserve protection until a successful retry', async t => {
-  const { page, errors } = await setup(t);
+  const { page, errors, context } = await setup(t);
   await save(page);
   await waitForInitialCount(page);
   for (const failure of [
@@ -575,62 +494,34 @@ test('temporary count failures preserve protection until a successful retry', as
     route => route.fulfill({ json: { count: -1 } }),
     () => {} // Allow the real five-second abort to fire.
   ]) {
+    const refresh = page.waitForEvent('request', request => request.url().endsWith('/PendingCount'));
     await page.route('**/PendingCount', failure, { times: 1 });
-    await signOut(page).click();
-    await dialog(page).getByText(/could not confirm.*1 decision/i).waitFor({ timeout: 8000 });
-    await page.keyboard.press('Escape');
-    await native(page);
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    // Failed reads can have no response or an unread body. Wait for headers or abort.
+    await (await refresh).response();
+    await checkClose(page, true);
   }
-  await signOut(page).click();
-  await dialog(page).getByText(/1 decision waiting/).waitFor();
-  await page.keyboard.press('Escape');
+  await pending(context, 1);
+  const retry = await focusRead(page, 1);
+  await retry();
   await native(page);
   assert.ok(errors.every(msg => /503|ERR_FAILED/.test(msg)), errors.join('\n'));
   errors.length = 0;
 });
 
-test('late refresh cannot overwrite a newer count and sign-out rechecks stale zero', async t => {
-  const { page } = await setup(t);
-  let release;
-  const gate = new Promise(resolve => { release = resolve; });
-  let requests = 0;
-  await page.route('**/PendingCount', async route => {
-    const first = ++requests === 1;
-    if (first) await gate;
-    await route.fulfill({ json: { count: first ? 0 : 3 } });
-  });
-  await Promise.all([page.waitForRequest('**/PendingCount'), page.evaluate(() => window.dispatchEvent(new Event('focus')))]);
-  await signOut(page).click();
-  await review(page).waitFor();
-  const late = page.waitForResponse('**/PendingCount');
-  release();
-  await (await late).finished();
-  assert.match(await dialog(page).innerText(), /3 decisions waiting/);
-  await page.keyboard.press('Escape');
-  await native(page);
+test('a late zero cannot overwrite a more recent positive refresh', async t => {
+  const { page, context } = await setup(t, '/library/Pairs');
+  await waitForInitialCount(page);
+  const release = await focusRead(page, 0);
+  const editor = await context.newPage();
+  await editor.goto('/library/review/1/2');
+  await commitWithoutBroadcast(editor);
+  const current = await focusRead(page, 1);
+  await current();
+  await release();
+  await checkClose(page, true);
 });
 
-test('a slow sign-out cannot send a second POST or reopen the confirmation', async t => {
-  const { page, posts } = await setup(t);
-  await save(page);
-  await signOut(page).click();
-  // Hold the real request past the previous five-second unlock.
-  await page.route('**/Account/SignOut', async route => {
-    await new Promise(resolve => setTimeout(resolve, 7000));
-    await route.continue();
-  }, { times: 1 });
-  await anyway(page).evaluate(button => {
-    button.click();
-    setTimeout(() => document.querySelector('.signout').click(), 5300);
-    setTimeout(() => {
-      if (button.getClientRects().length) button.click();
-    }, 6000);
-  });
-  await page.getByText('Log in').waitFor({ timeout: 12000 });
-  assert.equal(posts.length, 1);
-});
-
-// Separate sending the request, committing it at the real host and delivering the result.
 async function pauseRequest(page, path, action) {
   const held = Promise.withResolvers();
   // Removing the last route can release an intercepted request before fulfill().
@@ -661,102 +552,8 @@ async function holdCount(page, count, action) {
   return (result = { response }) => deliver(page, route, result);
 }
 
-const holdSignOutCheck = (page, count = 1) => holdCount(page, count, () => signOut(page).click());
 const focusRead = (page, count) => holdCount(page, count, () =>
   page.evaluate(() => window.dispatchEvent(new Event('focus'))));
-
-async function startSubmissionDuringSignOut(t) {
-  const state = await setup(t);
-  const { page } = state;
-  await save(page);
-  await click(page, menu(page, 'Decisions'));
-  await waitForInitialCount(page);
-  const submissions = trackPosts(page, '/Decisions/Submit');
-  const release = await holdSignOutCheck(page);
-  await page.click('#submit-decisions');
-  await page.waitForSelector('#submitModal:focus');
-  return { ...state, submissions, release };
-}
-
-for (const [name, result, warn] of [
-  ['positive', undefined, true],
-  ['zero', { json: { count: 0 } }, false],
-  ['failed', { status: 503 }, true],
-  ['unauthenticated', { status: 401 }, false]
-]) {
-  test('submission keeps keyboard focus after a late sign-out check: ' + name, async t => {
-    const { page, context, posts, submissions, release, errors } = await startSubmissionDuringSignOut(t);
-    await release(result);
-    await page.keyboard.press('Tab');
-    const state = await page.evaluate(() => {
-      const focused = document.activeElement;
-      const r = focused.getBoundingClientRect();
-      const visible = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
-      return {
-        open: [...document.querySelectorAll('.modal.show')].map(m => m.id),
-        focusedDialog: focused.closest('.modal')?.id,
-        visibleDialog: visible?.closest('.modal')?.id
-      };
-    });
-    // The first Tab reaches Close. Enter must never activate a hidden Sign out anyway.
-    await page.keyboard.press('Enter');
-    assert.deepEqual(state, {
-      open: ['submitModal'], focusedDialog: 'submitModal', visibleDialog: 'submitModal'
-    });
-    await page.waitForSelector('body:not(.modal-open)');
-    assert.equal(new URL(page.url()).pathname, '/library/Decisions');
-    assert.equal(posts.length, 0);
-    assert.equal(submissions.length, 0);
-    await pending(context, 1);
-    if (result?.status) {
-      assert.ok(errors.every(msg => msg.includes(String(result.status))), errors.join('\n'));
-      errors.length = 0;
-    }
-    if (name === 'positive') {
-      await page.click('#submit-decisions');
-      await page.waitForSelector('#submitModal:focus');
-      await page.focus('#confirm-submit');
-      await navigate(page, () => page.keyboard.press('Enter'));
-      await pending(context, 0);
-      assert.equal(submissions.length, 1);
-      assert.equal(posts.length, 0);
-    } else {
-      await native(page, warn);
-    }
-  });
-}
-
-test('dismissing submission cannot revive a late sign-out check', async t => {
-  const { page, context, posts, submissions, release } = await startSubmissionDuringSignOut(t);
-  await page.keyboard.press('Escape');
-  await page.waitForSelector('body:not(.modal-open)');
-  await release();
-  assert.equal(await page.locator('.modal.show').count(), 0);
-  assert.equal(posts.length, 0);
-  assert.equal(submissions.length, 0);
-  await pending(context, 1);
-  await native(page);
-  await signOut(page).click();
-  await click(page, anyway(page));
-  assert.equal(posts.length, 1);
-});
-
-test('an older sign-out check cannot act during a fresh attempt', async t => {
-  const { page, context, posts, submissions, release } = await startSubmissionDuringSignOut(t);
-  await page.keyboard.press('Escape');
-  await page.waitForSelector('body:not(.modal-open)');
-  const fresh = await holdSignOutCheck(page);
-  await release({ json: { count: 0 } });
-  assert.equal(await page.locator('.modal.show').count(), 0);
-  assert.equal(posts.length, 0);
-  await fresh();
-  await review(page).waitFor();
-  assert.match(await dialog(page).innerText(), /1 decision waiting/);
-  await pending(context, 1);
-  await click(page, anyway(page));
-  assert.equal(posts.length, 1);
-  assert.equal(submissions.length, 0);
-});
 
 async function disableRequestSubmit(page) {
   await page.evaluate(() => { HTMLFormElement.prototype.requestSubmit = undefined; });
@@ -772,7 +569,7 @@ for (const saved of [false, true]) {
     if (saved) await anyway(page).click();
     await page.getByText('Log in', { exact: true }).waitFor();
     assert.equal(posts.length, saved ? 1 : 0);
-    assert.equal(checks.length, saved ? 0 : 1);
+    assert.equal(checks.length, 1);
     assert.match((saved ? posts : checks)[0].postData(), /__RequestVerificationToken=/);
     assert.equal((await context.request.get(countUrl)).status(), 401);
     await page.setExtraHTTPHeaders({ ...headers, 'X-Test-Login': 'true' });
@@ -798,37 +595,6 @@ test('sign-out without requestSubmit respects validation before posting', async 
   await pending(context, 1);
   await native(page);
 });
-
-async function interruptedSignOut(t, legacy) {
-  const { page, context, posts } = await setup(t);
-  await save(page);
-  if (legacy) await disableRequestSubmit(page);
-  await signOut(page).click();
-  await anyway(page).waitFor();
-  await page.evaluate(() => window.addEventListener('submit', e => e.preventDefault(), { once: true }));
-  await anyway(page).click();
-  await native(page);
-  assert.equal(posts.length, 0);
-  await pending(context, 1);
-  await page.route('**/Account/SignOut', route => route.fulfill({ status: 204 }), { times: 2 });
-  for (const attempt of [1, 2]) {
-    await signOut(page).click();
-    const [response] = await Promise.all([page.waitForResponse('**/Account/SignOut'), anyway(page).click()]);
-    assert.equal(response.status(), 204);
-    await page.getByText('Could not confirm sign-out.', { exact: false }).waitFor();
-    assert.equal(posts.length, attempt);
-    assert.ok(await signOut(page).isEnabled());
-    await pending(context, 1);
-    await native(page);
-  }
-  await signOut(page).click();
-  await click(page, anyway(page));
-  await page.getByText('Log in').waitFor();
-  assert.equal(posts.length, 3);
-}
-
-test('cancelled and interrupted sign-out leave the next exit protected', t => interruptedSignOut(t, false));
-test('cancelled and interrupted sign-out without requestSubmit recovers', t => interruptedSignOut(t, true));
 
 test('failed mutation and submission retain the queued decision and the warning', async t => {
   const { page, errors } = await setup(t);
@@ -914,9 +680,7 @@ for (const colorScheme of ['dark', 'light']) {
         }), width + 'px');
         await page.keyboard.press('Tab');
       }
-      await page.keyboard.press('Escape');
-      await dialog(page).waitFor({ state: 'hidden' });
-      assert.ok(await signOut(page).evaluate(el => el === document.activeElement));
+      await click(page, review(page));
     }
   });
 }
@@ -943,7 +707,53 @@ async function checkClose(page, warn) {
   const outcome = Promise.race(['dialog', 'close'].map(type => page.waitForEvent(type).then(() => type)));
   await page.close({ runBeforeUnload: true });
   assert.equal(await outcome, warn ? 'dialog' : 'close');
+  delete page.expectedDialog;
   assert.deepEqual(seen, warn ? ['beforeunload'] : []);
+}
+
+for (const path of ['/library/Decisions', '/library/review/3/4', '/library/Pairs', '/library/Decisions/Batches']) {
+  test('pending snapshot protects close before synchronization on ' + path, async t => {
+    const { page: editor, context } = await setup(t);
+    await save(editor);
+    const page = await context.newPage();
+    await page.route(warningScript, () => {});
+    await page.goto(path, { waitUntil: 'domcontentloaded' });
+    await pending(context, 1);
+    await checkClose(page, true);
+  });
+}
+
+for (const count of [0, 1]) {
+  for (const block of [false, true]) {
+    test('inline script blocked, external blocked=' + block + ', pending=' + count, async t => {
+      const { page, context, posts } = await setup(t, undefined, { inline: true, block });
+      if (count) await save(page);
+      await click(page, menu(page, 'Decisions'));
+      await click(page, signOut(page));
+      if (count) {
+        await pending(context, 1);
+        assert.match(await confirmation(page).innerText(), /1 decision waiting/);
+        await click(page, anyway(page));
+      }
+      await page.getByText('Log in').waitFor();
+      assert.equal(posts.length, count);
+      assert.equal((await context.request.get(countUrl)).status(), 401);
+    });
+  }
+
+  test('close before synchronization with pending=' + count, async t => {
+    const { page: editor, context } = await setup(t);
+    if (count) await save(editor);
+    const page = await context.newPage();
+    await page.route(warningScript, () => {});
+    await page.goto('/library/Decisions', { waitUntil: 'domcontentloaded' });
+    if (count) {
+      await page.click('.remove-form button');
+      await page.locator('.remove-form').waitFor({ state: 'detached' });
+    }
+    await pending(context, 0);
+    await checkClose(page, false);
+  });
 }
 
 for (const scenario of ['delayed response', 'overlapping zero', 'late initialization']) {
@@ -975,10 +785,9 @@ test('cancelled advancement keeps the first save protected before warning initia
   const { page, context } = await setup(t, undefined, { delay: () => {} });
   await page.evaluate(() => navigation.addEventListener('navigate', e => e.preventDefault(), { once: true }));
   await page.click(resolveButton);
-  await page.waitForSelector('#signout-form[data-pending-count="1"] button:enabled');
+  await page.waitForSelector('#signout-form button:enabled');
   await pending(context, 1);
   await checkClose(page, true);
-  delete page.expectedDialog;
   await click(page, menu(page, 'Decisions'));
   await page.locator('.remove-form').waitFor();
   await native(page);
@@ -1007,42 +816,38 @@ for (const committed of [true, false]) {
   });
 }
 
-for (const first of ['sign-out', 'save']) {
-  test('queue mutation cancels sign-out through save delivery, first=' + first, async t => {
-    const { page, context, posts } = await setup(t);
-    await waitForInitialCount(page);
-    const checks = trackPosts(page, '/Account/CheckSignOut');
-    const release = first === 'sign-out' ? await holdSignOutCheck(page, 0) : null;
-    const saveRequest = await pauseRequest(page, '/review/resolve', () => page.click(resolveButton));
-    // Attempt even a programmatic submit while the request has not reached the server.
-    await page.evaluate(() => document.querySelector('#signout-form').requestSubmit());
-    const response = await saveRequest.fetch();
-    assert.equal(response.status(), 200);
-    await pending(context, 1);
-    if (release) await release();
-    assert.ok(await signOut(page).isDisabled());
-    assert.equal(await dialog(page).count(), 0);
-    assert.equal(checks.length + posts.length, 0);
-    await navigate(page, () => saveRequest.fulfill({ response }));
-    assert.equal(page.url(), baseURL + '/library/review/3/4');
-    await pending(context, 1);
-    await native(page);
-    assert.equal(await dialog(page).count(), 0);
-    assert.equal(checks.length + posts.length, 0);
-    await signOut(page).click();
-    await dialog(page).getByText(/1 decision waiting/).waitFor();
-    await click(page, anyway(page));
-    assert.equal(posts.length, 1);
-    assert.equal((await context.request.get(countUrl)).status(), 401);
-  });
-}
+test('sign-out waits for the current save to finish', async t => {
+  const { page, context, posts } = await setup(t);
+  await waitForInitialCount(page);
+  const checks = trackPosts(page, '/Account/CheckSignOut');
+  const saveRequest = await pauseRequest(page, '/review/resolve', () => page.click(resolveButton));
+  // Attempt even a programmatic submit while the request has not reached the server.
+  await page.evaluate(() => document.querySelector('#signout-form').requestSubmit());
+  const response = await saveRequest.fetch();
+  assert.equal(response.status(), 200);
+  await pending(context, 1);
+  assert.ok(await signOut(page).isDisabled());
+  assert.equal(await confirmation(page).count(), 0);
+  assert.equal(checks.length + posts.length, 0);
+  await navigate(page, () => saveRequest.fulfill({ response }));
+  assert.equal(page.url(), baseURL + '/library/review/3/4');
+  await pending(context, 1);
+  await native(page);
+  assert.equal(await confirmation(page).count(), 0);
+  assert.equal(checks.length + posts.length, 0);
+  await signOut(page).click();
+  await confirmation(page).getByText(/1 decision waiting/).waitFor();
+  await click(page, anyway(page));
+  assert.equal(posts.length, 1);
+  assert.equal((await context.request.get(countUrl)).status(), 401);
+});
 
 for (const committed of [true, false]) {
   test('queue mutation requires a fresh check after a failed save response, committed=' + committed, async t => {
     const { page, context, posts, errors } = await setup(t);
     await waitForInitialCount(page);
     const checks = trackPosts(page, '/Account/CheckSignOut');
-    const release = await holdSignOutCheck(page, 0);
+    const release = await focusRead(page, 0);
     const request = await pauseRequest(page, '/review/resolve', () => page.click(resolveButton));
     if (committed) assert.equal((await request.fetch()).status(), 200);
     const seen = page.expectedDialog = [];
@@ -1053,12 +858,12 @@ for (const committed of [true, false]) {
     await page.waitForSelector('#signout-form button:enabled');
     await release();
     await pending(context, committed ? 1 : 0);
-    assert.equal(await dialog(page).count(), 0);
+    assert.equal(await confirmation(page).count(), 0);
     assert.equal(checks.length + posts.length, 0);
     if (committed) {
       await native(page);
       await signOut(page).click();
-      await dialog(page).getByText(/1 decision waiting/).waitFor();
+      await confirmation(page).getByText(/1 decision waiting/).waitFor();
       assert.equal(posts.length, 0);
     } else {
       await click(page, signOut(page));
@@ -1070,51 +875,9 @@ for (const committed of [true, false]) {
   });
 }
 
-test('queue mutation in another tab after a zero GET still requires server confirmation', async t => {
-  const { page, context, posts } = await setup(t);
-  const other = await context.newPage();
-  await other.addInitScript(() => { delete window.BroadcastChannel; });
-  await other.goto('/library/Pairs');
-  await waitForInitialCount(other);
-  const checks = trackPosts(other, '/Account/CheckSignOut');
-  const release = await holdSignOutCheck(other, 0);
-  await save(page);
-  await release();
-  await dialog(other).getByText(/1 decision waiting/).waitFor();
-  await pending(context, 1);
-  assert.equal(checks.length, 1);
-  assert.equal(posts.length, 0);
-  await click(other, anyway(other));
-  assert.equal(posts.length, 1);
-  assert.equal((await context.request.get(countUrl)).status(), 401);
-});
-
-test('queue mutation cannot start during a sign-out POST', async t => {
-  const { page, context, posts } = await setup(t);
-  await save(page);
-  const saves = trackPosts(page, '/review/resolve');
-  await page.waitForSelector(resolveButton + ':enabled');
-  await signOut(page).click();
-  const request = await pauseRequest(page, '/Account/SignOut', () => anyway(page).click());
-  await page.click(resolveButton);
-  await pending(context, 1);
-  assert.equal(saves.length, 0);
-  await navigate(page, () => request.continue());
-  assert.equal(posts.length, 1);
-  assert.equal((await context.request.get(countUrl)).status(), 401);
-});
-
-// Commit at the real host without delivering the response (and broadcasting the save) yet.
 async function commitWithoutBroadcast(editor) {
   const save = await pauseRequest(editor, '/review/resolve', () => editor.click(resolveButton));
   assert.equal((await save.fetch()).status(), 200);
-}
-
-async function confirmWithOpenEditor(page, editor, errors) {
-  const [refresh] = await Promise.all([editor.waitForResponse('**/PendingCount'), click(page, anyway(page))]);
-  assert.equal(refresh.status(), 401);
-  assert.ok(errors.every(msg => /401/.test(msg)), errors.join('\n'));
-  errors.length = 0;
 }
 
 for (const result of ['empty', 'unannounced save', 'unavailable']) {
@@ -1133,15 +896,15 @@ for (const result of ['empty', 'unannounced save', 'unavailable']) {
       await pending(context, 1);
     }
     const [get] = await Promise.all([page.waitForResponse('**/PendingCount'),
-      signOut(page).evaluate(button => { button.click(); button.click(); })]);
+      page.evaluate(() => window.dispatchEvent(new Event('focus')))]);
     assert.equal(get.status(), 503);
-    await page.locator('#signout-modal.show, a:has-text("Log in")').first().waitFor();
+    await click(page, signOut(page));
     assert.equal(checks.length, 1);
     assert.equal(posts.length, 0);
     if (result === 'empty') {
-      assert.equal(await dialog(page).count(), 0);
+      assert.equal(await confirmation(page).count(), 0);
     } else {
-      const message = await dialog(page).innerText();
+      const message = await confirmation(page).innerText();
       assert.doesNotMatch(message, /0 decisions/);
       assert.match(message, result === 'unavailable' ? /could not confirm/i : /1 decision waiting to be submitted/);
       await pending(context, result === 'unavailable' ? 0 : 1);
@@ -1154,166 +917,6 @@ for (const result of ['empty', 'unannounced save', 'unavailable']) {
     assert.equal((await context.request.get(countUrl)).status(), 401);
   });
 }
-
-for (const order of ['no overlap', 'zero before POST response', 'zero after reconciliation']) {
-  test('positive CheckSignOut still requires explicit confirmation: ' + order, async t => {
-    const { page: editor, context, posts, errors } = await setup(t);
-    const page = await context.newPage();
-    await page.goto('/library/Pairs');
-    await waitForInitialCount(page);
-    const checks = trackPosts(page, '/Account/CheckSignOut');
-    const check = await pauseRequest(page, '/Account/CheckSignOut', () => signOut(page).click());
-    const release = order === 'no overlap' ? null : await focusRead(page, 0);
-    if (order === 'zero before POST response') await release();
-    await commitWithoutBroadcast(editor);
-    const response = await check.fetch();
-    assert.deepEqual(await response.json(), { count: 1 });
-    if (release) {
-      const fresh = await pauseRequest(page, '/PendingCount', () => check.fulfill({ response }));
-      await checkClose(page, true);
-      await fresh.continue();
-    } else {
-      await check.fulfill({ response });
-    }
-    await review(page).waitFor();
-    if (order === 'zero after reconciliation') await release();
-    assert.match(await dialog(page).innerText(), /1 decision waiting/);
-    await pending(context, 1);
-    assert.equal(checks.length, 1);
-    assert.equal(posts.length, 0);
-    await confirmWithOpenEditor(page, editor, errors);
-    assert.equal(posts.length, 1);
-    assert.equal((await context.request.get(countUrl)).status(), 401);
-  });
-}
-
-test('a late positive CheckSignOut cannot undo a freshly confirmed empty queue', async t => {
-  const { page, context, posts } = await setup(t);
-  await save(page);
-  const other = await context.newPage();
-  await other.goto('/library/Decisions');
-  await waitForInitialCount(page);
-  await page.route('**/PendingCount', route => route.fulfill({ json: { count: 0 } }), { times: 1 });
-  const check = await pauseRequest(page, '/Account/CheckSignOut', () => signOut(page).click());
-  const response = await check.fetch();
-  assert.deepEqual(await response.json(), { count: 1 });
-  const [fresh] = await Promise.all([page.waitForResponse('**/PendingCount'), other.click('.remove-form button')]);
-  assert.deepEqual(await fresh.json(), { count: 0 });
-  const reconcile = await pauseRequest(page, '/PendingCount', () => check.fulfill({ response }));
-  await checkClose(page, true);
-  const empty = await reconcile.fetch();
-  assert.deepEqual(await empty.json(), { count: 0 });
-  await deliver(page, reconcile, { response: empty });
-  assert.equal(await dialog(page).count(), 0);
-  assert.equal(posts.length, 0);
-  await pending(context, 0);
-  await native(page, false);
-});
-
-test('a competing modal during CheckSignOut keeps focus and releases the write guard after the POST', async t => {
-  const { page, context, posts } = await setup(t);
-  await save(page);
-  await click(page, menu(page, 'Decisions'));
-  await waitForInitialCount(page);
-  await page.route('**/PendingCount', route => route.fulfill({ json: { count: 0 } }), { times: 1 });
-  const check = await pauseRequest(page, '/Account/CheckSignOut', () => signOut(page).click());
-  await page.click('#submit-decisions');
-  await page.waitForSelector('#submitModal:focus');
-  await check.continue();
-  await page.waitForSelector('#signout-form button:enabled');
-  assert.ok(await page.locator('#submitModal:focus').isVisible());
-  assert.equal(await dialog(page).count(), 0);
-  await pending(context, 1);
-  await checkClose(page, true);
-  assert.equal(posts.length, 0);
-});
-
-for (const outcome of ['failure', '401', 'newer 401', 'removal', 'competing modal', 'fresh attempt']) {
-  test('CheckSignOut reconciliation respects ' + outcome, async t => {
-    const { page, context, posts, errors } = await setup(t);
-    await save(page);
-    await click(page, menu(page, 'Decisions'));
-    await waitForInitialCount(page);
-    // Stale empty reads at preflight and during the POST, with a real positive server check.
-    await page.route('**/PendingCount', route => route.fulfill({ json: { count: 0 } }), { times: 2 });
-    const check = await pauseRequest(page, '/Account/CheckSignOut', () => signOut(page).click());
-    const [zero] = await Promise.all([page.waitForResponse('**/PendingCount'),
-      page.evaluate(() => window.dispatchEvent(new Event('focus')))]);
-    assert.deepEqual(await zero.json(), { count: 0 });
-    const reconcile = await pauseRequest(page, '/PendingCount', () => check.continue());
-    if (outcome === 'removal') {
-      const stale = await reconcile.fetch();
-      assert.deepEqual(await stale.json(), { count: 1 });
-      await page.click('.remove-form button');
-      await page.locator('.remove-form').waitFor({ state: 'detached' });
-      await deliver(page, reconcile, { response: stale });
-      await pending(context, 0);
-      assert.equal(await dialog(page).count(), 0);
-      assert.equal(posts.length, 0);
-      await checkClose(page, false);
-      return;
-    }
-    if (outcome === 'failure' || outcome === '401' || outcome === 'newer 401') {
-      const status = outcome === 'failure' ? 503 : 401;
-      if (outcome === 'newer 401') {
-        const stale = await reconcile.fetch();
-        assert.deepEqual(await stale.json(), { count: 1 });
-        const newer = await pauseRequest(page, '/PendingCount', () =>
-          page.evaluate(() => window.dispatchEvent(new Event('focus'))));
-        await deliver(page, newer, { status });
-        await deliver(page, reconcile, { response: stale });
-      } else {
-        await deliver(page, reconcile, { status });
-      }
-      if (status === 503) {
-        await review(page).waitFor();
-        assert.match(await dialog(page).innerText(), /could not confirm.*1 decision/i);
-      } else {
-        assert.equal(await dialog(page).count(), 0);
-      }
-      await checkClose(page, status === 503);
-      assert.ok(errors.every(msg => msg.includes(String(status))), errors.join('\n'));
-      errors.length = 0;
-    } else {
-      await page.click('#submit-decisions');
-      await page.waitForSelector('#submitModal:focus');
-      if (outcome === 'fresh attempt') {
-        await page.keyboard.press('Escape');
-        await page.waitForSelector('body:not(.modal-open)');
-        await signOut(page).click();
-        await review(page).waitFor();
-      }
-      await deliver(page, reconcile, { json: { count: outcome === 'fresh attempt' ? 0 : 1 } });
-      if (outcome === 'fresh attempt') {
-        assert.match(await dialog(page).innerText(), /1 decision waiting/);
-        await checkClose(page, true);
-      } else {
-        assert.equal(await dialog(page).count(), 0);
-        assert.ok(await page.locator('#submitModal:focus').isVisible());
-      }
-    }
-    await pending(context, 1);
-    assert.equal(posts.length, 0);
-  });
-}
-
-test('queue mutation completion cancels a sign-out check even when removal clears the queue', async t => {
-  const { page, context, posts } = await setup(t);
-  await save(page);
-  await click(page, menu(page, 'Decisions'));
-  await waitForInitialCount(page);
-  const checks = trackPosts(page, '/Account/CheckSignOut');
-  const release = await holdSignOutCheck(page);
-  await page.click('.remove-form button');
-  await page.locator('.remove-form').waitFor({ state: 'detached' });
-  await release();
-  await pending(context, 0);
-  assert.equal(await dialog(page).count(), 0);
-  assert.equal(checks.length + posts.length, 0);
-  await click(page, signOut(page));
-  assert.equal(checks.length, 1);
-  assert.equal((await context.request.get(countUrl)).status(), 401);
-});
 
 for (const base of ['/library', '']) {
   test('ordinary Remove exempts only a completed form navigation at ' + (base || '/'), async t => {
@@ -1622,7 +1225,7 @@ test('sign-out while the script loads checks the queue before ending the session
   const gate = Promise.withResolvers();
   await page.route(warningScript, async route => {
     await gate.promise;
-    await route.continue().catch(() => {}); // The fallback replaces the loading page.
+    await route.continue().catch(() => {}); // The POST replaces the loading page.
   }, { times: 1 });
   try {
     await Promise.all([page.waitForRequest(warningScript),
@@ -1631,7 +1234,7 @@ test('sign-out while the script loads checks the queue before ending the session
     await click(page, signOut(page));
     assert.equal(posts.length, 0);
     await pending(context, 1);
-    assert.match(await dialog(page).innerText(), /1 decision waiting.*remain saved/s);
+    assert.match(await confirmation(page).innerText(), /1 decision waiting.*remain saved/s);
   } finally {
     gate.resolve();
   }
@@ -1641,23 +1244,24 @@ test('sign-out while the script loads checks the queue before ending the session
   await signOut(page).click();
   await anyway(page).waitFor();
   assert.equal(posts.length, 0);
-  await page.keyboard.press('Escape');
-  await native(page);
+  await checkClose(page, true);
 });
 
 for (const mode of ['block', 'partial']) {
-  test('fallback protects keyboard and ordinary submission with script failure: ' + mode, async t => {
+  test('server confirmation protects close, keyboard and ordinary submission with script failure: ' + mode, async t => {
     const { page, context, posts, headers } = await setup(t, undefined, { [mode]: true });
     await save(page);
+    await checkClose(page, true);
     await signOut(page).focus();
     await navigate(page, () => page.keyboard.press('Enter'));
+    await checkClose(page, true);
     await pending(context, 1);
     assert.equal(posts.length, 0);
     await click(page, review(page));
     await pending(context, 1);
     assert.equal(await page.locator('.remove-form').count(), 1);
     await navigate(page, () => page.locator('#signout-form').evaluate(form => form.submit()));
-    assert.match(await dialog(page).innerText(), /1 decision waiting.*remain saved/s);
+    assert.match(await confirmation(page).innerText(), /1 decision waiting.*remain saved/s);
     assert.equal(posts.length, 0);
     await navigate(page, () => anyway(page).evaluate(b => { b.click(); b.click(); }));
     await page.getByText('Log in').waitFor();
@@ -1672,7 +1276,7 @@ for (const mode of ['block', 'partial']) {
 
 for (const legacy of [false, true]) {
   for (const action of ['Remove', 'Submit', 'Save']) {
-    test('interrupted fallback permits ' + action + ' and retry, Navigation API hidden=' + legacy, async t => {
+    test('interrupted sign-out permits ' + action + ' and retry, Navigation API hidden=' + legacy, async t => {
       const { page, context } = await setup(t, undefined, { block: true });
       if (legacy) await page.addInitScript(() => Object.defineProperty(window, 'navigation', { value: undefined }));
       await save(page);
@@ -1705,7 +1309,7 @@ for (const legacy of [false, true]) {
       }
       await click(page, signOut(page));
       assert.equal(checks.length, 2);
-      if (action === 'Save') await dialog(page).getByText(/2 decisions waiting/).waitFor();
+      if (action === 'Save') await confirmation(page).getByText(/2 decisions waiting/).waitFor();
       else assert.equal((await context.request.get(countUrl)).status(), 401);
     });
   }
@@ -1934,7 +1538,7 @@ for (const base of ['/library', '']) {
   });
 }
 
-test('the fallback rechecks an initially empty page against its own reviewer', async t => {
+test('the server rechecks an initially empty page against its own reviewer', async t => {
   const { page: editor, context, posts } = await setup(t, undefined, { blockQueue: true });
   const page = await context.newPage();
   await page.route(warningScript, route => route.abort());
@@ -1988,12 +1592,13 @@ for (const change of ['remove here', 'save elsewhere', 'remove elsewhere']) {
   });
 }
 
-test('cancelling a fallback submit leaves the same action available', async t => {
+test('cancelling a sign-out submit leaves the same action available', async t => {
   const { page, context, posts } = await setup(t, undefined, { block: true });
   await save(page);
   for (const button of [signOut(page), anyway(page)]) {
     await page.evaluate(() => window.addEventListener('submit', e => e.preventDefault(), { once: true }));
     await button.click();
+    await checkClose(page, true);
     await pending(context, 1);
     assert.equal(posts.length, 0);
     assert.ok(await button.isEnabled());
@@ -2133,7 +1738,23 @@ for (const base of ['', '/library']) {
   }
 }
 
-test('a fallback navigation cancelled after form serialization can be retried', async t => {
+test('reading the sign-out form without submitting cannot exempt an immediate reload', async t => {
+  const { page, context } = await setup(t);
+  await save(page);
+  await page.keyboard.press('a');
+  const seen = page.expectedDialog = [];
+  const outcome = Promise.race(['dialog', 'load'].map(type => page.waitForEvent(type).then(() => type)));
+  await signOut(page).evaluate(button => {
+    new FormData(button.form);
+    location.reload();
+  });
+  assert.equal(await outcome, 'dialog');
+  delete page.expectedDialog;
+  assert.deepEqual(seen, ['beforeunload']);
+  await pending(context, 1);
+});
+
+test('a form navigation cancelled after form serialization can be retried', async t => {
   const { page, context, posts } = await setup(t, undefined, { block: true });
   if (!await page.evaluate(() => !!window.navigation)) return t.skip('Navigation API unavailable');
   await save(page);

@@ -151,7 +151,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       const token = submitForm.querySelector('input[name="__RequestVerificationToken"]').value;
-      if (!window.dispatchEvent(new Event('decision-start', { cancelable: true }))) return;
+      window.dispatchEvent(new Event('decision-start'));
       setError(confirmError);
       pending = true;
       updateControls();
@@ -202,7 +202,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       setError(errorAlert);
       const body = new URLSearchParams(new FormData(form));
-      if (!window.dispatchEvent(new Event('decision-start', { cancelable: true }))) return;
+      window.dispatchEvent(new Event('decision-start'));
       pending = true;
       updateControls();
 
