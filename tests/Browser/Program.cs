@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Xml.Linq;
+using Clc.BibDedupe.Web.Authorization;
 using Clc.BibDedupe.Web.Controllers;
 using Clc.BibDedupe.Web.Data;
 using Clc.BibDedupe.Web.Models;
@@ -71,6 +72,7 @@ app.Use(async (context, next) =>
             "BrowserTest"));
     await next();
 });
+app.Use(PendingCountChallenge.HandleAsync);
 app.UseAuthorization();
 app.MapGet("/bib/{id:int}", (int id) => $"Bib {id}");
 app.MapGet("/resource/{id:int}", (int id) => $"Resource {id}");

@@ -224,6 +224,7 @@ namespace Clc.BibDedupe.Web
             app.UseSession();
 
             app.UseAuthentication();
+            app.Use(PendingCountChallenge.HandleAsync);
             app.UseAuthorization();
 
             app.MapHangfireDashboard("/hangfire", new DashboardOptions

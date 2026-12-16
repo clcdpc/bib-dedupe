@@ -77,6 +77,10 @@ reads its own uncached count, also on focus, return to visibility, history resto
 and before sign-out. A visible tab checks once a minute for background recovery or
 missed notifications. Changes can take until the next successful check to appear.
 A failed check preserves the last known state and offers both sign-out choices.
+Only a direct 401 from the count endpoint clears the obsolete warning and dialog.
+Anonymous background count requests return 401 before an interactive login challenge.
+Redirects and temporary errors leave the last known state intact. A later successful
+refresh uses the current reviewer's queue.
 If a different tab empties the queue while the confirmation is open, the dialog
 closes without signing out. After approval the client posts the form data
 and antiforgery token once to SignOut, waits for the redirect, then opens Home. An interrupted

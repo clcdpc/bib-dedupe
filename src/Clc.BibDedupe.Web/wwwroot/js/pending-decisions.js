@@ -8,6 +8,7 @@
   const modal = new bootstrap.Modal(dialog);
   const review = dialog.querySelector('a');
   const message = document.getElementById('signout-message');
+  const signedOut = Symbol('signed out');
   let count;
   let latest;
   let intent;
@@ -43,7 +44,9 @@
       const response = await fetch(countUrl, {
         cache: 'no-store', signal: controller.signal, headers: { 'X-Requested-With': 'XMLHttpRequest' }
       });
-      if (!response.ok || response.redirected) return null;
+      if (response.redirected) return null;
+      if (response.status === 401) return signedOut;
+      if (!response.ok) return null;
       const data = await response.json();
       return Number.isSafeInteger(data.count) && data.count >= 0 ? data.count : null;
     } catch {
@@ -57,6 +60,13 @@
     const request = readCount().then(value => {
       // A sign-out check must also follow any newer refresh started while it was waiting.
       if (request !== latest) return latest;
+      if (value === signedOut) {
+        setCount(null);
+        modal.hide();
+        message.textContent = '';
+        signOutError.hidden = true;
+        return signedOut;
+      }
       if (value !== null) setCount(value);
       if (dialog.classList.contains('show')) {
         if (value === 0) modal.hide();
@@ -185,7 +195,9 @@
     checking = true;
     const current = await refresh();
     checking = false;
-    if (current === 0) {
+    if (count === null) {
+      location.assign(appBase);
+    } else if (current === 0) {
       signOut();
     } else {
       describe(current !== null);

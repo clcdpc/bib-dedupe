@@ -325,6 +325,101 @@ test('failed count checks explain uncertainty without trapping a reviewer', asyn
   assert.equal(posts.length, 1);
 });
 
+test('sign-out elsewhere dismisses a stale confirmation despite an older positive response', { timeout: 20000 }, async t => {
+  const { page, context, headers, posts, errors } = await setup(t);
+  await save(page);
+  const other = await context.newPage();
+  await other.goto('/library/Decisions');
+  await signOut(other).click();
+  await review(other).waitFor();
+  const gate = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  await other.route('**/PendingCount', async route => {
+    const response = await route.fetch();
+    ready.resolve(await response.json());
+    await gate.promise;
+    await route.fulfill({ response }).catch(() => {});
+  }, { times: 1 });
+  try {
+    await other.evaluate(() => window.dispatchEvent(new Event('focus')));
+    assert.deepEqual(await ready.promise, { count: 1 });
+    await signOut(page).click();
+    await click(page, anyway(page));
+    await page.getByText('Log in').waitFor();
+    const [challenge] = await Promise.all([other.waitForResponse('**/PendingCount'),
+      other.evaluate(() => window.dispatchEvent(new Event('focus')))]);
+    assert.equal(challenge.status(), 401);
+    await dialog(other).waitFor({ state: 'hidden' });
+    const late = other.waitForResponse('**/PendingCount');
+    gate.resolve();
+    assert.deepEqual(await (await late).json(), { count: 1 });
+    assert.equal(posts.length, 1);
+    await other.keyboard.press('a');
+    const seen = other.expectedDialog = [];
+    await Promise.all([other.waitForEvent('close'), other.close({ runBeforeUnload: true })]);
+    assert.deepEqual(seen, []);
+  } finally {
+    gate.resolve();
+  }
+  assert.ok(errors.every(msg => /401/.test(msg)), errors.join('\n'));
+  errors.length = 0;
+  await page.setExtraHTTPHeaders({ ...headers, 'X-Test-Login': 'true' });
+  await click(page, page.getByText('Log in'));
+  await pending(context, 1);
+  await native(page);
+});
+
+test('a signed-out tab returns to Home without confirming or posting again', async t => {
+  const { page, context, posts, errors } = await setup(t);
+  await save(page);
+  const other = await context.newPage();
+  await other.goto('/library/Pairs');
+  await signOut(page).click();
+  await click(page, anyway(page));
+  await page.getByText('Log in').waitFor();
+  await click(other, signOut(other));
+  await other.getByText('Log in').waitFor();
+  assert.equal(posts.length, 1);
+  assert.ok(errors.every(msg => /401/.test(msg)), errors.join('\n'));
+  errors.length = 0;
+});
+
+test('an anonymous count refresh is uncached and does not start interactive login', async t => {
+  const { context } = await setup(t);
+  for (const base of ['', '/library']) {
+    const response = await context.request.get(base + '/Decisions/PendingCount', {
+      headers: { 'X-Test-Reviewer': 'anonymous', 'X-Requested-With': 'XMLHttpRequest' }, maxRedirects: 0
+    });
+    assert.equal(response.status(), 401);
+    assert.match(response.headers()['cache-control'] || '', /no-store/);
+  }
+});
+
+test('temporary count failures preserve protection until a successful retry', async t => {
+  const { page, errors } = await setup(t);
+  await save(page);
+  for (const failure of [
+    route => route.abort(),
+    route => route.fulfill({ status: 503 }),
+    route => route.fulfill({ contentType: 'text/html', body: '<p>Unavailable</p>' }),
+    route => route.fulfill({ status: 302, headers: { location: '/library/' } }),
+    route => route.fulfill({ json: { count: -1 } }),
+    () => {} // Allow the real five-second abort to fire.
+  ]) {
+    await page.route('**/PendingCount', failure, { times: 1 });
+    await signOut(page).click();
+    await dialog(page).getByText(/could not confirm.*1 decision/i).waitFor({ timeout: 8000 });
+    await page.keyboard.press('Escape');
+    await native(page);
+  }
+  await signOut(page).click();
+  await dialog(page).getByText(/1 decision waiting/).waitFor();
+  await page.keyboard.press('Escape');
+  await native(page);
+  assert.ok(errors.every(msg => /503|ERR_FAILED/.test(msg)), errors.join('\n'));
+  errors.length = 0;
+});
+
 test('late refresh cannot overwrite a newer count and sign-out rechecks stale zero', async t => {
   const { page } = await setup(t);
   let release;
