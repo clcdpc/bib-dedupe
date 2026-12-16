@@ -63,6 +63,13 @@ const navigate = (page, action) => Promise.all([page.waitForEvent('load'), actio
 const click = (page, link) => navigate(page, () => link.click());
 const save = (page, action = 'NotDuplicate') => click(page, page.locator('.controls [data-action="' + action + '"]'));
 
+// The async script's first fetch can finish after load. Let it complete before
+// intercepting a specific mutation or sign-out refresh on this document.
+async function waitForInitialCount(page) {
+  await page.waitForFunction(() => performance.getEntriesByType('resource')
+    .some(entry => entry.name.endsWith('/Decisions/PendingCount')));
+}
+
 async function flag(page, id) {
   await page.getByRole('button', { name: 'Flag for deletion review for Bib ' + id }).click();
   await page.getByText('Flagged for deletion review', { exact: true }).nth(id - 1).waitFor();
@@ -186,8 +193,11 @@ test('filters, rows, controls, re-review, flag removal and queue removal preserv
   await native(page);
   await click(page, page.locator('#deletion-review-flags button').first());
   await native(page);
+  await waitForInitialCount(page);
   for (const left of [1, 0]) {
-    await page.locator('.remove-form button').first().click();
+    const [response] = await Promise.all([page.waitForResponse('**/PendingCount'),
+      page.locator('.remove-form button').first().click()]);
+    assert.deepEqual(await response.json(), { count: left });
     await page.waitForFunction(n => document.querySelectorAll('.remove-form').length === n, left);
     await native(page, left > 0);
   }
@@ -398,6 +408,7 @@ test('an anonymous count refresh is uncached and does not start interactive logi
 test('temporary count failures preserve protection until a successful retry', async t => {
   const { page, errors } = await setup(t);
   await save(page);
+  await waitForInitialCount(page);
   for (const failure of [
     route => route.abort(),
     route => route.fulfill({ status: 503 }),
@@ -824,13 +835,16 @@ test('removal updates the queue without waiting for a stalled or failed refresh'
   const { page, context } = await setup(t);
   await save(page);
   await click(page, menu(page, 'Decisions'));
+  await waitForInitialCount(page);
   const gate = Promise.withResolvers();
   await page.route('**/PendingCount', async route => {
     await gate.promise;
     await route.fulfill({ json: {} });
   }, { times: 1 });
   try {
-    await Promise.all([page.waitForRequest('**/PendingCount'), page.click('.remove-form button')]);
+    const [removed] = await Promise.all([page.waitForResponse('**/Decisions/Remove'),
+      page.waitForRequest('**/PendingCount'), page.click('.remove-form button')]);
+    assert.equal(removed.status(), 200);
     await pending(context, 0);
     await page.locator('.remove-form').waitFor({ state: 'detached', timeout: 2000 });
     assert.equal(await page.locator('#summary-total').textContent(), 'Total: 0');
