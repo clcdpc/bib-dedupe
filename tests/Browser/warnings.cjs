@@ -392,22 +392,28 @@ for (const block of [true, false]) {
   });
 }
 
-test('count timeout on enhanced CheckSignOut after a zero read still requires approval', async t => {
-  const { page: editor, context, posts } = await setup(t);
-  const page = await context.newPage();
-  await page.goto('/library/Pairs');
-  await waitForInitialCount(page);
-  const check = await pauseRequest(page, '/Account/CheckSignOut', () => signOut(page).click());
-  await commitWithoutBroadcast(editor);
-  await page.setExtraHTTPHeaders(countTimeout);
-  await check.continue({ headers: { ...check.request().headers(), ...countTimeout } });
-  await dialog(page).getByText(/could not confirm your current queue/i).waitFor();
-  assert.equal(posts.length, 0);
-  await native(page);
-  await click(page, anyway(page));
-  await page.getByText('Log in').waitFor();
-  assert.equal(posts.length, 1);
-});
+for (const overlap of [false, true]) {
+  test('count timeout on enhanced CheckSignOut requires approval, late zero=' + overlap, async t => {
+    const { page: editor, context, posts } = await setup(t, undefined, { countTimeout: true });
+    const page = await context.newPage();
+    await page.goto('/library/Pairs');
+    await waitForInitialCount(page);
+    const check = await pauseRequest(page, '/Account/CheckSignOut', () => signOut(page).click());
+    const staleZero = overlap && await focusRead(page, 0);
+    await commitWithoutBroadcast(editor);
+    await page.setExtraHTTPHeaders(countTimeout);
+    await check.continue({ headers: { ...check.request().headers(), ...countTimeout } });
+    await dialog(page).getByText(/could not confirm your current queue/i).waitFor();
+    if (staleZero) await staleZero();
+    await pending(context, 1);
+    assert.equal(posts.length, 0);
+    assert.ok(await dialog(page).isVisible());
+    await native(page);
+    await click(page, anyway(page));
+    await page.getByText('Log in').waitFor();
+    assert.equal(posts.length, 1);
+  });
+}
 
 test('count timeout on initial render recovers on refresh and a later 401 clears protection', async t => {
   const { page, context, errors } = await setup(t, undefined, { countTimeout: true });

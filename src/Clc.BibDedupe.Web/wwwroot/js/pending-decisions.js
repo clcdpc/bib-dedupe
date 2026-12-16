@@ -191,15 +191,11 @@
 
   function reconcileConfirmation(attempt, pending) {
     if (count === null) return signedOut;
-    if (pending === unavailable) {
-      // The earlier zero did not authorize sign-out. Keep any newer positive count.
-      if (count === 0) setCount(unavailable);
-      return unavailable;
-    }
     // The server required confirmation. Neither a completed nor an in-flight
     // overlapping read can clear it. Supersede both with a post-conflict read.
     const overlap = observation !== attempt.observation || latest !== attempt.lastRead;
-    setCount(pending);
+    // An unavailable check invalidates an earlier zero, but retains a known positive.
+    if (pending !== unavailable || count === 0) setCount(pending);
     return overlap ? refresh() : pending;
   }
 
