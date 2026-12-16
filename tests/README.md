@@ -69,8 +69,12 @@ and Sign out anyway. Only the latter posts to `Account/SignOut`. Both forms use
 antiforgery tokens. The enhanced flow offers the same choices in the existing modal.
 Even if the browser just read zero, its POST goes to `CheckSignOut`. If the server
 finds pending decisions, it returns the count for the modal and keeps the session open.
+If the pending lookup fails, both paths explain that the queue could not be verified
+and offer the same choices. Explicit sign-out does not repeat the lookup.
 
-Review and the shared layout start with a server count. The warning script subscribes
+Review and the shared layout start with a server count or an explicit unavailable
+state. A failed lookup leaves the ordinary Decisions badge intact. The browser host's
+`X-Test-Count-Timeout` header fails only this lookup. The warning script subscribes
 to changes and immediately rechecks for missed changes, even during parsing. Review saves,
 AJAX removals and submissions dispatch a cancelable `decision-start` before sending.
 This cancels an outstanding sign-out check. The inline form guard prevents sign-out
@@ -80,8 +84,10 @@ Successful AJAX removal includes the remaining executable count, so an uncontest
 last removal clears the native warning immediately. Every accepted count, even a
 repeat, advances the tab's observation number. If a count read during removal or
 submission disagrees with the result, the tab keeps exit protection for any positive
-count until a fresh read resolves the conflict. Submission exempts its own internal
-reload. If the removal count is unavailable, the removal still succeeds and the next
+count until a fresh read resolves the conflict. Successful submission dispatches
+`submission-reload` immediately before reloading the current document. This uses
+the same single-use cancellation checks as other navigation, independent of the
+Decisions route spelling. If the removal count is unavailable, the removal still succeeds and the next
 successful refresh reconciles the warning. Ordinary Remove forms
 use the internal navigation policy when `decisions.js` is unavailable. The
 warning script notifies other tabs through a PathBase-specific BroadcastChannel
@@ -103,7 +109,9 @@ closes without signing out. After approval the client posts the form data
 and antiforgery token once to SignOut, waits for the redirect, then opens Home. An interrupted
 request leaves the warning in place and allows the reviewer to retry.
 
-Only a positive count installs the [native beforeunload warning](https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event).
+A positive count installs the [native beforeunload warning](https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event).
+An unavailable initial count or an unverifiable sign-out POST also protects exits
+until a successful refresh or a direct 401. The badge total never substitutes for a pending count.
 Native prompts require functioning JavaScript and browser support. The browser
 controls the wording, may require prior interaction, and may skip the
 prompt on mobile or during OS termination. Refresh, Back, Forward and address-bar

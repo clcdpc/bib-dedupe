@@ -26,7 +26,8 @@ public class DecisionsController(
         var email = User.GetEmail();
         if (string.IsNullOrWhiteSpace(email)) return Forbid();
 
-        return Ok(new { count = await store.CountPendingAsync(email) });
+        var count = await store.TryCountPendingAsync(email, logger);
+        return count is null ? StatusCode(StatusCodes.Status503ServiceUnavailable) : Ok(new { count });
     }
 
     public async Task<IActionResult> Index()
@@ -107,17 +108,7 @@ public class DecisionsController(
 
         if (!Request.IsAjaxRequest()) return RedirectToAction(nameof(Index));
 
-        int? pendingCount = null;
-        try
-        {
-            pendingCount = await store.CountPendingAsync(email);
-        }
-        catch (Exception ex)
-        {
-            // Removal already committed. Leave the warning intact until the next refresh.
-            logger?.LogWarning(ex, "Could not refresh the pending count after removing a decision.");
-        }
-
+        var pendingCount = await store.TryCountPendingAsync(email, logger);
         return Ok(new { pendingCount });
     }
 

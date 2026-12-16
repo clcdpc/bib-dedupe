@@ -16,14 +16,17 @@ public class AccountController : Controller
     [HttpPost]
     [ValidateAntiForgeryToken]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
-    public async Task<IActionResult> CheckSignOut([FromServices] IDecisionStore store)
+    public async Task<IActionResult> CheckSignOut(
+        [FromServices] IDecisionStore store,
+        [FromServices] ILogger<AccountController> logger)
     {
         var email = User.GetEmail();
         if (string.IsNullOrWhiteSpace(email)) return Forbid();
 
-        var pending = await store.CountPendingAsync(email);
+        var pending = await store.TryCountPendingAsync(email, logger);
         if (pending == 0) return await SignOut();
-        return Request.IsAjaxRequest() ? Ok(new { count = pending }) : View(pending);
+        if (!Request.IsAjaxRequest()) return View(pending);
+        return pending is null ? Ok(new { unavailable = true }) : Ok(new { count = pending });
     }
 
     [AllowAnonymous]

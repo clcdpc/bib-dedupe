@@ -28,6 +28,7 @@ async function setup(t, path = '/library/review/1/2', options = {}) {
       if ((options.block || options.blockQueue) && msg.location().url.includes('pending-decisions.js')) return;
       if (options.noSite && msg.location().url.includes('/js/site.js')) return;
       if (options.plainRemove && msg.location().url.includes('/js/decisions.js')) return;
+      if (options.countTimeout && msg.location().url.endsWith('/PendingCount') && msg.text().includes('503')) return;
       if (msg.type() === 'error') errors.push(msg.text());
     });
     page.on('dialog', async dialog => {
@@ -339,6 +340,97 @@ test('failed count checks explain uncertainty without trapping a reviewer', asyn
   await signOut(page).click();
   await click(page, anyway(page));
   assert.equal(posts.length, 1);
+});
+
+const countTimeout = { 'X-Test-Count-Timeout': 'true' };
+
+test('count timeout leaves Review advancement, filters, Decisions and Batch History usable', async t => {
+  const { page, context } = await setup(t, undefined, { countTimeout: true });
+  await page.setExtraHTTPHeaders(countTimeout);
+  await save(page);
+  await pending(context, 1);
+  assert.equal(new URL(page.url()).pathname, '/library/review/3/4');
+  assert.equal(await menu(page, 'Decisions').locator('.badge').textContent(), '1');
+  assert.equal(await page.locator('#signout-form').getAttribute('data-pending-count'), 'unavailable');
+  await waitForInitialCount(page);
+  await native(page);
+  await click(page, menu(page, 'Pair List'));
+  await navigate(page, () => page.locator('#tom').selectOption({ index: 1 }));
+  assert.ok(new URL(page.url()).searchParams.has('tom'));
+  await click(page, menu(page, 'Decisions'));
+  assert.equal(await page.locator('.remove-form').count(), 1);
+  await click(page, menu(page, 'Batch History'));
+  await page.getByRole('heading', { name: 'Batch History' }).waitFor();
+  assert.equal(await menu(page, 'Decisions').locator('.badge').textContent(), '1');
+  await native(page);
+});
+
+for (const block of [true, false]) {
+  test('count timeout offers review and exactly one confirmed sign-out, server fallback=' + block, async t => {
+    const { page, context, posts, headers } = await setup(t, undefined, { block, countTimeout: true });
+    await save(page);
+    await page.setExtraHTTPHeaders(countTimeout);
+    async function confirm() {
+      if (block) await click(page, signOut(page));
+      else await signOut(page).click();
+      assert.match(await dialog(page).innerText(), /could not confirm your current queue.*remain saved/is);
+      assert.equal(posts.length, 0);
+      await pending(context, 1);
+    }
+    await confirm();
+    await click(page, review(page));
+    assert.equal(await page.locator('.remove-form').count(), 1);
+    await confirm();
+    assert.doesNotMatch(await dialog(page).innerText(), /\d+ decisions?|last known count/i);
+    await navigate(page, () => anyway(page).evaluate(button => { button.click(); button.click(); }));
+    await page.getByText('Log in').waitFor();
+    assert.equal(posts.length, 1);
+    assert.equal((await context.request.get(countUrl)).status(), 401);
+    await page.setExtraHTTPHeaders({ ...headers, 'X-Test-Login': 'true' });
+    await click(page, page.getByText('Log in'));
+    await pending(context, 1);
+  });
+}
+
+test('count timeout on enhanced CheckSignOut after a zero read still requires approval', async t => {
+  const { page: editor, context, posts } = await setup(t);
+  const page = await context.newPage();
+  await page.goto('/library/Pairs');
+  await waitForInitialCount(page);
+  const check = await pauseRequest(page, '/Account/CheckSignOut', () => signOut(page).click());
+  await commitWithoutBroadcast(editor);
+  await page.setExtraHTTPHeaders(countTimeout);
+  await check.continue({ headers: { ...check.request().headers(), ...countTimeout } });
+  await dialog(page).getByText(/could not confirm your current queue/i).waitFor();
+  assert.equal(posts.length, 0);
+  await native(page);
+  await click(page, anyway(page));
+  await page.getByText('Log in').waitFor();
+  assert.equal(posts.length, 1);
+});
+
+test('count timeout on initial render recovers on refresh and a later 401 clears protection', async t => {
+  const { page, context, errors } = await setup(t, undefined, { countTimeout: true });
+  await page.setExtraHTTPHeaders(countTimeout);
+  await save(page);
+  await waitForInitialCount(page);
+  await signOut(page).click();
+  await dialog(page).getByText(/could not confirm your current queue/i).waitFor();
+  await native(page);
+  await page.setExtraHTTPHeaders({});
+  const finish = await focusRead(page, 1);
+  await finish();
+  await dialog(page).getByText(/1 decision waiting/).waitFor();
+  await native(page);
+  await page.setExtraHTTPHeaders({ 'X-Test-Reviewer': 'anonymous' });
+  const [response] = await Promise.all([page.waitForResponse('**/PendingCount'),
+    page.evaluate(() => window.dispatchEvent(new Event('focus')))]);
+  assert.equal(response.status(), 401);
+  await dialog(page).waitFor({ state: 'hidden' });
+  await pending(context, 1);
+  await checkClose(page, false);
+  assert.ok(errors.every(msg => /401/.test(msg)), errors.join('\n'));
+  errors.length = 0;
 });
 
 test('sign-out elsewhere dismisses a stale confirmation despite an older positive response', { timeout: 20000 }, async t => {
@@ -1202,6 +1294,38 @@ test('a delayed removal cannot restore a warning after a newer 401', async t => 
   assert.ok(errors.every(msg => /401/.test(msg)));
   errors.length = 0;
 });
+
+for (const path of ['/Decisions', '/Decisions/Index', '/library/Decisions', '/library/Decisions/Index']) {
+  test('submission reload after an overlapping positive refresh on ' + path, async t => {
+    const base = path.startsWith('/library') ? '/library' : '';
+    const { page: editor, context } = await setup(t, base + '/review/1/2');
+    await save(editor);
+    const page = await context.newPage();
+    await page.goto(path);
+    await waitForInitialCount(page);
+    const posts = trackPosts(page, '/Decisions/Submit');
+    await page.click('#submit-decisions');
+    const submit = await pauseRequest(page, '/Decisions/Submit', () => page.click('#confirm-submit'));
+    const finish = await focusRead(page, 1);
+    await finish();
+    const response = await submit.fetch();
+    assert.equal(response.status(), 200);
+    await pending(context, 0, base);
+    const outcome = Promise.race(['dialog', 'load'].map(type => page.waitForEvent(type).then(() => type)));
+    await submit.fulfill({ response });
+    assert.equal(await outcome, 'load');
+    assert.equal(posts.length, 1);
+    assert.equal(new URL(page.url()).pathname, path);
+    assert.equal(await page.locator('.remove-form').count(), 0);
+    assert.equal(await page.locator('#summary-total').textContent(), 'Total: 0');
+    assert.ok(await page.locator('#submit-decisions').isDisabled());
+    await waitForInitialCount(page);
+    await commitWithoutBroadcast(editor);
+    const recover = await focusRead(page, 1);
+    await recover();
+    await checkClose(page, true);
+  });
+}
 
 test('a cross-tab invalidation during submission cannot cause a prompt on reload', async t => {
   const { page, context } = await setup(t);

@@ -45,7 +45,7 @@ builder.Services.AddScoped<Microsoft.Extensions.Options.IOptions<BibliographicRe
 builder.Services.AddSingleton<IBibDupePairRepository, TestFileBibDupePairRepository>();
 builder.Services.AddSingleton<TestFileRecordLoader>();
 builder.Services.AddSingleton<IRecordLoader, BrowserRecordLoader>();
-builder.Services.AddSingleton<IDecisionStore, SessionDecisionStore>();
+builder.Services.AddSingleton<IDecisionStore, BrowserDecisionStore>();
 builder.Services.AddSingleton<IDeletionReviewFlagStore, BrowserFlags>();
 builder.Services.AddSingleton<IDecisionSubmissionService, BrowserBatches>();
 builder.Services.AddSingleton<IDecisionBatchHistoryService, BrowserBatches>();
@@ -78,6 +78,17 @@ app.MapGet("/bib/{id:int}", (int id) => $"Bib {id}");
 app.MapGet("/resource/{id:int}", (int id) => $"Resource {id}");
 app.MapDefaultControllerRoute();
 app.Run("http://127.0.0.1:5180");
+
+// Fail only the supplementary warning query. Badge reads and queue writes stay real.
+sealed class BrowserDecisionStore(IHttpContextAccessor accessor) : SessionDecisionStore(accessor), IDecisionStore
+{
+    private readonly IHttpContextAccessor _accessor = accessor;
+
+    Task<int> IDecisionStore.CountPendingAsync(string userId) =>
+        _accessor.HttpContext!.Request.Headers.ContainsKey("X-Test-Count-Timeout")
+            ? Task.FromException<int>(new TimeoutException("Isolated warning count timeout"))
+            : CountAsync(userId);
+}
 
 sealed class BrowserFlags(IHttpContextAccessor accessor) : IDeletionReviewFlagStore
 {

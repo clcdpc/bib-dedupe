@@ -178,12 +178,13 @@ document.addEventListener('DOMContentLoaded', () => {
         console.error(err);
         showSubmissionError('An unexpected error occurred.');
       } finally {
-        window.dispatchEvent(new CustomEvent('decision-change', { detail: { submitted, pendingCount: submitted ? 0 : null } }));
+        window.dispatchEvent(new CustomEvent('decision-change', { detail: { pendingCount: submitted ? 0 : null } }));
         pending = false;
         updateControls();
       }
       if (submitted) {
         modal.hide();
+        window.dispatchEvent(new Event('submission-reload'));
         window.location.reload();
       }
     });

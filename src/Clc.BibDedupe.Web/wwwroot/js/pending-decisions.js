@@ -9,6 +9,7 @@
   const review = dialog.querySelector('a');
   const message = document.getElementById('signout-message');
   const signedOut = Symbol('signed out');
+  const unavailable = Symbol('pending count unavailable');
   let count;
   let latest;
   let observation = 0;
@@ -30,11 +31,15 @@
     // Even a repeated count can describe a different set of decisions.
     observation++;
     count = value;
-    if (count > 0) window.addEventListener('beforeunload', beforeUnload);
+    if (count === unavailable || count > 0) window.addEventListener('beforeunload', beforeUnload);
     else window.removeEventListener('beforeunload', beforeUnload);
   }
 
   function describe(current) {
+    if (count === unavailable) {
+      message.textContent = 'We could not confirm your current queue.';
+      return;
+    }
     const quantity = count === 1 ? '1 decision' : count + ' decisions';
     message.textContent = current
       ? 'You have ' + quantity + ' waiting to be submitted.'
@@ -49,13 +54,13 @@
       const response = await fetch(countUrl, {
         cache: 'no-store', signal: controller.signal, headers: { 'X-Requested-With': 'XMLHttpRequest' }
       });
-      if (response.redirected) return null;
+      if (response.redirected) return unavailable;
       if (response.status === 401) return signedOut;
-      if (!response.ok) return null;
+      if (!response.ok) return unavailable;
       const data = await response.json();
-      return Number.isSafeInteger(data.count) && data.count >= 0 ? data.count : null;
+      return Number.isSafeInteger(data.count) && data.count >= 0 ? data.count : unavailable;
     } catch {
-      return null;
+      return unavailable;
     } finally {
       clearTimeout(timeout);
     }
@@ -74,10 +79,10 @@
       // A sign-out check must also follow any newer refresh started while it was waiting.
       if (request !== latest) return latest;
       if (value === signedOut) return clearSession();
-      if (value !== null) setCount(value);
+      if (value !== unavailable) setCount(value);
       if (dialog.classList.contains('show')) {
         if (value === 0) modal.hide();
-        else describe(value !== null);
+        else describe(value !== unavailable);
       }
       return value;
     });
@@ -110,8 +115,6 @@
     // intervened, keep positive protection until a new read settles the conflict.
     if (count !== null && Number.isSafeInteger(remaining) && remaining >= 0 &&
         (observation === mutationStart || count === 0)) setCount(remaining);
-    // Successful submission immediately reloads Decisions. Exempt only that navigation.
-    if (detail?.submitted) allowOnce(location.pathname + location.search, event);
     try {
       await Promise.all([refresh(), channel?.postMessage('changed')]);
     } catch (error) {
@@ -145,6 +148,10 @@
         target.search === location.search) return;
     const path = target.pathname.slice(appBase.length);
     if (path && !/^(Pairs|Decisions(?:\/Batches|\/Remove|\/RemoveFlag)?|review(?:\/\d+\/\d+)?)\/?$/i.test(path)) return;
+    expectNavigation(event);
+  }
+
+  function expectNavigation(event) {
     const next = { source: event };
     intent = next;
     setTimeout(() => { if (intent === next) intent = null; }, 250);
@@ -159,6 +166,8 @@
   });
 
   window.addEventListener('app-navigation', event => allowOnce(event.detail, event));
+  // Submission reloads this document directly, regardless of its MVC route spelling.
+  window.addEventListener('submission-reload', expectNavigation);
 
   window.addEventListener('click', event => {
     const link = event.target.closest('a[data-app-nav]');
@@ -182,6 +191,11 @@
 
   function reconcileConfirmation(attempt, pending) {
     if (count === null) return signedOut;
+    if (pending === unavailable) {
+      // The earlier zero did not authorize sign-out. Keep any newer positive count.
+      if (count === 0) setCount(unavailable);
+      return unavailable;
+    }
     // The server required confirmation. Neither a completed nor an in-flight
     // overlapping read can clear it. Supersede both with a post-conflict read.
     const overlap = observation !== attempt.observation || latest !== attempt.lastRead;
@@ -212,15 +226,18 @@
         return;
       }
       if (recheck && response.ok) {
-        const { count: pending } = await response.json();
-        if (!Number.isSafeInteger(pending) || pending <= 0) throw new Error('Invalid pending count');
+        const data = await response.json();
+        const pending = data.unavailable === true ? unavailable : data.count;
+        if (pending !== unavailable && (!Number.isSafeInteger(pending) || pending <= 0)) {
+          throw new Error('Invalid pending count');
+        }
         // The POST is finished. A write can now cancel the intent while
         // signOutCheck still prevents a duplicate sign-out.
         signOutButton.disabled = false;
         const current = await reconcileConfirmation(attempt, pending);
         if (signOutCheck !== attempt) return;
         if (current === 0 || current === signedOut) return;
-        describe(current !== null);
+        describe(current !== unavailable);
         modal.show();
         return;
       }
@@ -266,7 +283,7 @@
     } else if (current === 0) {
       signOut(form.action);
     } else {
-      describe(current !== null);
+      describe(current !== unavailable);
       modal.show();
     }
   }
@@ -283,7 +300,8 @@
   form.addEventListener('submit', checkSignOut);
   window.addEventListener('decision-start', starting);
   window.addEventListener('decision-change', changed);
-  setCount(Number(form.dataset.pendingCount));
+  const initial = form.dataset.pendingCount;
+  setCount(/^\d+$/.test(initial) && Number.isSafeInteger(Number(initial)) ? Number(initial) : unavailable);
   // The script can finish loading in the middle of a guarded write.
   mutationStart = observation;
   // A mutation can happen between rendering and subscription, even during parsing.

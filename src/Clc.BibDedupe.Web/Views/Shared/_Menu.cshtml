@@ -3,11 +3,12 @@
 @using Clc.BibDedupe.Web.Models
 @using Clc.BibDedupe.Web.Services
 @inject IDecisionStore DecisionStore
+@inject ILogger<IDecisionStore> Logger
 @inject ICurrentPairStore CurrentPairStore
 @{
     var email = Context.User.GetEmail();
     var decisionCount = await DecisionStore.CountAsync(email);
-    var pendingCount = decisionCount == 0 ? 0 : await DecisionStore.CountPendingAsync(email);
+    var pendingCount = decisionCount == 0 ? 0 : await DecisionStore.TryCountPendingAsync(email, Logger);
     var currentPair = await CurrentPairStore.GetAsync(email);
     var matchPoints = (ViewData["MatchPoints"] as IEnumerable<PairMatch>)?.ToList();
     var matchSummaryTitle = ViewData["MatchSummaryTitle"] as string ?? "Match Types";
@@ -57,7 +58,7 @@
     <div class="menu-signout">
         <form asp-controller="Account" asp-action="CheckSignOut" method="post" id="signout-form"
               data-signout-url="@Url.Action("SignOut", "Account")"
-              data-pending-count="@pendingCount" data-count-url="@Url.Action("PendingCount", "Decisions")"
+              data-pending-count="@(pendingCount?.ToString() ?? "unavailable")" data-count-url="@Url.Action("PendingCount", "Decisions")"
               data-app-base="@Url.Content("~/")">
             <button type="submit" class="signout">Sign out</button>
             <partial name="_SignOutGuard" />
