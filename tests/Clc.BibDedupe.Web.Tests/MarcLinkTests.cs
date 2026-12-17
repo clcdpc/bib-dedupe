@@ -62,7 +62,7 @@ public class MarcLinkTests
         Assert.AreEqual("4", doc.QuerySelector(".i[data-marc-tag='856'][data-ind-pos='1']")!.TextContent);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("https://catalog.example.org/search?q=Les%20Mis%C3%A9rables")]
     [DataRow("https://catalog.example.org/Les%20Mis%C3%A9rables")]
     [DataRow("https://catalog.example.org/resource?q=Caf%C3%A9%20Music")]
@@ -95,7 +95,7 @@ public class MarcLinkTests
         AssertLink(doc.QuerySelectorAll(".val > a").Single(), url, url);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("books.0xAB")]
     [DataRow("books.0xab")]
     [DataRow("books.0XAB")]
@@ -203,7 +203,7 @@ public class MarcLinkTests
         });
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(null, "/bib/12")]
     [DataRow("", "/bib/12")]
     [DataRow("13", "/bib/12")]
@@ -221,7 +221,7 @@ public class MarcLinkTests
         Assert.AreEqual(value, doc.QuerySelector(".t[data-marc-tag='001']")?.Closest("tr")!.QuerySelector(".val")!.TextContent);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Review_UsesBuilderForEachAuthoritativeId(bool reReview)
@@ -253,11 +253,11 @@ public class MarcLinkTests
     [TestMethod]
     public void Transform_ProhibitsDocumentTypes()
     {
-        Assert.ThrowsException<XmlException>(() => MarcXmlRenderer.TransformFile(
+        Assert.ThrowsExactly<XmlException>(() => MarcXmlRenderer.TransformFile(
             "<!DOCTYPE record SYSTEM 'urn:unavailable'>" + Record(""), Stylesheet));
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("""<xsl:value-of select="document('urn:unavailable')"/>""")]
     [DataRow("""<xsl:value-of select="test:Value()"/>""")]
     public void Transform_DoesNotAllowDocumentsOrScripts(string expression)

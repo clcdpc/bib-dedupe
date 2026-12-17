@@ -107,7 +107,7 @@ public class ReviewControllerTests
         ToDictionary(badRequest.Value!)["error"].Should().Be("Refresh the review page and try again.");
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Resolve_Requires_A_Valid_Review_Mode(bool malformed)
@@ -130,7 +130,7 @@ public class ReviewControllerTests
         ToDictionary(badRequest.Value!)["error"].Should().Be("Refresh the review page and try again.");
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(null)]
     [DataRow("invalid!")]
     [DataRow("eA==")]
@@ -280,7 +280,7 @@ public class ReviewControllerTests
         repositoryMock.VerifyNoOtherCalls();
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false, "conflict")]
     [DataRow(true, "A submission is already in progress.")]
     public async Task Resolve_Conflict_Still_Releases_And_Clears_Current_Pair(bool activeBatch, string expectedMessage)

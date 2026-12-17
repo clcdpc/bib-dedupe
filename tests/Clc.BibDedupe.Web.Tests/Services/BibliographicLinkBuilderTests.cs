@@ -9,7 +9,7 @@ namespace Clc.BibDedupe.Web.Tests.Services;
 [TestClass]
 public class BibliographicLinkBuilderTests
 {
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("bib/{0}", "/bib/42")]
     [DataRow("bib/{bibId}", "/bib/42")]
     [DataRow("bib/", "/bib/42")]

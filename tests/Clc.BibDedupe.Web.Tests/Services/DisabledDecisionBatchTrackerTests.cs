@@ -25,7 +25,7 @@ public class DisabledDecisionBatchTrackerTests
 
         Assert.IsNull(await tracker.StartAsync(Reviewer, timestamp, queue));
         Assert.IsFalse(await tracker.TryBeginDispatchAsync(1, timestamp));
-        await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => tracker.SetJobIdAsync(1, "job-1"));
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => tracker.SetJobIdAsync(1, "job-1"));
         Assert.IsFalse(await tracker.CancelUnclaimedAsync(1, "Canceled"));
         Assert.IsFalse(await tracker.TryClaimAsync(1, Reviewer, claim, timestamp));
         Assert.IsFalse(await tracker.CompleteAsync(1, timestamp));
@@ -70,7 +70,7 @@ public class DisabledDecisionBatchTrackerTests
         Assert.IsNull(await store.GetAsync(Reviewer, 10, 20));
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Worker_Cannot_Claim_Or_Process_In_Disabled_Mode(bool fromHangfire)

@@ -30,7 +30,7 @@ public class AccountControllerTests
         VerifySignOut(controller.HttpContext);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("/pairs-url", "/pairs-url")]
     [DataRow(null, "/")]
     public async Task SwitchUser_Clears_The_Session_Message_And_Challenges(string? generatedUrl, string expectedRedirect)
