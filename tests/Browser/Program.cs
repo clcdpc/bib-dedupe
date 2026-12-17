@@ -79,11 +79,27 @@ app.MapGet("/resource/{id:int}", (int id) => $"Resource {id}");
 app.MapDefaultControllerRoute();
 app.Run("http://127.0.0.1:5180");
 
-// Fail only the supplementary warning query. Badge reads and queue writes stay real.
 sealed class BrowserDecisionStore(IHttpContextAccessor accessor) : SessionDecisionStore(accessor), IDecisionStore
 {
     private readonly IHttpContextAccessor _accessor = accessor;
 
+    // Simulate catalog details disappearing after a decision was queued.
+    async Task<PairDecision?> IDecisionStore.GetAsync(string userId, int leftBibId, int rightBibId)
+    {
+        var decision = await GetAsync(userId, leftBibId, rightBibId);
+        if (decision is null || !_accessor.HttpContext!.Request.Headers.ContainsKey("X-Test-Missing-Catalog"))
+            return decision;
+
+        return new PairDecision
+        {
+            Pair = decision.Pair,
+            Action = decision.Action,
+            QueueVersion = decision.QueueVersion,
+            CatalogDetailsAvailable = false
+        };
+    }
+
+    // Fail only the supplementary warning query. Badge reads and queue writes stay real.
     Task<int> IDecisionStore.CountPendingAsync(string userId) =>
         _accessor.HttpContext!.Request.Headers.ContainsKey("X-Test-Count-Timeout")
             ? Task.FromException<int>(new TimeoutException("Isolated warning count timeout"))
