@@ -70,6 +70,11 @@ else
 
     @if (hasDecisions)
     {
+        <div id="removal-uncertain" class="alert alert-warning" role="alert" tabindex="-1" hidden>
+            We could not confirm whether the decision was removed.
+            <a data-app-nav class="alert-link" asp-action="Index" asp-route-id="">Refresh Decisions</a>
+            to check the queue before trying again.
+        </div>
         <div class="table-responsive data-table-wrapper">
             <table class="table table-striped table-hover align-middle decisions-table mb-0" id="decision-table">
                 <thead>

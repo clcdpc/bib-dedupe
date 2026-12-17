@@ -70,10 +70,19 @@ remain queued. These forms work without JavaScript.
 The shared inline guard uses the rendered count on every menu and confirmation
 page. A positive or unavailable count protects exits immediately. Review saves
 protect from the start of the request, including an uncertain outcome, until a
-successful post-write read or confirmed logout. Remove returns the remaining
-count. Only a direct JSON `submitted: true` acknowledgment clears the submitted
-queue and requests an intentional reload. An ambiguous submission requires a
-fresh view before retrying.
+successful post-write read or confirmed logout.
+
+Review and AJAX Remove require a direct HTTP 200 JSON response with `saved: true`
+or `removed: true` and the requested bib IDs. Review also checks the action, mode
+and navigation details. Remove returns the remaining pending count or `null`
+if the count lookup failed. A JSON error on HTTP 400 or 409 reports a rejection.
+An uncertain result leaves the display unchanged and links to the server-rendered
+Decisions queue before retrying. The browser tests interrupt each POST both
+before it reaches the server and after the server has committed it.
+
+Only a direct JSON `submitted: true` acknowledgment clears the submitted queue
+and requests an intentional reload. An ambiguous submission requires a fresh
+view before retrying.
 
 The optional `pending-decisions.js` script rechecks after load, queue changes,
 focus, visibility and history restoration. Visible pages also check once a

@@ -803,7 +803,7 @@ for (const committed of [true, false]) {
     const refresh = await pauseRequest(page, '/PendingCount', () => committed ? write.abort() :
       write.fulfill({ status: 409, json: { error: 'Queue changed' } }));
     delete page.expectedDialog;
-    assert.deepEqual(seen, ['alert']);
+    assert.deepEqual(seen, committed ? [] : ['alert']);
     await deliver(page, refresh, { json: {} });
     await pending(context, committed ? 1 : 0);
     assert.ok(await signOut(page).isEnabled());
@@ -851,11 +851,11 @@ for (const committed of [true, false]) {
     const request = await pauseRequest(page, '/review/resolve', () => page.click(resolveButton));
     if (committed) assert.equal((await request.fetch()).status(), 200);
     const seen = page.expectedDialog = [];
-    await Promise.all([page.waitForEvent('dialog'), committed ? request.abort() :
-      request.fulfill({ status: 409, json: { error: 'Queue changed' } })]);
-    delete page.expectedDialog;
-    assert.deepEqual(seen, ['alert']);
+    if (committed) await request.abort();
+    else await request.fulfill({ status: 409, json: { error: 'Queue changed' } });
     await page.waitForSelector('#signout-form button:enabled');
+    delete page.expectedDialog;
+    assert.deepEqual(seen, committed ? [] : ['alert']);
     await release();
     await pending(context, committed ? 1 : 0);
     assert.equal(await confirmation(page).count(), 0);
@@ -966,7 +966,7 @@ for (const left of [0, 1]) {
     assert.equal(await page.locator('#deletion-review-flags li').count(), 1);
     await old.fulfill({ response: earlier });
     await checkClose(page, left > 0);
-    assert.deepEqual(JSON.parse(payload), { pendingCount: left });
+    assert.deepEqual(JSON.parse(payload), { removed: true, leftBibId: 1, rightBibId: 2, pendingCount: left });
   });
 }
 
@@ -1009,7 +1009,7 @@ for (const order of ['ordered removal', 'delayed removal', 'delayed submission']
       () => page.click(submit ? '#confirm-submit' : '.remove-form button'));
     const response = await write.fetch();
     assert.equal(response.status(), 200);
-    if (!submit) assert.deepEqual(await response.json(), { pendingCount: 0 });
+    if (!submit) assert.deepEqual(await response.json(), { removed: true, leftBibId: 1, rightBibId: 2, pendingCount: 0 });
     await pending(context, 0);
     if (order === 'ordered removal') {
       const [empty] = await Promise.all([page.waitForResponse('**/PendingCount'), write.fulfill({ response })]);
@@ -1058,14 +1058,20 @@ test('a delayed removal cannot restore a warning after a newer 401', async t => 
   await waitForInitialCount(page);
   const remove = await pauseRequest(page, '/Decisions/Remove', () => page.locator('.remove-form button').first().click());
   const response = await remove.fetch();
-  assert.deepEqual(await response.json(), { pendingCount: 1 });
+  assert.deepEqual(await response.json(), { removed: true, leftBibId: 1, rightBibId: 2, pendingCount: 1 });
   const other = await context.newPage();
   await other.goto('/library/Pairs');
   await signOut(other).click();
   await click(other, anyway(other));
+  // The sign-out broadcast and focus can start overlapping reads. Wait for
+  // the guard to receive the logout, since the first response can be stale.
   const [expired] = await Promise.all([page.waitForResponse('**/PendingCount'),
-    page.evaluate(() => window.dispatchEvent(new Event('focus')))]);
+    page.evaluate(() => {
+      window.addEventListener('pending-count', e => { window.loggedOut = e.detail === null; });
+      window.dispatchEvent(new Event('focus'));
+    })]);
   assert.equal(expired.status(), 401);
+  await page.waitForFunction(() => window.loggedOut);
   await page.route('**/PendingCount', () => {});
   await remove.fulfill({ response });
   await page.waitForFunction(() => document.querySelectorAll('.remove-form').length === 1);
@@ -1178,7 +1184,7 @@ test('a competing stale removal and stalled reads cannot discard a committed zer
   await waitForInitialCount(page);
   const remove = await pauseRequest(page, '/Decisions/Remove', () => page.click('.remove-form button'));
   const response = await remove.fetch();
-  assert.deepEqual(await response.json(), { pendingCount: 0 });
+  assert.deepEqual(await response.json(), { removed: true, leftBibId: 1, rightBibId: 2, pendingCount: 0 });
   await page.route('**/PendingCount', () => {});
   const [conflict] = await Promise.all([other.waitForResponse('**/Decisions/Remove'),
     page.waitForRequest('**/PendingCount'), other.click('.remove-form button')]);
@@ -1459,20 +1465,103 @@ test('blocked warnings preserve operation errors and unlock controls for retry',
   errors.length = 0;
 });
 
-test('a lost Review response reports uncertainty and unlocks controls with warnings blocked', async t => {
+for (const operation of ['Review save', 'Decisions Remove']) {
+  const saving = operation === 'Review save';
+  const path = saving ? '/review/resolve' : '/Decisions/Remove';
+  const ack = saving
+    ? { saved: true, leftBibId: 1, rightBibId: 2, action: 'NotDuplicate',
+        nextPairUrl: '/library/review/3/4', hasNextPair: true, reReview: false }
+    : { removed: true, leftBibId: 1, rightBibId: 2, pendingCount: 0 };
+
+  for (const [outcome, reply] of [
+    ['redirect to HTML', { status: 302, headers: { location: '/library/Pairs' }, body: '' }],
+    ['unexpected HTML', { contentType: 'text/html', body: '<html>Sign in</html>' }],
+    ['wrong content type', { contentType: 'text/html', body: JSON.stringify(ack) }],
+    ['malformed JSON', { contentType: 'application/json', body: '{' }],
+    ['missing acknowledgment', { json: saving ? { nextPairUrl: ack.nextPairUrl } : { pendingCount: 0 } }],
+    ['invalid marker', { json: { ...ack, [saving ? 'saved' : 'removed']: 'true' } }],
+    ['different pair', { json: { ...ack, rightBibId: 4 } }],
+    ['incomplete acknowledgment', { json: saving ? { ...ack, nextPairUrl: null } : { ...ack, pendingCount: undefined } }],
+    ['invalid acknowledgment', { json: saving ? { ...ack, action: 'Skip' } : { ...ack, pendingCount: -1 } }],
+    ['server failure', { status: 500, json: { error: 'Request failed' } }],
+    ['lost before commit', null],
+    ['lost after commit', null]
+  ]) {
+    test(operation + ' requires queue reconciliation: ' + outcome, async t => {
+      const { page, context, errors } = await setup(t);
+      if (saving) {
+        // Keep the original document observable even if Review tries to advance.
+        await page.route('**/review/*/*', route => route.fulfill({ status: 204 }));
+      } else {
+        await save(page);
+        await click(page, menu(page, 'Decisions'));
+      }
+      await waitForInitialCount(page);
+      const original = page.url();
+      const posts = trackPosts(page, path);
+      const write = await pauseRequest(page, path, () => page.click(saving ? resolveButton : '.remove-form button'));
+      const committed = outcome === 'lost after commit';
+      if (committed) assert.equal((await write.fetch()).status(), 200);
+      const refresh = await pauseRequest(page, '/PendingCount', () => reply ? write.fulfill(reply) : write.abort());
+      // A failed warning read must neither imply success nor block recovery.
+      await deliver(page, refresh, { json: {} });
+      const initial = saving ? 0 : 1;
+      const remaining = committed ? 1 - initial : initial;
+      await pending(context, remaining);
+      assert.equal(page.url(), original);
+      assert.equal(await menu(page, 'Decisions').locator('.badge').textContent(), String(initial));
+      assert.equal(await page.evaluate(() => sessionStorage.getItem('bibDedupe:lastAction')), null);
+      if (saving) {
+        assert.equal(await page.locator('.controls button:enabled').count(), 0);
+        assert.equal(await page.locator('.menu a[data-current-pair]').count(), 1);
+      } else {
+        assert.equal(await page.locator('#summary-total').textContent(), 'Total: 1');
+        assert.ok(await page.isDisabled('.remove-form button'));
+        assert.ok(await page.isDisabled('#submit-decisions'));
+      }
+      assert.ok(await signOut(page).isEnabled());
+      const error = page.getByRole('alert').filter({ hasText: /could not confirm/i });
+      await click(page, error.getByRole('link', { name: /Decisions/ }));
+      assert.equal(page.url(), baseURL + '/library/Decisions');
+      assert.equal(await page.locator('.remove-form').count(), remaining);
+      assert.equal(await page.locator('#summary-total').textContent(), 'Total: ' + remaining);
+      assert.equal(await page.locator('.menu .badge').textContent(), String(remaining));
+      assert.equal(await page.isEnabled('#submit-decisions'), remaining > 0);
+      await native(page, remaining > 0);
+      assert.equal(posts.length, 1);
+      assert.ok(errors.every(msg => /500|ERR_FAILED|Failed to fetch|NetworkError/.test(msg)), errors.join('\n'));
+      errors.length = 0;
+    });
+  }
+}
+
+test('a lost Review response allows checking Decisions before retry with warnings blocked', async t => {
   const { page, context, errors } = await setup(t, undefined, { block: true });
   await page.route('**/review/resolve', route => route.abort(), { times: 1 });
-  const seen = page.expectedDialog = [];
-  const [alert] = await Promise.all([page.waitForEvent('dialog'), page.click(resolveButton)]);
-  delete page.expectedDialog;
-  assert.deepEqual(seen, ['alert']);
-  assert.match(alert.message(), /could not confirm.*decision/i);
-  assert.ok(await page.isEnabled(resolveButton));
+  await page.click(resolveButton);
+  await click(page, page.getByRole('alert').getByRole('link', { name: /Decisions/ }));
+  assert.equal(await page.locator('.remove-form').count(), 0);
   await pending(context, 0);
+  await click(page, menu(page, 'Current Pair'));
   await save(page);
   await pending(context, 1);
   assert.ok(errors.every(msg => /ERR_FAILED|Failed to fetch|NetworkError/.test(msg)), errors.join('\n'));
   errors.length = 0;
+});
+
+test('confirmed removal survives an unavailable count with synchronization blocked', async t => {
+  const { page, context } = await setup(t, undefined, { block: true });
+  await save(page);
+  await click(page, menu(page, 'Decisions'));
+  await page.setExtraHTTPHeaders(countTimeout);
+  const [removed] = await Promise.all([page.waitForResponse('**/Decisions/Remove'), page.click('.remove-form button')]);
+  assert.deepEqual(await removed.json(), { removed: true, leftBibId: 1, rightBibId: 2, pendingCount: null });
+  await page.locator('.remove-form').waitFor({ state: 'detached' });
+  await pending(context, 0);
+  assert.equal(await page.locator('#summary-total').textContent(), 'Total: 0');
+  await native(page);
+  await click(page, menu(page, 'Decisions'));
+  await native(page, false);
 });
 
 test('removal updates the queue without waiting for a stalled or failed refresh', async t => {

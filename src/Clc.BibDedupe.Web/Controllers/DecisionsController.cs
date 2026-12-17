@@ -109,7 +109,7 @@ public class DecisionsController(
         if (!Request.IsAjaxRequest()) return RedirectToAction(nameof(Index));
 
         var pendingCount = await store.TryCountPendingAsync(email, logger);
-        return Ok(new { pendingCount });
+        return Ok(new { removed = true, leftBibId, rightBibId, pendingCount });
     }
 
     [HttpPost]

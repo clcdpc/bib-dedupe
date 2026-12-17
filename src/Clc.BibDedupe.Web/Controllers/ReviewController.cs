@@ -71,14 +71,10 @@ public class ReviewController(
         [FromForm] bool? isReReview,
         [FromForm] string? queueVersion = null)
     {
-        if (isReReview is not bool reReview || !ModelState.IsValid)
+        if (isReReview is not bool reReview || !ModelState.IsValid ||
+            !Enum.TryParse(action, out BibDupePairAction parsed) || !Enum.IsDefined(parsed))
         {
             return BadRequest(new { error = "Refresh the review page and try again." });
-        }
-
-        if (!Enum.TryParse(action, out BibDupePairAction parsed) || !Enum.IsDefined(parsed))
-        {
-            return BadRequest();
         }
 
         var userEmail = User.GetEmail();
@@ -140,6 +136,10 @@ public class ReviewController(
 
         return Ok(new
         {
+            saved = true,
+            leftBibId,
+            rightBibId,
+            action = parsed.ToString(),
             nextPairUrl = navigation.NextPairUrl,
             hasNextPair = navigation.HasNextPair,
             reReview = navigation.ReReview

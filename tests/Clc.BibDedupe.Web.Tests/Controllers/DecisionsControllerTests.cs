@@ -140,7 +140,11 @@ public class DecisionsControllerTests
         _store.Setup(s => s.CountPendingAsync(UserEmail)).ReturnsAsync(2);
 
         var response = (await CreateController(ajax: true).Remove(10, 20, Version)).Should().BeOfType<OkObjectResult>().Subject;
-        JsonSerializer.Serialize(response.Value).Should().Be("""{"pendingCount":2}""");
+        var payload = JsonSerializer.SerializeToElement(response.Value);
+        payload.GetProperty("removed").GetBoolean().Should().BeTrue();
+        payload.GetProperty("leftBibId").GetInt32().Should().Be(10);
+        payload.GetProperty("rightBibId").GetInt32().Should().Be(20);
+        payload.GetProperty("pendingCount").GetInt32().Should().Be(2);
 
         _store.Verify(s => s.RemoveAsync(UserEmail, 10, 20, It.Is<byte[]>(v => v.Length == 8 && v.All(b => b == 0))), Times.Once);
     }
@@ -152,7 +156,9 @@ public class DecisionsControllerTests
         _store.Setup(s => s.CountPendingAsync(UserEmail)).ThrowsAsync(new TimeoutException());
 
         var response = (await CreateController(ajax: true).Remove(10, 20, Version)).Should().BeOfType<OkObjectResult>().Subject;
-        JsonSerializer.Serialize(response.Value).Should().Be("""{"pendingCount":null}""");
+        var payload = JsonSerializer.SerializeToElement(response.Value);
+        payload.GetProperty("removed").GetBoolean().Should().BeTrue();
+        payload.GetProperty("pendingCount").ValueKind.Should().Be(JsonValueKind.Null);
     }
 
     [TestMethod]

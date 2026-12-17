@@ -79,7 +79,8 @@ public class ReviewControllerTests
 
         var result = await controller.Resolve("InvalidAction", 10, 20, false);
 
-        result.Should().BeOfType<BadRequestResult>();
+        var badRequest = result.Should().BeOfType<BadRequestObjectResult>().Subject;
+        ToDictionary(badRequest.Value!)["error"].Should().Be("Refresh the review page and try again.");
     }
 
     [TestMethod]
@@ -102,7 +103,8 @@ public class ReviewControllerTests
 
         var result = await controller.Resolve("999", 10, 20, false);
 
-        result.Should().BeOfType<BadRequestResult>();
+        var badRequest = result.Should().BeOfType<BadRequestObjectResult>().Subject;
+        ToDictionary(badRequest.Value!)["error"].Should().Be("Refresh the review page and try again.");
     }
 
     [DataTestMethod]
@@ -200,6 +202,10 @@ public class ReviewControllerTests
         var ok = result.Should().BeOfType<OkObjectResult>().Subject;
         var payload = ToDictionary(ok.Value!);
 
+        payload["saved"].Should().Be(true);
+        payload["leftBibId"].Should().Be(10);
+        payload["rightBibId"].Should().Be(20);
+        payload["action"].Should().Be("KeepLeft");
         payload["nextPairUrl"].Should().Be("/review/30/40");
         payload["hasNextPair"].Should().Be(true);
         payload["reReview"].Should().Be(false);
@@ -259,6 +265,10 @@ public class ReviewControllerTests
 
         var ok = result.Should().BeOfType<OkObjectResult>().Subject;
         var payload = ToDictionary(ok.Value!);
+        payload["saved"].Should().Be(true);
+        payload["leftBibId"].Should().Be(10);
+        payload["rightBibId"].Should().Be(20);
+        payload["action"].Should().Be("KeepLeft");
         payload["nextPairUrl"].Should().Be("/decisions");
         payload["hasNextPair"].Should().Be(false);
         payload["reReview"].Should().Be(true);
