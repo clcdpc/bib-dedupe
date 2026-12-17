@@ -24,19 +24,21 @@ document.addEventListener('DOMContentLoaded', () => {
   const removeForms = document.querySelectorAll('.remove-form');
   let pending = false;
   let submissionUncertain = false;
+  let removalUncertain = false;
   let confirmedQueue = null;
 
   const getRows = () => Array.from(tableBody?.rows ?? []);
+  const queueLocked = () => pending || removalUncertain || confirmedQueue !== null;
 
   const updateControls = () => {
     if (submitButton) {
-      submitButton.disabled = pending || submissionUncertain || confirmedQueue !== null || !tableBody?.rows.length;
+      submitButton.disabled = queueLocked() || submissionUncertain || !tableBody?.rows.length;
     }
     if (confirmButton) {
       confirmButton.disabled = pending || submissionUncertain;
     }
     removeForms.forEach((form) => {
-      form.querySelector('button[type="submit"]').disabled = pending || confirmedQueue !== null;
+      form.querySelector('button[type="submit"]').disabled = queueLocked();
     });
   };
 
@@ -121,7 +123,7 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     submitButton.addEventListener('click', () => {
-      if (pending || confirmedQueue !== null) {
+      if (queueLocked()) {
         return;
       }
       const rows = getRows();
@@ -197,7 +199,7 @@ document.addEventListener('DOMContentLoaded', () => {
   removeForms.forEach((form) => {
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
-      if (pending || confirmedQueue !== null) {
+      if (queueLocked()) {
         return;
       }
       setError(errorAlert);
@@ -210,20 +212,27 @@ document.addEventListener('DOMContentLoaded', () => {
       try {
         const response = await fetch(form.action, {
           method: 'POST',
+          redirect: 'manual',
           headers: {
             'X-Requested-With': 'XMLHttpRequest',
           },
           body,
         });
 
-        const data = await response.json().catch(() => null);
-        if (!response.ok) {
-          const message = data?.error || 'Unable to remove this decision while processing is in progress.';
-          setError(errorAlert, message);
+        const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+        const data = type === 'application/json' ? await response.json() : null;
+        if ((response.status === 400 || response.status === 409) &&
+            typeof data?.error === 'string' && data.error.trim() && data.removed === undefined) {
+          setError(errorAlert, data.error);
           return;
         }
+        if (response.status !== 200 || data?.removed !== true || data.error !== undefined ||
+            data.leftBibId !== Number(body.get('leftBibId')) || data.rightBibId !== Number(body.get('rightBibId')) ||
+            (data.pendingCount !== null && (!Number.isSafeInteger(data.pendingCount) || data.pendingCount < 0))) {
+          throw new Error('Invalid removal acknowledgment');
+        }
 
-        pendingCount = data?.pendingCount;
+        pendingCount = data.pendingCount;
         const row = form.closest('tr');
         row?.remove();
         const badge = document.querySelector('.menu .badge');
@@ -232,9 +241,11 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         updateSummaryDisplay(calculateSummary(getRows()));
-      } catch (err) {
-        console.error(err);
-        setError(errorAlert, 'Unable to remove this decision.');
+      } catch {
+        removalUncertain = true;
+        const warning = document.getElementById('removal-uncertain');
+        warning.hidden = false;
+        warning.focus();
       } finally {
         window.dispatchEvent(new CustomEvent('decision-change', { detail: { pendingCount } }));
         pending = false;

@@ -394,7 +394,6 @@
     const rightBibIdValue = page ? (page.dataset.rightBibId || '') : '';
     const leftBibId = parseInt(leftBibIdValue, 10);
     const rightBibId = parseInt(rightBibIdValue, 10);
-    const reviewUrl = page ? page.dataset.reviewUrl : '';
     const leftTitle = page ? page.dataset.leftTitle : '';
     const rightTitle = page ? page.dataset.rightTitle : '';
     const reviewMode = page?.dataset.reReview ?? '';
@@ -564,12 +563,12 @@
             });
             const currentPairUrl = window.location.href;
             window.dispatchEvent(new CustomEvent('decision-start', { detail: { save: true } }));
-            let response;
             let nextUrl;
             try {
                 setButtonsLocked(true);
-                response = await fetch(url, {
+                const response = await fetch(url, {
                     method: 'POST',
+                    redirect: 'manual',
                     headers: {
                         'RequestVerificationToken': token,
                         'X-Requested-With': 'XMLHttpRequest',
@@ -577,12 +576,21 @@
                     },
                     body: body.toString()
                 });
-                const data = await response.json().catch(() => ({}));
-                if (!response.ok) {
-                    const message = data.error || 'Unable to save this decision. Remove any conflicting merges and try again.';
-                    window.alert(message);
+                const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+                const data = type === 'application/json' ? await response.json() : null;
+                if ((response.status === 400 || response.status === 409) &&
+                    typeof data?.error === 'string' && data.error.trim() && data.saved === undefined) {
+                    window.alert(data.error);
                     setButtonsLocked(false);
                     return;
+                }
+                if (response.status !== 200 || data?.saved !== true || data.error !== undefined ||
+                    data.leftBibId !== leftBibId || data.rightBibId !== rightBibId ||
+                    data.action !== btn.dataset.action || data.reReview !== isReReview ||
+                    typeof data.hasNextPair !== 'boolean' || (isReReview && data.hasNextPair) ||
+                    typeof data.nextPairUrl !== 'string' || !data.nextPairUrl.startsWith('/') ||
+                    new URL(data.nextPairUrl, location.href).origin !== location.origin) {
+                    throw new Error('Invalid save acknowledgment');
                 }
                 const badge = document.querySelector('.menu .badge');
                 if (badge && !data.reReview) {
@@ -606,13 +614,12 @@
                     reviewUrl: currentPairUrl,
                     target: data.reReview ? 'list' : 'review'
                 });
-                nextUrl = data.nextPairUrl || reviewUrl || window.location.href;
-            } catch (err) {
-                console.error(err.message);
-                setButtonsLocked(false);
-                if (!response) {
-                    window.alert('Could not confirm whether your decision was saved. Check Decisions before trying again.');
-                }
+                nextUrl = data.nextPairUrl;
+            } catch {
+                // The save may have committed. Keep this pair locked until the queue is checked.
+                const warning = document.getElementById('save-uncertain');
+                warning.hidden = false;
+                warning.focus();
             } finally {
                 window.dispatchEvent(new Event('decision-change'));
             }
