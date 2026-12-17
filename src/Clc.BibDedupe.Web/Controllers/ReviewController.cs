@@ -29,7 +29,9 @@ public class ReviewController(
         if (reviewPage is null)
         {
             await currentPairStore.ClearAsync(userEmail);
-            return View(new IndexViewModel());
+            return leftBibId.HasValue && rightBibId.HasValue
+                ? View("Unavailable")
+                : View(new IndexViewModel());
         }
 
         // Keep session/assignment lifecycle explicit at the controller boundary.

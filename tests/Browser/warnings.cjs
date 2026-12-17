@@ -1211,7 +1211,46 @@ test('authoritative removal count stays protected on stale version conflict', as
   errors.length = 0;
 });
 
+test('Review again reports an unavailable pair without offering another decision', async t => {
+  const { page, context, headers } = await setup(t);
+  await save(page);
+  await page.setExtraHTTPHeaders({ ...headers, 'X-Test-Missing-Catalog': 'true' });
+  await click(page, page.getByRole('button', { name: 'Review again' }));
+  assert.equal(page.url(), baseURL + '/library/review/1/2');
+  assert.match(await page.locator('body').innerText(), /pair.*(unavailable|no longer available)/i);
+  assert.equal(await page.locator('.controls button').count(), 0);
+  assert.equal(await menu(page, 'Current Pair').count(), 0);
+  await click(page, page.getByRole('alert').getByRole('link', { name: /Decisions/ }));
+  assert.equal(page.url(), baseURL + '/library/Decisions');
+  await pending(context, 1);
+});
+
 for (const base of ['/library', '']) {
+  test('Review again from generic Review keeps the saved pair after another tab changes filters at ' + (base || '/'), async t => {
+    const { page, context } = await setup(t, base + '/review');
+    const current = page.locator('[data-current-pair]');
+    const original = base + '/review/1/2';
+    assert.equal(await current.getAttribute('href'), original);
+    await save(page);
+    assert.equal(page.url(), baseURL + base + '/review/3/4');
+    const other = await context.newPage();
+    await other.goto(base + '/Pairs?tom=1');
+    assert.equal(await other.locator('.review-btn').first().getAttribute('href'), base + '/review/5/6');
+
+    const again = page.getByRole('button', { name: 'Review again' });
+    await click(page, again);
+    assert.equal(await current.getAttribute('href'), original);
+    assert.equal(page.url(), baseURL + original);
+    assert.equal(await page.locator('.page').getAttribute('data-re-review-action'), 'NotDuplicate');
+    await save(page, 'Skip');
+    assert.equal(page.url(), baseURL + base + '/Decisions');
+    await pending(context, 1, base);
+    await click(page, again);
+    assert.equal(page.url(), baseURL + original);
+    assert.equal(await page.locator('.page').getAttribute('data-re-review-action'), 'Skip');
+    await native(page);
+  });
+
   test('Review again preserves the bookmarked pair and fragment at ' + (base || '/'), async t => {
     const path = base + '/review/1/2#leftDiv';
     const { page, context } = await setup(t, path);

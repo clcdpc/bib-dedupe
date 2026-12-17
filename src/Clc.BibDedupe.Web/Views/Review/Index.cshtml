@@ -48,6 +48,7 @@
 }
 @{ 
     Layout = null;
+    var reviewUrl = Url.Action("Index", new { Model.LeftBibId, Model.RightBibId });
     var validActions = Model.ValidActions;
     var keepLeftAvailable = validActions.Contains(BibDupePairAction.KeepLeft);
     var notDuplicateAvailable = validActions.Contains(BibDupePairAction.NotDuplicate);
@@ -74,6 +75,7 @@
 <body>
 <div class="action-toast-container" aria-live="polite" aria-atomic="true"></div>
 <div class="page"
+     data-review-url="@reviewUrl"
      data-resolve-url="@Url.Action("Resolve")"
      data-flag-url="@Url.Action("Flag")"
      data-left-bib-id="@Model.LeftBibId"
@@ -91,8 +93,7 @@
     @await Html.PartialAsync("_Menu")
     <div id="comparison-error" class="alert alert-danger" role="alert" hidden>
         The MARC comparison could not be initialized.
-        <a data-app-nav class="btn btn-outline-danger" asp-controller="Review" asp-action="Index"
-           asp-route-leftBibId="@Model.LeftBibId" asp-route-rightBibId="@Model.RightBibId">Reload Review</a>
+        <a data-app-nav class="btn btn-outline-danger" href="@reviewUrl">Reload Review</a>
     </div>
     <form id="token-form" method="post" asp-antiforgery="true" class="token-form"></form>
     <div class="frames">

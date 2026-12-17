@@ -561,7 +561,7 @@
                 isReReview: reviewMode,
                 queueVersion: page?.dataset.queueVersion ?? ''
             });
-            const currentPairUrl = window.location.href;
+            const currentPairUrl = page.dataset.reviewUrl + location.search + location.hash;
             window.dispatchEvent(new CustomEvent('decision-start', { detail: { save: true } }));
             let nextUrl;
             try {

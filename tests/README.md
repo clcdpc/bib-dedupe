@@ -104,9 +104,11 @@ The browser chooses the wording and may prompt on refresh, Back, Forward or
 address-bar navigation. Mobile and OS termination may skip the event entirely.
 Firefox may exclude protected pages from its back-forward cache.
 
-Review again returns to the saved URL. A pre-existing limitation of a generic
-`/review` bookmark is that it can resolve to a different pair after filters
-change in another tab. The fragment tests use explicit pair URLs.
+Review again uses the confirmed pair's ordered Bib IDs, even when review
+started at `/review` and another tab has changed the Pair List filters.
+The tests cover both application paths, bookmarked fragments, and saving
+a revised decision. The host's `X-Test-Missing-Catalog` header simulates
+catalog details disappearing before the queued pair is reopened.
 
 ### MARC comparison rules and coverage
 
