@@ -91,7 +91,7 @@ public class DecisionsControllerTests
         redirect.RouteValues.Should().ContainKey("rightBibId").WhoseValue.Should().Be(20);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(null)]
     [DataRow("invalid")]
     [DataRow("[\"10:20:bad-version\"]")]
@@ -104,7 +104,7 @@ public class DecisionsControllerTests
         _submission.VerifyNoOtherCalls();
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(null)]
     [DataRow("invalid")]
     [DataRow("eA==")]
@@ -116,7 +116,7 @@ public class DecisionsControllerTests
         _store.VerifyNoOtherCalls();
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Remove_Rejects_The_Request_While_A_Batch_Is_Active(bool ajax)
@@ -197,7 +197,7 @@ public class DecisionsControllerTests
         _submission.Verify(s => s.SubmitAsync(UserEmail, It.Is<IReadOnlySet<string>>(v => v.SetEquals(new[] { "10:20:AAAAAAAAAAA=" }))), Times.Once);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(true, StatusCodes.Status409Conflict)]
     [DataRow(false, StatusCodes.Status400BadRequest)]
     public async Task Submit_Returns_The_Reason_For_Rejected_Ajax_Requests(bool hasActiveBatch, int expectedStatus)

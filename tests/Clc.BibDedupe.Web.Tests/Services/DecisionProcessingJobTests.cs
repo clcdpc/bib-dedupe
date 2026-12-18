@@ -73,7 +73,7 @@ public class DecisionProcessingJobTests
         logger.Entries.Should().BeEmpty();
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task ExecuteAsync_Awaits_Completion_Notification_And_Logs_Delivery_Errors(bool deliveryFails)
@@ -230,7 +230,7 @@ public class DecisionProcessingJobTests
         notificationMock.VerifyNoOtherCalls();
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task ExecuteAsync_When_Completion_Is_Unconfirmed_Keeps_The_Outcome_Unresolved(bool persistenceThrows)
@@ -283,7 +283,7 @@ public class DecisionProcessingJobTests
             .Which.Message.Should().Contain($"Failed to record completion for decision batch {BatchId}");
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task ExecuteAsync_Awaits_Failure_Notification_And_Rethrows_Original_Exception(bool deliveryFails)
@@ -350,7 +350,7 @@ public class DecisionProcessingJobTests
             .Should().HaveCount(deliveryFails ? 1 : 0);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false, false)]
     [DataRow(true, false)]
     [DataRow(true, true)]
@@ -411,7 +411,7 @@ public class DecisionProcessingJobTests
             .Should().Be(diagnosticThrows ? 1 : 0);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false, "2026-11-01T01:30:00-04:00", "2026-11-01T01:30:00-05:00", true)]
     [DataRow(false, "2026-11-01T01:30:00-05:00", "2026-11-01T01:30:00-05:00", true)]
     [DataRow(false, "2026-06-15T14:00:00-04:00", "2026-06-15T14:00:00-04:00", true)]
@@ -461,7 +461,7 @@ public class DecisionProcessingJobTests
             notifications.Setup(n => n.NotifyFailedAsync(UserEmail, null, It.IsAny<DateTimeOffset>(), savedDiagnostic))
                 .Returns(Task.CompletedTask);
 
-            (await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => worker.ExecuteAsync(BatchId, UserEmail)))
+            (await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => worker.ExecuteAsync(BatchId, UserEmail)))
                 .Should().BeSameAs(processingError);
             tracker.Verify(t => t.FailAsync(BatchId, It.Is<DateTimeOffset>(at => at.EqualsExact(attempted)),
                 It.IsAny<string>()), Times.Once);
@@ -479,12 +479,12 @@ public class DecisionProcessingJobTests
             notifications.Verify(n => n.NotifyCompletedAsync(UserEmail, MixedSummary, It.IsAny<DateTimeOffset>()), Times.Once);
         }
 
-        var notifiedAt = (DateTimeOffset)notifications.Invocations.Single().Arguments[2];
+        var notifiedAt = notifications.Invocations.Single().Arguments[2].Should().BeOfType<DateTimeOffset>().Subject;
         notifiedAt.Offset.Should().Be(expected.Offset);
         notifiedAt.UtcDateTime.Should().Be(expected.UtcDateTime);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("direct call")]
     [DataRow("completed")]
     [DataRow("reconciled")]
@@ -555,7 +555,7 @@ public class DecisionProcessingJobTests
         var connection = new Mock<IStorageConnection>(MockBehavior.Strict);
         connection.Setup(c => c.AcquireDistributedLock($"bib-dedupe:batch:{BatchId}", It.IsAny<TimeSpan>())).Returns(batchLock.Object);
 
-        var error = await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+        var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
             () => worker.ExecuteAsync(BatchId, UserEmail, CreateHangfireContext(connection.Object)));
         error.Should().BeSameAs(readError);
 
@@ -580,7 +580,7 @@ public class DecisionProcessingJobTests
         var storageError = new InvalidOperationException("Hangfire storage is unavailable.");
         connection.Setup(c => c.AcquireDistributedLock($"bib-dedupe:batch:{BatchId}", It.IsAny<TimeSpan>())).Throws(storageError);
 
-        (await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+        (await Assert.ThrowsExactlyAsync<InvalidOperationException>(
             () => worker.ExecuteAsync(BatchId, UserEmail, CreateHangfireContext(connection.Object)))).Should().BeSameAs(storageError);
 
         connection.Verify(c => c.AcquireDistributedLock($"bib-dedupe:batch:{BatchId}", It.IsAny<TimeSpan>()), Times.Once);

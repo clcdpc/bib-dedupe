@@ -14,7 +14,7 @@ public class PapiRecordLoaderTests
 {
     private const string Empty = """{"PAPIErrorCode":0,"ErrorMessage":"","BibHoldingsGetRows":[]}""";
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public async Task Failed_lookup_does_not_hide_the_other_record(bool timeout)
@@ -35,7 +35,7 @@ public class PapiRecordLoaderTests
         Assert.AreEqual(HoldingsOutcome.Empty, right.Holdings);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(Empty, 200, HoldingsOutcome.Empty)]
     [DataRow("""{"PAPIErrorCode":1,"BibHoldingsGetRows":[{}]}""", 200, HoldingsOutcome.HasItems)]
     [DataRow("""{"PAPIErrorCode":0,"BibHoldingsGetRows":[{},{}]}""", 200, HoldingsOutcome.HasItems)]

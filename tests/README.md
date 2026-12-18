@@ -4,49 +4,62 @@ The MSTest suite under `tests/Clc.BibDedupe.Web.Tests` exercises the web applica
 
 ## Prerequisites
 
-1. Install the .NET SDK (8.0 or later). In restricted environments you can use the official install script:
+1. Install the current .NET 10 SDK. For a local installation use the official install script:
    ```bash
    curl -L https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
-   bash /tmp/dotnet-install.sh --channel 8.0 --install-dir "$HOME/dotnet"
+   bash /tmp/dotnet-install.sh --channel 10.0 --install-dir "$HOME/dotnet"
    export PATH="$HOME/dotnet:$PATH"
    ```
-2. Restore dependencies (handled automatically by `dotnet test`).
+2. Check `dotnet --version` and `dotnet --list-runtimes` for .NET 10 and ASP.NET Core 10.
 
 ## Running the Tests
 
 The unit tests run independently of SQL Server.
 
 ```bash
-dotnet test src/Clc.BibDedupe.sln --filter 'TestCategory!=SqlIntegration'
+dotnet restore src/Clc.BibDedupe.sln --force --no-http-cache
+dotnet build src/Clc.BibDedupe.sln -c Release --no-restore
+dotnet test src/Clc.BibDedupe.sln -c Release --no-build --filter 'TestCategory!=SqlIntegration'
+dotnet build tests/Browser -c Release
+dotnet package list --project src/Clc.BibDedupe.sln --include-transitive --vulnerable
+dotnet package list --project tests/Browser/Browser.csproj --include-transitive --vulnerable
+dotnet package list --project src/Clc.BibDedupe.sln --include-transitive --deprecated
+dotnet package list --project tests/Browser/Browser.csproj --include-transitive --deprecated
 ```
 
 An unfiltered run reports the SQL tests as skipped when the SQL test environment variables are unset.
 
+VSTest runs the suite with Microsoft.NET.Test.Sdk 18.13.0 and the MSTest 4.5.3 adapter and framework. To collect coverage with coverlet.collector 6.0.4, append `--collect "XPlat Code Coverage"` to the `dotnet test` command. FluentAssertions stays on 8.7.1 because 8.12.0 generates agent files in the checkout during builds.
+
 ## Pair List and Review browser tests
 
-The optional browser suite uses Chromium for real navigation, keyboard input and layout measurements.
+The browser suite uses Chromium and Firefox for navigation, keyboard input and layout measurements.
 Its loopback-only MVC host uses the application's compiled views, controllers, session stores and
 bundled test data with a synthetic reviewer and local Bib links. No SQL, Polaris or sign-in setup is needed.
 
-From the repository root, start the host with `dotnet run --project tests/Browser`.
-In another terminal, use Node.js 22 or newer and Playwright with Chromium. If Playwright is
-already available to Node, only the last command is needed. Otherwise install it outside the
-checkout, for example in PowerShell:
+From the repository root, start the host with `dotnet run --project tests/Browser -c Release`.
+In another terminal, use Node.js 22 or newer. If Playwright and both browsers are
+already available, run just the loop. Otherwise install outside the checkout with PowerShell.
 
 ```powershell
 $tools = Join-Path ([System.IO.Path]::GetTempPath()) 'bib-dedupe-browser'
 npm install --prefix $tools playwright@1.62.1
 $env:NODE_PATH = Join-Path $tools 'node_modules'
-node "$tools/node_modules/playwright/cli.js" install chromium
-node tests/Browser/pairs.cjs
+node "$tools/node_modules/playwright/cli.js" install chromium firefox
+foreach ($browser in 'chromium', 'firefox') {
+    $env:BROWSER = $browser
+    node tests/Browser/pairs.cjs
+    if ($LASTEXITCODE) { throw "Pair tests failed in $browser" }
+    node tests/Browser/warnings.cjs
+    if ($LASTEXITCODE) { throw "Warning tests failed in $browser" }
+}
 ```
 
 The host adds synthetic 001 and 856 values to the sample records and also serves the app under
 `/library` to exercise PathBase. Navigation tests use loopback endpoints or intercept the
 example catalog and Leap destinations in the browser context, including new tabs.
-To run the same checks in Firefox, install it with the Playwright CLI and set
-`$env:BROWSER = 'firefox'` before running the Node command. The touch test uses Chromium's
-DevTools Protocol and is skipped in Firefox. Stop the host with Ctrl+C after testing.
+Chromium-only input checks are skipped in Firefox. Stop the host with Ctrl+C after testing.
+This host does not verify real Entra sign-in or IIS hosting.
 
 ### Pending decision warnings
 
@@ -176,7 +189,7 @@ Run this block in PowerShell 7. It gives SQL Server two minutes to accept an aut
         if ($LASTEXITCODE -ne 0 -or $port -notmatch '^127\.0\.0\.1:\d+$') { throw 'Could not find the SQL Server loopback port.' }
         $env:BIB_DEDUPE_TEST_SQL_PORT = ($port -split ':')[-1]
         $env:BIB_DEDUPE_TEST_SQL_PASSWORD = $env:MSSQL_SA_PASSWORD
-        dotnet test src/Clc.BibDedupe.sln --filter 'TestCategory=SqlIntegration'
+        dotnet test src/Clc.BibDedupe.sln -c Release --filter 'TestCategory=SqlIntegration'
         if ($LASTEXITCODE -ne 0) { throw 'SQL integration tests failed.' }
     } finally {
         Remove-Item Env:MSSQL_SA_PASSWORD, Env:BIB_DEDUPE_TEST_SQL_PORT, Env:BIB_DEDUPE_TEST_SQL_PASSWORD -ErrorAction SilentlyContinue

@@ -52,11 +52,9 @@ namespace Clc.BibDedupe.Web
 
             var bibDedupeConn = builder.Configuration.GetConnectionString("BibDedupeDb");
 
-            builder.Services.Configure<PairAssignmentCleanupOptions>(
-                builder.Configuration.GetSection("PairAssignmentCleanup"));
+            builder.Services.AddJobOptions(builder.Configuration);
             builder.Services.Configure<BibliographicRecordLinkOptions>(options =>
                 options.UrlTemplate = builder.Configuration.GetValue<string>(BibliographicRecordLinkOptions.ConfigurationKey));
-            builder.Services.Configure<DecisionBatchNotificationOptions>(builder.Configuration.GetSection(DecisionBatchNotificationOptions.SectionName));
             builder.Services.Configure<PostmarkOptions>(builder.Configuration.GetSection(PostmarkOptions.SectionName));
             builder.Services.AddSingleton<IPostmarkClientFactory, PostmarkClientFactory>();
 

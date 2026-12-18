@@ -74,7 +74,7 @@ public class DecisionBatchMigrationTests
         Assert.AreEqual("job-1", (await tracker.SetJobIdAsync(started.BatchId, "job-1")).JobId);
 
         await db.ExecuteAsync("SET QUOTED_IDENTIFIER ON;");
-        var duplicate = await Assert.ThrowsExceptionAsync<SqlException>(() => db.ExecuteAsync("""
+        var duplicate = await Assert.ThrowsExactlyAsync<SqlException>(() => db.ExecuteAsync("""
             INSERT INTO BibDedupe.DecisionBatches (UserEmail, JobId, StartedAt)
             VALUES (@Reviewer, 'duplicate', SYSDATETIME());
             """, new { Reviewer }));
@@ -114,7 +114,7 @@ public class DecisionBatchMigrationTests
         Assert.AreNotEqual(0, migration.ExitCode);
         StringAssert.Contains(migration.Output, "Synthetic filtered index creation failure");
         (await ReadActiveIndexIncludesAsync(db)).Should().BeEmpty();
-        var duplicate = await Assert.ThrowsExceptionAsync<SqlException>(() => db.ExecuteAsync("""
+        var duplicate = await Assert.ThrowsExactlyAsync<SqlException>(() => db.ExecuteAsync("""
             INSERT INTO BibDedupe.DecisionBatches (UserEmail, JobId, StartedAt)
             VALUES (@Reviewer, 'duplicate', SYSDATETIME());
             """, new { Reviewer }));
