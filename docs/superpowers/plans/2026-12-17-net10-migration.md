@@ -6,7 +6,7 @@
 
 **Architecture:** Retarget the existing MVC and VSTest projects together. Preserve the identity pipeline, configuration order, SQL boundaries and stored job contracts.
 
-**Tech Stack:** ASP.NET Core 10, Identity.Web 4.x, Hangfire 1.8.x, SQL Server 2022, MSTest 3.x, Playwright.
+**Tech Stack:** ASP.NET Core 10, Identity.Web 4.x, Hangfire 1.8.x, SQL Server 2022, MSTest 4.5.3, Playwright.
 
 **Spec:** Maintainer request “bib-dedupe — Migrate to .NET 10” and AGENTS.md.
 

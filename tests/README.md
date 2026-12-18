@@ -23,11 +23,13 @@ dotnet test src/Clc.BibDedupe.sln -c Release --no-build --filter 'TestCategory!=
 dotnet build tests/Browser -c Release
 dotnet package list --project src/Clc.BibDedupe.sln --include-transitive --vulnerable
 dotnet package list --project tests/Browser/Browser.csproj --include-transitive --vulnerable
+dotnet package list --project src/Clc.BibDedupe.sln --include-transitive --deprecated
+dotnet package list --project tests/Browser/Browser.csproj --include-transitive --deprecated
 ```
 
 An unfiltered run reports the SQL tests as skipped when the SQL test environment variables are unset.
 
-The suite uses VSTest with MSTest 3.11.1, the last 3.x release. NuGet marks this line and its bundled testing platform dependencies as legacy. Moving to MSTest 4 requires a separate decision. Coverlet stays on the 6.x VSTest collector. FluentAssertions stays on 8.7.1 because 8.12.0 generates agent files in the checkout during builds.
+VSTest runs the suite with Microsoft.NET.Test.Sdk 18.13.0 and the MSTest 4.5.3 adapter and framework. To collect coverage with coverlet.collector 6.0.4, append `--collect "XPlat Code Coverage"` to the `dotnet test` command. FluentAssertions stays on 8.7.1 because 8.12.0 generates agent files in the checkout during builds.
 
 ## Pair List and Review browser tests
 
