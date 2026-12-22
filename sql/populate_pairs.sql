@@ -34,7 +34,22 @@ select
 into #Bib
 from polaris.polaris.BibliographicRecords br
 where br.RecordStatusID = 1
-	and br.PrimaryMARCTOMID not in (36);
+  and br.PrimaryMARCTOMID not in (36)
+  -- Filter before choosing each group's minimum bib ID. Hold statuses match GetPairs.
+  and (
+      exists (
+          select 1
+          from polaris.polaris.CircItemRecords cir
+          where cir.AssociatedBibRecordID = br.BibliographicRecordID
+            and cir.RecordStatusID = 1
+      )
+      or exists (
+          select 1
+          from polaris.polaris.SysHoldRequests shr
+          where shr.BibliographicRecordID = br.BibliographicRecordID
+            and shr.SysHoldStatusID in (1, 3, 4)
+      )
+  );
 
 create index IX_Bib__Marc_Bib
     on #Bib(PrimaryMARCTOMID, BibliographicRecordID);
