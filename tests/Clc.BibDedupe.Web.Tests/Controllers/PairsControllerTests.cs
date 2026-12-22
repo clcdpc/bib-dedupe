@@ -30,7 +30,7 @@ public class PairsControllerTests
             It.IsAny<int?>(), It.IsAny<string?>(), It.IsAny<bool?>(), true)).ReturnsAsync(_page);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public async Task Index_Uses_Default_Pagination_And_Filters(bool hasResults)
@@ -60,7 +60,7 @@ public class PairsControllerTests
         _repository.VerifyNoOtherCalls();
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("", 1)]
     [DataRow("?page=2", 2)]
     public async Task Index_Keeps_Stored_Filters_Without_Filter_Parameters(string query, int page)
@@ -83,7 +83,7 @@ public class PairsControllerTests
         await VerifyPageAsync(result, 1, 5, "ISBN", true);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("?tom=&matchType=&hasHolds=", null, "", "")]
     [DataRow("?tom=-1&matchType=+&hasHolds=invalid", -1, " ", "invalid")]
     [DataRow("?tom=invalid&matchType=&hasHolds=", null, null, null)]
@@ -97,7 +97,7 @@ public class PairsControllerTests
         await VerifyPageAsync(result, 1, null, null, null);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("true", true)]
     [DataRow("false", false)]
     [DataRow("TrUe", true)]
@@ -109,7 +109,7 @@ public class PairsControllerTests
         await VerifyPageAsync(result, 1, null, null, expectedHasHolds);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("true", true)]
     [DataRow("false", false)]
     [DataRow("TrUe", true)]

@@ -32,7 +32,7 @@ public class HomeControllerTests
         redirect.ActionName.Should().Be(nameof(PairsController.Index));
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false, "Test User")]
     [DataRow(true, "Test User")]
     [DataRow(true, null)]

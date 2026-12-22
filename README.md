@@ -12,7 +12,7 @@ CLC Bib Dedupe is an ASP.NET Core web application for reviewing likely duplicate
 
 ## Tech stack
 
-- .NET 8 (ASP.NET Core MVC)
+- .NET 10 LTS (ASP.NET Core MVC)
 - SQL Server (application data + Hangfire storage in persistent mode)
 - Microsoft Identity (Azure AD / Entra ID sign-in)
 - Hangfire (background jobs)
@@ -21,7 +21,7 @@ CLC Bib Dedupe is an ASP.NET Core web application for reviewing likely duplicate
 
 Install these before setting up your own environment:
 
-1. **.NET SDK 8.0+**
+1. **[.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)** (current servicing release)
 2. **SQL Server** instance (local, containerized, or hosted)
 3. **Azure AD / Entra ID app registration** for OpenID Connect login
 4. (Optional) **Polaris PAPI credentials** to load live MARC data
@@ -99,14 +99,17 @@ Open the app in your browser and sign in with an authorized account.
 ## Running tests
 
 ```powershell
-dotnet test src/Clc.BibDedupe.sln
+dotnet test src/Clc.BibDedupe.sln -c Release --filter 'TestCategory!=SqlIntegration'
 ```
+
+See [testing instructions](tests/README.md) for disposable SQL Server, browser and MARC coverage.
 
 ## Configuration behavior notes
 
 - **No DB connection string**: app uses in-memory/session services and test pair data.
 - **No PAPI settings**: app uses local test XML records instead of Polaris API.
 - **Authorized users list empty**: app uses SQL-backed authorization service.
+- Omit `PairAssignmentCleanup.MinimumAssignmentAge` for six hours and `DecisionBatchNotifications.Enabled` for disabled notifications. Explicit JSON `null` and empty strings remain invalid for these two values.
 
 ## Deployment notes
 
@@ -116,9 +119,28 @@ For production deployments, make sure to:
 - Use a persistent SQL Server for both app data and Hangfire storage.
 - Configure HTTPS, reverse proxy settings, and host-level logging/monitoring.
 
-### Deletion-review flags
+### Upgrading an existing deployment to .NET 10
 
-Before deploying this version, run `sqlcmd -b -S <server> -i sql/BibDedupe_Initialize.sql` with the existing deployment identity and confirm success. The repeatable script adds `clcdb.BibDedupe.DeletionReviewFlags` for new and existing installations. Existing application reader and writer permissions cover it. Follow the batch upgrade procedure below for legacy installations.
+1. Build with the current .NET 10 SDK. Run `dotnet publish src/Clc.BibDedupe.Web -c Release -o <staging-directory>` into an empty directory. Keep secrets outside build artifacts.
+2. Restrict staff access, drain active jobs, stop all workers and sites, and back up the previous publish directory, configuration, data protection keys and databases. Record active batches and pending jobs.
+3. Install the current [.NET 10 Hosting Bundle](https://dotnet.microsoft.com/download/dotnet/10.0) on each IIS host after IIS is installed. Restart IIS services during the maintenance window. Verify the .NET 10 and ASP.NET Core 10 runtimes. Keep the previous runtime for rollback.
+4. Replace the complete publish output at the existing application path. Preserve `Config/settings.json`, environment-specific settings, environment overrides, key access, local time zone and SQL permissions. Bring up one instance with staff access restricted, then the others after smoke checks.
+
+This runtime upgrade needs no application SQL changes on an up-to-date installation. Hangfire.SqlServer 1.8.12 and 1.8.25 have identical installers targeting schema 9. Automatic preparation stays enabled, so check the actual schema and permissions before startup. Older stores can still receive eligible migrations. [Heavy migrations](https://docs.hangfire.io/en/latest/upgrade-guides/upgrading-to-hangfire-1.8.html) remain opt-in. Job methods, compatibility level 1.8 and serialization settings are unchanged.
+
+SqlClient stays on the [6.1 LTS line](https://learn.microsoft.com/sql/connect/ado-net/sqlclient-driver-support-lifecycle) to preserve driver behavior. Keep the existing Polaris and Postmark clients until a live integration change is warranted. Both target .NET Standard 2.0. The explicit Microsoft.Bcl.Cryptography reference selects the [patched .NET 10 release](https://github.com/advisories/GHSA-jhxf-6qff-p2jg) until IdentityModel raises its dependency floor.
+
+**Smoke checks before reopening**
+
+- Verify IIS startup, HTTPS, application path, CSS and links. Check real Entra sign-in, account selection, denied access, session expiry, pending warnings and sign-out.
+- Check Pair List, Review, MARC and read-only Polaris holdings. Use designated test data for save, remove, Review again and deletion flags.
+- Verify SQL access, Hangfire worker heartbeats, queues, recurring cleanup, batch history and notification configuration. Check an approved test batch only where safe.
+
+**Rollback** requires stopping every new worker and restoring the prior complete app and settings together. Reconcile in-flight jobs first. Replacing binaries cannot undo storage migrations, committed decisions, Polaris changes or sent mail. Coordinate any database recovery with the DBA. The previous release includes a known identity vulnerability.
+
+### Deletion-review flags (older installations)
+
+If the flags table is missing, run `sqlcmd -b -S <server> -i sql/BibDedupe_Initialize.sql` with the existing deployment identity and confirm success. The repeatable script adds `clcdb.BibDedupe.DeletionReviewFlags` for new and existing installations. Existing application reader and writer permissions cover it. Follow the batch upgrade procedure below for legacy installations.
 
 Review offers **Flag for deletion review** only with persistent storage and a successful Polaris lookup showing zero item rows. Saving checks holdings again. Each reviewer can flag a Bib ID once across all pairs. Decisions shows the saved title when available. The flag remains until its owner removes it, even if items appear, a pair disappears or a separate merge removes the bib. Removal affects only that request.
 

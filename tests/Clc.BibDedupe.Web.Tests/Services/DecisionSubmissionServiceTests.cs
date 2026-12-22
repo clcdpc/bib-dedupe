@@ -16,7 +16,9 @@ public class DecisionSubmissionServiceTests
     private static readonly IReadOnlySet<string> Snapshot = new HashSet<string>();
     private static readonly DecisionBatchStatus Reserved = new()
     {
-        BatchId = 42, JobId = string.Empty, StartedAt = DateTimeOffset.Now
+        BatchId = 42,
+        JobId = string.Empty,
+        StartedAt = DateTimeOffset.Now
     };
 
     private readonly Mock<IDecisionBatchTracker> _tracker = new(MockBehavior.Strict);
@@ -272,7 +274,7 @@ public class DecisionSubmissionServiceTests
 
     private void VerifyLog(LogLevel level, string start) =>
         _logger.Verify(log => log.Log(level, It.IsAny<EventId>(),
-            It.Is<It.IsAnyType>((state, _) => state.ToString()!.StartsWith(start, StringComparison.Ordinal)),
+            It.Is<It.IsAnyType>((state, _) => state != null && state.ToString()!.StartsWith(start, StringComparison.Ordinal)),
             It.IsAny<Exception>(), It.IsAny<Func<It.IsAnyType, Exception?, string>>()), Times.Once);
 
     private void VerifyNoOtherCalls()

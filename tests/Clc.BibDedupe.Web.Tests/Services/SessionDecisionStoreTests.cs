@@ -89,7 +89,7 @@ public class SessionDecisionStoreTests
 
         var conflicting = CreateDecision(2, 3, BibDupePairAction.KeepLeft);
 
-        await Assert.ThrowsExceptionAsync<DecisionConflictException>(() => store.TryAddAsync(UserId, conflicting));
+        await Assert.ThrowsExactlyAsync<DecisionConflictException>(() => store.TryAddAsync(UserId, conflicting));
 
         var stored = (await store.GetAllAsync(UserId)).ToList();
         stored.Should().HaveCount(1);

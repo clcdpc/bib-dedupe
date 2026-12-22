@@ -209,7 +209,7 @@ public class DecisionProcessingSqlIntegrationTests
         (await db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM BibDedupe.DecisionBatches")).Should().Be(3);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("lost acknowledgement")]
     [DataRow("rollback")]
     [DataRow("read failure")]
@@ -405,7 +405,7 @@ public class DecisionProcessingSqlIntegrationTests
         (await observer.GetByBatchIdAsync(batchId)).Should().BeEquivalentTo(original);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false, false)]
     [DataRow(true, false)]
     [DataRow(true, true)]
@@ -492,7 +492,7 @@ public class DecisionProcessingSqlIntegrationTests
         interrupted.Verify(t => t.GetByBatchIdAsync(It.IsAny<int>()), Times.Never);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Hangfire_Accepts_An_Untracked_Job_And_Delayed_Delivery_Cannot_Touch_The_Next_Batch(bool loseAcknowledgement)
@@ -619,7 +619,7 @@ public class DecisionProcessingSqlIntegrationTests
         notifications.VerifyNoOtherCalls();
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("recovery", DisplayName = "Hangfire retry preserves an active batch requiring recovery")]
     [DataRow("terminal", DisplayName = "Hangfire retry preserves a terminal processing failure")]
     [DataRow("attachment", DisplayName = "Hangfire retry stays Failed when separate JobId attachment is unavailable")]
@@ -659,7 +659,7 @@ public class DecisionProcessingSqlIntegrationTests
                         THROW 51104, 'Synthetic separate JobId attachment failure.', 1;
                 END;
                 """);
-            await Assert.ThrowsExceptionAsync<SqlException>(() => tracker.SetJobIdAsync(batch.BatchId, jobId));
+            await Assert.ThrowsExactlyAsync<SqlException>(() => tracker.SetJobIdAsync(batch.BatchId, jobId));
             (await tracker.GetByBatchIdAsync(batch.BatchId))!.JobId.Should().BeEmpty();
         }
         else
@@ -765,7 +765,7 @@ public class DecisionProcessingSqlIntegrationTests
         notifications.VerifyNoOtherCalls();
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("manual requeue", DisplayName = "Hangfire manual requeue waits while another batch completes")]
     [DataRow("expired lease", DisplayName = "Hangfire redelivery after a live job's lease expires waits for success")]
     [DataRow("processing failure", DisplayName = "Hangfire redelivery waits for the original worker's processing failure")]
@@ -1071,7 +1071,7 @@ public class DecisionProcessingSqlIntegrationTests
     }
 
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(true, "2026-11-01T01:30:00.0012345-04:00", false, DisplayName = "Lost completion acknowledgement preserves the first fall-back instant")]
     [DataRow(false, "2026-11-01T01:30:00.0012345-05:00", false, DisplayName = "Unsuccessful completion result preserves the second fall-back instant")]
     [DataRow(false, "2026-11-01T01:30:00.0012345-04:00", true, DisplayName = "A different saved completion time takes precedence")]
@@ -1271,7 +1271,7 @@ public class DecisionProcessingSqlIntegrationTests
             e.Message.Contains("Recovered processing outcome", StringComparison.Ordinal));
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("unknown outcome")]
     [DataRow("pre-work failure")]
     [DataRow("unfinished")]
@@ -1332,7 +1332,7 @@ public class DecisionProcessingSqlIntegrationTests
 
         var logger = new TestLogger<DecisionProcessingJob>();
         var worker = new DecisionProcessingJob(executor.Object, tracker, notifications.Object, logger);
-        (await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer)))
+        (await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer)))
             .Should().BeSameAs(processingError);
         var outcome = (await tracker.GetByBatchIdAsync(batch.BatchId))!;
         outcome.CompletedAt.Should().BeNull();
@@ -1413,7 +1413,7 @@ public class DecisionProcessingSqlIntegrationTests
             await using var producer = database.CreateConnection();
             (await new SqlDecisionBatchTracker(producer).SetJobIdAsync(batch.BatchId, jobId)).Should().Be(claimed);
 
-            (await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer, context)))
+            (await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer, context)))
                 .Should().BeSameAs(duplicateError);
             duplicateClaimAttemptId.Should().NotBeEmpty().And.NotBe(originalClaimAttemptId);
             (await tracker.GetCurrentAsync(Reviewer)).Should().Be(claimed);
@@ -1436,7 +1436,7 @@ public class DecisionProcessingSqlIntegrationTests
         notifications.VerifyNoOtherCalls();
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("before commit")]
     [DataRow("reconciliation read")]
     [DataRow("diagnostic write")]
@@ -1498,7 +1498,7 @@ public class DecisionProcessingSqlIntegrationTests
         var notifications = new Mock<IDecisionBatchNotificationService>(MockBehavior.Strict);
         var worker = new DecisionProcessingJob(executor.Object, interrupted.Object, notifications.Object, NullLogger<DecisionProcessingJob>.Instance);
 
-        (await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer)))
+        (await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer)))
             .Should().BeSameAs(original);
         executor.VerifyNoOtherCalls();
         notifications.VerifyNoOtherCalls();
@@ -1599,7 +1599,7 @@ public class DecisionProcessingSqlIntegrationTests
         (await db.QueryAsync<int>("SELECT LeftBibId FROM BibDedupe.DecisionQueue")).Should().Equal(50);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(BibDupePairAction.NotDuplicate, BibDupePairAction.KeepRight, false)]
     [DataRow(BibDupePairAction.Skip, BibDupePairAction.KeepLeft, true)]
     [DataRow(BibDupePairAction.KeepLeft, BibDupePairAction.NotDuplicate, true)]
@@ -1642,7 +1642,7 @@ public class DecisionProcessingSqlIntegrationTests
         (await store.CountAsync(OtherReviewer)).Should().Be(0);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false, false)]
     [DataRow(true, false)]
     [DataRow(false, true)]
@@ -1741,7 +1741,7 @@ public class DecisionProcessingSqlIntegrationTests
 
         if (interrupt)
         {
-            var failure = await Assert.ThrowsExceptionAsync<SqlException>(() => firstRun.WaitAsync(TestTimeout));
+            var failure = await Assert.ThrowsExactlyAsync<SqlException>(() => firstRun.WaitAsync(TestTimeout));
             var active = (await tracker.GetCurrentAsync(Reviewer))!;
             active.BatchId.Should().Be(first);
             var diagnostic = active.FailureMessage;
@@ -1840,7 +1840,7 @@ public class DecisionProcessingSqlIntegrationTests
             }
             // The worker holds bib 10 while waiting for bib 20, so this request makes it the deadlock victim.
             (await observer.QuerySingleAsync<int>(lockBib, new { Resource = "BibDedupe.DecisionBib:10" })).Should().Be(1);
-            var error = await Assert.ThrowsExceptionAsync<SqlException>(() => work);
+            var error = await Assert.ThrowsExactlyAsync<SqlException>(() => work);
             error.Number.Should().Be(51007);
             error.Message.Should().Contain("SQL result -3");
             worker.State.Should().Be(System.Data.ConnectionState.Open);
@@ -1904,7 +1904,7 @@ public class DecisionProcessingSqlIntegrationTests
         notifications.VerifyNoOtherCalls();
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("UnIndexBib", "UnIndexBib", false, 51100, "merge catalog records")]
     [DataRow("Cat_ReassignBibRecordLinks", "UnIndexBib,IndexBib", false, 51100, "merge catalog records")]
     [DataRow("Cat_ReassignBibRecordLinks,IndexBib", "UnIndexBib,IndexBib", false, 51100, "merge catalog records")]
@@ -1950,7 +1950,7 @@ public class DecisionProcessingSqlIntegrationTests
         var notifications = new Mock<IDecisionBatchNotificationService>(MockBehavior.Strict);
         var worker = new DecisionProcessingJob(executor, tracker, notifications.Object, NullLogger<DecisionProcessingJob>.Instance);
 
-        var failure = await Assert.ThrowsExceptionAsync<SqlException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer));
+        var failure = await Assert.ThrowsExactlyAsync<SqlException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer));
         failure.Number.Should().Be(errorNumber);
         if (errorNumber == 51100)
         {
@@ -1988,7 +1988,7 @@ public class DecisionProcessingSqlIntegrationTests
         jobs.VerifyNoOtherCalls();
         (await tracker.CancelUnclaimedAsync(batch.BatchId, "Already claimed")).Should().BeFalse();
         await worker.ExecuteAsync(batch.BatchId, Reviewer);
-        (await Assert.ThrowsExceptionAsync<SqlException>(() => executor.ExecuteAsync(batch.BatchId, Reviewer)))
+        (await Assert.ThrowsExactlyAsync<SqlException>(() => executor.ExecuteAsync(batch.BatchId, Reviewer)))
             .Number.Should().Be(51002);
 
         (await db.QueryAsync<string>("SELECT Operation FROM Polaris.CatalogEffects ORDER BY Id"))
@@ -2030,7 +2030,7 @@ public class DecisionProcessingSqlIntegrationTests
         (await db.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM BibDedupe.DecisionQueue")).Should().Be(0);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(0, 0, 4, false)]
     [DataRow(null, null, 4, false)]
     [DataRow(1, null, null, false)]
@@ -2097,7 +2097,7 @@ public class DecisionProcessingSqlIntegrationTests
             return;
         }
 
-        var error = await Assert.ThrowsExceptionAsync<SqlException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer));
+        var error = await Assert.ThrowsExactlyAsync<SqlException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer));
         error.Number.Should().Be(51006);
         var state = (await tracker.GetCurrentAsync(Reviewer))!;
         state.BatchId.Should().Be(batch.BatchId);
@@ -2110,7 +2110,7 @@ public class DecisionProcessingSqlIntegrationTests
         (await tracker.CancelUnclaimedAsync(batch.BatchId, "Already claimed")).Should().BeFalse();
 
         await worker.ExecuteAsync(batch.BatchId, Reviewer);
-        (await Assert.ThrowsExceptionAsync<SqlException>(() => executor.ExecuteAsync(batch.BatchId, Reviewer)))
+        (await Assert.ThrowsExactlyAsync<SqlException>(() => executor.ExecuteAsync(batch.BatchId, Reviewer)))
             .Number.Should().Be(51002);
         (await db.QueryAsync<string>("SELECT Operation FROM Polaris.CatalogEffects ORDER BY Id"))
             .Should().Equal("UnIndexBib", "IndexBib");
@@ -2121,7 +2121,7 @@ public class DecisionProcessingSqlIntegrationTests
         notifications.VerifyNoOtherCalls();
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public async Task Lifecycle_And_Queue_Writes_Use_Explicit_Row_Counts(bool noCount)
@@ -2190,7 +2190,7 @@ public class DecisionProcessingSqlIntegrationTests
             .Returns(async () => { notified = await tracker.GetByBatchIdAsync(next.BatchStatus.BatchId); });
         await WithQueueLockedAsync(database, db, async () =>
         {
-            (await Assert.ThrowsExceptionAsync<SqlException>(() => worker.ExecuteAsync(next.BatchStatus.BatchId, Reviewer)))
+            (await Assert.ThrowsExactlyAsync<SqlException>(() => worker.ExecuteAsync(next.BatchStatus.BatchId, Reviewer)))
                 .Number.Should().Be(1222);
         });
         notified!.FailedAt.Should().NotBeNull();
@@ -2200,7 +2200,7 @@ public class DecisionProcessingSqlIntegrationTests
         notifications.VerifyNoOtherCalls();
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(true, null)]
     [DataRow(false, " \t\u2003\r\n")]
     public async Task Recovery_Diagnostic_Writes_Are_Conditional_And_Bounded(bool noCount, string? existingMessage)
@@ -2230,7 +2230,7 @@ public class DecisionProcessingSqlIntegrationTests
         (await tracker.GetCurrentAsync(Reviewer)).Should().Be(claimed with { FailureMessage = diagnostic[..1024] });
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("lost acknowledgement", null)]
     [DataRow("unsuccessful result", null)]
     [DataRow("write did not commit", null)]
@@ -2262,7 +2262,7 @@ public class DecisionProcessingSqlIntegrationTests
         SqlException? processingError = null;
         executor.Setup(e => e.ExecuteAsync(batch.BatchId, Reviewer, default)).Returns(async () =>
         {
-            processingError = await Assert.ThrowsExceptionAsync<SqlException>(() => sqlExecutor.ExecuteAsync(batch.BatchId, Reviewer));
+            processingError = await Assert.ThrowsExactlyAsync<SqlException>(() => sqlExecutor.ExecuteAsync(batch.BatchId, Reviewer));
             processingError.Number.Should().Be(1222);
             throw processingError;
         });
@@ -2342,7 +2342,7 @@ public class DecisionProcessingSqlIntegrationTests
         var worker = new DecisionProcessingJob(executor.Object, interrupted.Object, notifications.Object, logger, clock);
         await WithQueueLockedAsync(database, processingDb, async () =>
         {
-            (await Assert.ThrowsExceptionAsync<SqlException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer)))
+            (await Assert.ThrowsExactlyAsync<SqlException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer)))
                 .Should().BeSameAs(processingError);
         });
         (await SqlTestDatabase.ReadQueueSnapshotAsync(db, Reviewer)).SetEquals(queue).Should().BeTrue();
@@ -2415,7 +2415,7 @@ public class DecisionProcessingSqlIntegrationTests
         var worker = new DecisionProcessingJob(new SqlDecisionProcessingExecutor(processingDb), tracker,
             notifications.Object, NullLogger<DecisionProcessingJob>.Instance);
 
-        (await Assert.ThrowsExceptionAsync<SqlException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer)))
+        (await Assert.ThrowsExactlyAsync<SqlException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer)))
             .Number.Should().Be(51104);
         var active = (await tracker.GetCurrentAsync(Reviewer))!;
         active.BatchId.Should().Be(batch.BatchId);
@@ -2429,7 +2429,7 @@ public class DecisionProcessingSqlIntegrationTests
         notifications.VerifyNoOtherCalls();
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("read failure")]
     [DataRow("different claim")]
     [DataRow("terminal failure")]
@@ -2487,7 +2487,7 @@ public class DecisionProcessingSqlIntegrationTests
         var notifications = new Mock<IDecisionBatchNotificationService>(MockBehavior.Strict);
         var logger = new TestLogger<DecisionProcessingJob>();
         var worker = new DecisionProcessingJob(new SqlDecisionProcessingExecutor(processingDb), interrupted.Object, notifications.Object, logger);
-        (await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer)))
+        (await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => worker.ExecuteAsync(batch.BatchId, Reviewer)))
             .Should().BeSameAs(completionError);
 
         interrupted.Verify(t => t.GetByBatchIdAsync(batch.BatchId), Times.Once);
@@ -2518,7 +2518,7 @@ public class DecisionProcessingSqlIntegrationTests
         }
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false, "A submission is already in progress.")]
     [DataRow(true, "The queued decision changed or was removed. Refresh the review page and try again.")]
     public async Task ReReview_Conflicts_When_A_Batch_Claims_Or_Consumes_The_Queued_Decision(
@@ -2598,7 +2598,7 @@ public class DecisionProcessingSqlIntegrationTests
         navigation.VerifyNoOtherCalls();
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Stale_ReReview_Cannot_Recreate_A_Removed_Or_Consumed_Queue_Entry(bool consumeInBatch)
@@ -2647,7 +2647,7 @@ public class DecisionProcessingSqlIntegrationTests
         }
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public async Task Initial_Review_Cannot_Overwrite_A_Concurrent_Decision(bool processDecision)
@@ -2705,7 +2705,7 @@ public class DecisionProcessingSqlIntegrationTests
         }
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(true, BibDupePairAction.NotDuplicate, false)]
     [DataRow(true, BibDupePairAction.Skip, true)]
     [DataRow(false, BibDupePairAction.NotDuplicate, true)]
@@ -2770,7 +2770,7 @@ public class DecisionProcessingSqlIntegrationTests
             }
         };
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(60, true, BibDupePairAction.KeepLeft)]
     [DataRow(70, true, BibDupePairAction.KeepLeft)]
     [DataRow(60, false, BibDupePairAction.KeepRight)]
@@ -2856,7 +2856,7 @@ public class DecisionProcessingSqlIntegrationTests
             .Should().Equal(80);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("unchanged", false)]
     [DataRow("reverse action", true)]
     [DataRow("exchange actions", false)]
@@ -2954,7 +2954,7 @@ public class DecisionProcessingSqlIntegrationTests
         (await store.TryAddAsync(Reviewer, CreateDecision(10, 20, BibDupePairAction.KeepLeft))).Should().BeTrue();
         var batch = await ClaimReviewBatchAsync(db, Reviewer);
 
-        var error = await Assert.ThrowsExceptionAsync<SqlException>(
+        var error = await Assert.ThrowsExactlyAsync<SqlException>(
             () => new SqlDecisionProcessingExecutor(db).ExecuteAsync(batch, Reviewer));
         error.Number.Should().Be(245);
         var tracker = new SqlDecisionBatchTracker(db);
@@ -3087,7 +3087,7 @@ public class DecisionProcessingSqlIntegrationTests
         return summary;
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Cancellation_And_Manual_Recovery_Use_The_Applications_Local_Time(bool failed)
@@ -3108,7 +3108,7 @@ public class DecisionProcessingSqlIntegrationTests
         {
             await WithQueueLockedAsync(database, db, async () =>
             {
-                (await Assert.ThrowsExceptionAsync<SqlException>(() => executor.ExecuteAsync(recovered.BatchId, Reviewer)))
+                (await Assert.ThrowsExactlyAsync<SqlException>(() => executor.ExecuteAsync(recovered.BatchId, Reviewer)))
                     .Number.Should().Be(1222);
             });
         }

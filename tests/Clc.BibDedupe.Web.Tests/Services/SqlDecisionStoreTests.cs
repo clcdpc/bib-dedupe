@@ -73,7 +73,7 @@ public class SqlDecisionStoreTests
         }
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(BibDupePairAction.KeepLeft, 20)]
     [DataRow(BibDupePairAction.KeepRight, 10)]
     public async Task TryAddAsync_Rejects_A_Conflicting_Merge_Without_Writing(BibDupePairAction existingAction, int mergedBibId)
@@ -106,7 +106,7 @@ public class SqlDecisionStoreTests
         });
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(BibDupePairAction.KeepLeft, 10, 20, true)]
     [DataRow(BibDupePairAction.KeepRight, 20, 10, false)]
     [DataRow(BibDupePairAction.NotDuplicate, 10, 20, false)]

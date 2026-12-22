@@ -39,7 +39,7 @@ public class DeletionReviewTests
         return (await service.BuildAsync(Email, 10, 20))!.Model;
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(HoldingsOutcome.Empty, HoldingsOutcome.HasItems, true, false)]
     [DataRow(HoldingsOutcome.Unknown, HoldingsOutcome.Empty, false, true)]
     [DataRow(HoldingsOutcome.HasItems, HoldingsOutcome.Unknown, false, false)]
@@ -51,7 +51,7 @@ public class DeletionReviewTests
         Assert.AreEqual(allowRight, model.RightFlag.Token != null);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task Both_targets_save_independently_without_changing_the_pair(bool queued)
@@ -87,7 +87,7 @@ public class DeletionReviewTests
         Assert.AreEqual(FlagResult.Unavailable, await service.FlagAsync(Email, 10, 20, 10, token));
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(HoldingsOutcome.HasItems, FlagResult.HasItems)]
     [DataRow(HoldingsOutcome.Unknown, FlagResult.Unverified)]
     public async Task Submission_rechecks_holdings(HoldingsOutcome current, FlagResult expected)
@@ -97,7 +97,7 @@ public class DeletionReviewTests
         Assert.AreEqual(expected, await service.FlagAsync(Email, 10, 20, 10, token));
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(false, false)]
     [DataRow(true, false)]
     [DataRow(false, true)]
