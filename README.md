@@ -81,7 +81,7 @@ This script creates the `clcdb` database if needed, switches context to `clcdb`,
 
 ### 5) Populate candidate pairs
 
-Use `sql/populate_pairs.sql` to generate duplicate candidate pairs from Polaris bibliographic tables.
+Use `sql/populate_pairs.sql` to generate duplicate candidate pairs from Polaris bibliographic tables. Each bib must have at least one Final item or a hold counted by the review screen (`SysHoldStatusID` 1, 3, or 4). The script skips empty bibs before matching and leaves existing pairs in place.
 
 ### 6) Restore dependencies and run
 

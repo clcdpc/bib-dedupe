@@ -22,6 +22,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Clc.BibDedupe.Web\Clc.BibDedupe.Web.csproj" />
     <None Include="..\..\sql\BibDedupe_Initialize.sql" Link="BibDedupe_Initialize.sql" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\sql\populate_pairs.sql" Link="populate_pairs.sql" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>
